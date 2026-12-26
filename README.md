@@ -9,7 +9,7 @@ Windows x64 &nbsp; · &nbsp; v1.0.7 Beta &nbsp; · &nbsp; English / Русски
 
 ### [Download Portable ZIP (v1.0.7)](https://github.com/alerthw/SandyPascal/releases/download/v1.0.7/SandyPascal-v1.0.7-win64.zip)
 
-[Release notes](https://github.com/alerthw/SandyPascal/releases/tag/v1.0.7) &nbsp; · &nbsp; [Русская инструкция](README.ru.md)
+[Release notes](https://github.com/alerthw/SandyPascal/releases/tag/v1.0.7) &nbsp; · &nbsp; [Русская инструкция](README.ru.md) &nbsp; · &nbsp; [Discord](https://discord.gg/r9uCb43Rk7)
 </div>
 
 ![SandyPascal home screen](docs/home-en.png)
