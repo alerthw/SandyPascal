@@ -124,15 +124,45 @@ pub(crate) fn persistent_index(table: u64) -> Option<Option<u32>> {
     Some(p.at(table))
 }
 
+/// Hybrid 24 (`LARP_BIND_UNIFIED`, default ON): enables `LayoutShape` memoization,
+/// O(1) `Sent::constants` slot lookup, O(1) `made` table-offset lookup, and
+/// per-draw root CBV/SRV deduplication inside `draw::State::bind_from`.
+#[inline]
+pub(crate) fn bind_unified_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_BIND_UNIFIED").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        );
+        tracing::info!(on, "Hybrid24 bind_unified initialized");
+        on
+    })
+}
+
+struct LayoutShape {
+    layout: u64,
+    count: u32,
+    runs: [usize; 3],
+    entries: Box<[u32]>,
+}
+
+const LAYOUT_CACHE_SLOTS: usize = 128;
+
+thread_local! {
+    static PERSISTENT_SHAPES: std::cell::RefCell<Vec<Option<LayoutShape>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The size in slots of the table `described` describes, with its entries
 /// put into `out` (each its index in the table, its class at
 /// [`CLASS_SHIFT`]), read from its layout now. None for no description or
 /// no layout. An entry at or past the table's size is left out (said once).
 pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
-    let (layout, persistent) = match described {
+    let (layout, persistent_idx) = match described {
         Described::None => return None,
-        Described::Transient(layout) => (layout, false),
-        Described::Persistent(i) => (*persistent()?.layouts.get(i as usize)?, true),
+        Described::Transient(layout) => (layout, None),
+        Described::Persistent(i) => (*persistent()?.layouts.get(i as usize)?, Some(i as usize)),
     };
     if layout == 0 {
         return None;
@@ -145,11 +175,25 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     // SAFETY: as above, its slot count.
     let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
     // The runs as the title's code that fills such a table reads them.
-    let runs = if persistent {
+    let runs = if persistent_idx.is_some() {
         [byte(10) + byte(11), byte(12) + byte(13), byte(15)]
     } else {
         [byte(11), byte(13), byte(15)]
     };
+    let use_cache = persistent_idx.is_some_and(|idx| idx < LAYOUT_CACHE_SLOTS) && bind_unified_on();
+    if use_cache
+        && let Some(idx) = persistent_idx
+        && let Some(hit) = PERSISTENT_SHAPES.with(|cell| {
+            let cache = cell.borrow();
+            let shape = cache.get(idx)?.as_ref()?;
+            (shape.layout == layout && shape.count == count && shape.runs == runs).then(|| {
+                out.extend_from_slice(&shape.entries);
+                shape.count
+            })
+        })
+    {
+        return Some(hit);
+    }
     let len = runs.iter().sum::<usize>();
     if len == 0 {
         return Some(count);
@@ -179,6 +223,16 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
         unsafe { out.set_len(start + len) };
     } else {
         append_valid_entries(layout, count, runs, out);
+    }
+    if use_cache && let Some(idx) = persistent_idx {
+        let cached: Box<[u32]> = out[start..].into();
+        PERSISTENT_SHAPES.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.len() <= idx {
+                cache.resize_with(idx + 1, || None);
+            }
+            cache[idx] = Some(LayoutShape { layout, count, runs, entries: cached });
+        });
     }
     Some(count)
 }
@@ -240,6 +294,23 @@ mod layout_tests {
         layout[13] = 2;
         assert_eq!(decode(&layout, &mut decoded), Some(4));
         assert_eq!(decoded, [uav | 3]);
+    }
+
+    #[test]
+    fn layout_shape_cache_validates_pointer_count_and_runs() {
+        let shape = LayoutShape {
+            layout: 0x1234,
+            count: 8,
+            runs: [2, 1, 0],
+            entries: vec![3 | SRV << CLASS_SHIFT, 5 | SRV << CLASS_SHIFT, 7 | UAV << CLASS_SHIFT].into_boxed_slice(),
+        };
+        let matches = |layout: u64, count: u32, runs: [usize; 3]| {
+            shape.layout == layout && shape.count == count && shape.runs == runs
+        };
+        assert!(matches(0x1234, 8, [2, 1, 0]));
+        assert!(!matches(0x5678, 8, [2, 1, 0]));
+        assert!(!matches(0x1234, 9, [2, 1, 0]));
+        assert!(!matches(0x1234, 8, [1, 1, 0]));
     }
 }
 

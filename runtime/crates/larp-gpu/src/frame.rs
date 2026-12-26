@@ -24,26 +24,114 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
-/// Final spin-wait margin before a frame-wait deadline (`1.5 ms`), absorbing
-/// Windows `sleep()` timer overshoot (~0.5–1.5 ms) for smooth 30/40/60 FPS cap
-/// frame pacing.
-const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+/// Final spin-wait margin before a frame-wait deadline when Windows'
+/// high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) is
+/// available (`250 us`), cutting busy-spin CPU time while absorbing small
+/// wake-up jitter.
+const SPIN_MARGIN: Duration = Duration::from_micros(250);
+/// Fallback spin-wait margin (`1.5 ms`) when only coarse `std::thread::sleep()`
+/// is available, absorbing standard Windows timer overshoot (~0.5–1.5 ms).
+const FALLBACK_SPIN_MARGIN: Duration = Duration::from_micros(1500);
 
 /// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
-/// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
-fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
+/// `margin` before the deadline and spins the remaining tail.
+fn sleep_spin_split_with(wait: Duration, margin: Duration) -> (Duration, Duration) {
     if wait.is_zero() {
         return (Duration::ZERO, Duration::ZERO);
     }
-    if wait > SPIN_MARGIN {
-        (wait - SPIN_MARGIN, SPIN_MARGIN)
+    if wait > margin {
+        (wait - margin, margin)
     } else {
         (Duration::ZERO, wait)
     }
 }
 
-/// Hybrid sleep + `SPIN_MARGIN` spin tail wait; returns immediately when
-/// `wait` is zero.
+#[cfg(windows)]
+mod hi_res_timer {
+    use std::ptr;
+    use std::time::Duration;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE,
+        SetWaitableTimer, TIMER_ALL_ACCESS, WaitForSingleObject,
+    };
+
+    struct HighResTimer(HANDLE);
+
+    impl HighResTimer {
+        fn new() -> Option<Self> {
+            // SAFETY: null security attributes and unnamed timer; handle is
+            // checked for null before wrapping and closed in `Drop`.
+            let handle = unsafe {
+                CreateWaitableTimerExW(
+                    ptr::null(),
+                    ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            if handle.is_null() { None } else { Some(Self(handle)) }
+        }
+
+        fn sleep(&self, dur: Duration) -> bool {
+            let ticks_100ns = dur.as_nanos() / 100;
+            if ticks_100ns == 0 {
+                return true;
+            }
+            let Ok(ticks) = i64::try_from(ticks_100ns) else {
+                return false;
+            };
+            // Negative due time selects a relative interval in 100 ns units.
+            let due = -ticks;
+            // SAFETY: `self.0` is a valid waitable timer handle owned by this
+            // thread-local wrapper; `due` is a valid stack pointer.
+            unsafe {
+                SetWaitableTimer(self.0, &due, 0, None, ptr::null(), 0) != 0
+                    && WaitForSingleObject(self.0, INFINITE) == WAIT_OBJECT_0
+            }
+        }
+    }
+
+    impl Drop for HighResTimer {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid, non-null handle owned exclusively by `self`.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    thread_local! {
+        static TIMER: Option<HighResTimer> = HighResTimer::new();
+    }
+
+    /// Sleeps the coarse portion of `wait` using the thread-local
+    /// high-resolution waitable timer with [`super::SPIN_MARGIN`].
+    pub(super) fn sleep_coarse(wait: Duration) -> bool {
+        TIMER
+            .try_with(|slot| {
+                let Some(timer) = slot.as_ref() else {
+                    return false;
+                };
+                let (coarse, _) = super::sleep_spin_split_with(wait, super::SPIN_MARGIN);
+                if coarse.is_zero() {
+                    return true;
+                }
+                timer.sleep(coarse)
+            })
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_available() -> bool {
+        TIMER.try_with(|slot| slot.is_some()).unwrap_or(false)
+    }
+}
+
+/// Hybrid sleep + spin tail wait; uses Windows' high-resolution waitable timer
+/// with a `250 us` spin tail when available, falling back to `std::thread::sleep`
+/// with a `1500 us` spin tail otherwise. Returns immediately when `wait` is zero.
 fn sleep_then_spin(wait: Duration) {
     if wait.is_zero() {
         return;
@@ -51,9 +139,17 @@ fn sleep_then_spin(wait: Duration) {
     let Some(deadline) = Instant::now().checked_add(wait) else {
         return;
     };
-    let (coarse, _) = sleep_spin_split(wait);
-    if !coarse.is_zero() {
-        std::thread::sleep(coarse);
+    #[cfg(windows)]
+    let slept_high_res = hi_res_timer::sleep_coarse(wait);
+    #[cfg(not(windows))]
+    let slept_high_res = false;
+
+    if !slept_high_res {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let (coarse, _) = sleep_spin_split_with(remaining, FALLBACK_SPIN_MARGIN);
+        if !coarse.is_zero() {
+            std::thread::sleep(coarse);
+        }
     }
     while Instant::now() < deadline {
         std::hint::spin_loop();
@@ -294,23 +390,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_at_1500us() {
-        assert_eq!(sleep_spin_split(Duration::ZERO), (Duration::ZERO, Duration::ZERO));
+    fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail() {
+        assert_eq!(sleep_spin_split_with(Duration::ZERO, SPIN_MARGIN), (Duration::ZERO, Duration::ZERO));
         assert_eq!(
-            sleep_spin_split(Duration::from_micros(500)),
-            (Duration::ZERO, Duration::from_micros(500))
+            sleep_spin_split_with(Duration::from_micros(200), SPIN_MARGIN),
+            (Duration::ZERO, Duration::from_micros(200))
         );
         assert_eq!(
-            sleep_spin_split(Duration::from_micros(1500)),
-            (Duration::ZERO, Duration::from_micros(1500))
+            sleep_spin_split_with(Duration::from_micros(251), SPIN_MARGIN),
+            (Duration::from_micros(1), Duration::from_micros(250))
         );
         assert_eq!(
-            sleep_spin_split(Duration::from_micros(1501)),
+            sleep_spin_split_with(SIXTIETH, SPIN_MARGIN),
+            (Duration::from_micros(16_667 - 250), Duration::from_micros(250))
+        );
+        assert_eq!(
+            sleep_spin_split_with(Duration::from_micros(1501), FALLBACK_SPIN_MARGIN),
             (Duration::from_micros(1), Duration::from_micros(1500))
-        );
-        assert_eq!(
-            sleep_spin_split(SIXTIETH),
-            (Duration::from_micros(16_667 - 1500), Duration::from_micros(1500))
         );
 
         let t0 = Instant::now();
@@ -318,6 +414,14 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(5));
 
         sleep_then_spin(Duration::MAX);
+
+        let t1 = Instant::now();
+        let target = Duration::from_millis(2);
+        sleep_then_spin(target);
+        assert!(t1.elapsed() >= target);
+
+        #[cfg(windows)]
+        assert!(hi_res_timer::is_available());
     }
 
     #[test]

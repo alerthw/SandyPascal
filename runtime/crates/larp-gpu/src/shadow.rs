@@ -55,9 +55,12 @@ use crate::host::{HostList, host};
 /// `LARP_OBJECT_DIRECT=1` (opt-in, default off): buffer objects written in place.
 mod objdirect;
 
-/// `LARP_OBJECT_DIRECT`'s line with the frame line, when in use.
+/// `LARP_OBJECT_DIRECT`'s line with the frame line, when in use, and the
+/// lines of the closes' uploads ([`owned_upload`]).
 pub(crate) fn object_direct_line(frames: f64) {
     objdirect::line(frames);
+    unchanged::line(frames);
+    OWNED_WRITERS.line(frames);
 }
 
 /// Diagnostics, `LARP_OBJECT_DIRECT`: at a submission, the next copies
@@ -157,6 +160,10 @@ pub(crate) struct Shadow {
     /// Never read back over PCIe: every snapshot, compare and merge path
     /// only ever takes copies the GPU owns without one (`owned`).
     object_direct: Option<Box<objdirect::Direct>>,
+    /// Of a buffer object's copy: what is known of the bytes its newest
+    /// upload carried, for a close that would send the same again
+    /// ([`unchanged`]).
+    sent: unchanged::Sent,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -2401,6 +2408,7 @@ impl Shadow {
             lines: None,
             uploaded: None,
             object_direct: None,
+            sent: unchanged::Sent::new(),
             readback: None,
             held: Default::default(),
             slab: None,
@@ -4502,12 +4510,143 @@ impl OwnedSend {
 struct Sends {
     sends: Vec<OwnedSend>,
     staging: crate::staging::Staging,
+    /// Moved on by each take of `sends` ([`owned_sends`]). A close that
+    /// copies its bytes with the lock let go is a writer of the generation
+    /// it queued its upload in ([`OWNED_WRITERS`]).
+    generation: usize,
 }
 
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
+    generation: 0,
 });
+
+/// Uploads queued whose bytes are still being copied into their pieces of
+/// upload memory, with [`OWNED_SENDS`] let go ([`owned_upload`]): how many,
+/// by the parity of the generation they were queued in, and the takes
+/// blocked for them.
+struct Writers {
+    writing: [AtomicUsize; 2],
+    blocked: AtomicUsize,
+    waited: [AtomicU64; 2],
+}
+
+static OWNED_WRITERS: Writers = Writers::new();
+
+struct Writing<'a> {
+    writers: &'a Writers,
+    writing: &'a AtomicUsize,
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        self.writers.leave(self.writing, crate::fence::wake_address);
+    }
+}
+
+impl Writers {
+    const fn new() -> Writers {
+        Writers {
+            writing: [const { AtomicUsize::new(0) }; 2],
+            blocked: AtomicUsize::new(0),
+            waited: [const { AtomicU64::new(0) }; 2],
+        }
+    }
+
+    fn enter(&self, generation: usize) -> Writing<'_> {
+        let writing = &self.writing[generation & 1];
+        writing.fetch_add(1, Ordering::SeqCst);
+        Writing { writers: self, writing }
+    }
+
+    fn leave(&self, writing: &AtomicUsize, wake: impl FnOnce(*const std::ffi::c_void)) {
+        if writing.fetch_sub(1, Ordering::SeqCst) == 1 && self.blocked.load(Ordering::SeqCst) != 0 {
+            wake(writing.as_ptr().cast());
+        }
+    }
+
+    fn wait(&self, generation: usize) {
+        let writing = &self.writing[generation & 1];
+        let mut spins = 0u32;
+        let mut since = None;
+        while writing.load(Ordering::SeqCst) != 0 {
+            spins += 1;
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else if spins < 320 {
+                since.get_or_insert_with(std::time::Instant::now);
+                std::thread::yield_now();
+            } else {
+                self.blocked.fetch_add(1, Ordering::SeqCst);
+                loop {
+                    let count = writing.load(Ordering::SeqCst);
+                    if count == 0 {
+                        break;
+                    }
+                    // SAFETY: both values are live, aligned and of one width.
+                    unsafe {
+                        crate::fence::wait_on_address(
+                            writing.as_ptr().cast(),
+                            std::ptr::from_ref(&count).cast(),
+                            size_of::<usize>(),
+                            1,
+                        );
+                    }
+                }
+                self.blocked.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        if let Some(since) = since {
+            let waited = since.elapsed();
+            self.waited[0].fetch_add(1, Ordering::Relaxed);
+            self.waited[1].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+            if waited >= std::time::Duration::from_millis(2) {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        waited_ms = waited.as_secs_f64() * 1e3,
+                        "buffer objects and taken buffers: a submission waited for closes still copying their bytes \
+                         (said once; LARP_UNLOCK_COPY_OFFLOCK=0 copies them under the uploads' lock instead)"
+                    );
+                });
+            }
+        }
+    }
+
+    fn line(&self, frames: f64) {
+        let [takes, us] = std::array::from_fn(|i| self.waited[i].swap(0, Ordering::Relaxed));
+        if takes > 0 {
+            tracing::debug!(
+                "buffer objects and taken buffers: takes of their uploads that yielded for closes still copying, per frame: \
+                 {:.2} ({:.3} ms)",
+                takes as f64 / frames,
+                us as f64 / 1e3 / frames,
+            );
+        }
+    }
+}
+
+/// `LARP_UNLOCK_COPY_OFFLOCK` (on unless `0`, `off`, `false` or `no`): a close
+/// copies its bytes into its piece of upload memory with [`OWNED_SENDS`]
+/// let go ([`owned_upload`]). Off, the cut, the read and the queueing are
+/// one section of the lock, as before. Read once.
+fn copy_off_lock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_UNLOCK_COPY_OFFLOCK").ok().is_some_and(|v| {
+            ["0", "off", "false", "no"]
+                .iter()
+                .any(|s| v.trim().eq_ignore_ascii_case(s))
+        });
+        if !on {
+            tracing::info!(
+                "buffer objects and taken buffers: a close's bytes are copied under the uploads' lock (LARP_UNLOCK_COPY_OFFLOCK=0)"
+            );
+        }
+        on
+    })
+}
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
     let released = match OWNED_SENDS.try_lock() {
@@ -4516,6 +4655,335 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     };
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
+    }
+}
+
+/// `LARP_UNLOCK_SKIP_UNCHANGED=1` (opt-in, default off; needs
+/// [`copy_off_lock`]): a close of a buffer object whose title bytes are
+/// those its newest upload carried sends nothing.
+mod unchanged {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Mutex, MutexGuard};
+
+    use super::Shadow;
+
+    const STRIPE: usize = 48;
+    const CHUNK: usize = STRIPE * 512;
+    const FIRST_PASS: u8 = 1;
+    const MOST_MISSES: u8 = 6;
+
+    pub(super) fn on() -> bool {
+        #[cfg(test)]
+        if tests::FORCED.with(|f| f.get()) {
+            return true;
+        }
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = asked(std::env::var("LARP_UNLOCK_SKIP_UNCHANGED").ok().as_deref());
+            if on {
+                tracing::info!(
+                    "buffer objects: a close whose bytes are those the copy's newest upload carried sends nothing \
+                     (LARP_UNLOCK_SKIP_UNCHANGED=1)"
+                );
+            }
+            on
+        })
+    }
+
+    fn asked(value: Option<&str>) -> bool {
+        value.is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Look {
+        Plain,
+        Learn,
+        Probe,
+    }
+
+    pub(super) struct Sent(Mutex<State>);
+
+    struct State {
+        cuts: u64,
+        known: Option<(u64, u64)>,
+        pass: u8,
+        misses: u8,
+    }
+
+    impl Sent {
+        pub(super) const fn new() -> Sent {
+            Sent(Mutex::new(State { cuts: 0, known: None, pass: FIRST_PASS, misses: 0 }))
+        }
+
+        fn state(&self) -> MutexGuard<'_, State> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        pub(super) fn look(&self) -> Look {
+            let mut s = self.state();
+            if s.known.is_some_and(|(cut, _)| cut == s.cuts) {
+                Look::Probe
+            } else if s.pass > 0 {
+                s.pass -= 1;
+                Look::Plain
+            } else {
+                Look::Learn
+            }
+        }
+
+        pub(super) fn same(&self, hash: Option<u64>) -> bool {
+            let mut s = self.state();
+            if hash.is_some_and(|hash| s.known == Some((s.cuts, hash))) {
+                s.misses = 0;
+                return true;
+            }
+            s.misses = (s.misses + 1).min(MOST_MISSES);
+            s.pass = (1 << s.misses) - 1;
+            false
+        }
+
+        pub(super) fn cut(&self) -> u64 {
+            let mut s = self.state();
+            s.cuts += 1;
+            s.cuts
+        }
+
+        pub(super) fn carried(&self, cut: u64, hash: u64) {
+            let mut s = self.state();
+            if s.known.is_none_or(|(known, _)| known < cut) {
+                s.known = Some((cut, hash));
+            }
+        }
+    }
+
+    static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    const SAME: usize = 0;
+    const SAME_BYTES: usize = 1;
+    const OTHER: usize = 2;
+    const LEARNED: usize = 3;
+    const HASHED_BYTES: usize = 4;
+
+    fn count(at: usize, n: u64) {
+        COUNTS[at].fetch_add(n, Relaxed);
+    }
+
+    pub(super) fn look(shadow: &Shadow) -> Look {
+        match &shadow.uploaded {
+            Some(object) if on() && object.in_class() && shadow.object_direct.is_none() && shadow.readback.is_none() => {
+                let look = shadow.sent.look();
+                if look == Look::Learn {
+                    count(LEARNED, 1);
+                    count(HASHED_BYTES, shadow.len);
+                }
+                look
+            }
+            _ => Look::Plain,
+        }
+    }
+
+    pub(super) fn same(shadow: &Shadow) -> bool {
+        let Some(object) = &shadow.uploaded else { return false };
+        count(HASHED_BYTES, shadow.len);
+        let hash = hash_title(object.start, object.len);
+        if !shadow.sent.same(hash) || !object.in_class() {
+            count(OTHER, 1);
+            return false;
+        }
+        count(SAME, 1);
+        count(SAME_BYTES, shadow.len);
+        #[cfg(feature = "diagnostics")]
+        crate::bufobj::check::now(object);
+        true
+    }
+
+    pub(super) fn line(frames: f64) {
+        if !super::copy_off_lock() || !on() {
+            return;
+        }
+        let c: [u64; 5] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+        tracing::info!(
+            "buffer objects' closes with the bytes their copy holds, not sent again (LARP_UNLOCK_SKIP_UNCHANGED=1) per frame: \
+             {:.1} ({:.3} MB); looked and found other bytes {:.1}; hashed on the way up {:.1}; hashed {:.3} MB",
+            c[SAME] as f64 / frames,
+            c[SAME_BYTES] as f64 / 1e6 / frames,
+            c[OTHER] as f64 / frames,
+            c[LEARNED] as f64 / frames,
+            c[HASHED_BYTES] as f64 / 1e6 / frames,
+        );
+    }
+
+    const KEYS: [u64; 4] = [0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9, 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47];
+
+    #[inline(always)]
+    fn fold(a: u64, b: u64) -> u64 {
+        let product = u128::from(a) * u128::from(b);
+        product as u64 ^ (product >> 64) as u64
+    }
+
+    #[inline(always)]
+    fn word(stripe: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(stripe[at..at + 8].try_into().unwrap())
+    }
+
+    struct Hasher {
+        lanes: [u64; 3],
+        len: u64,
+    }
+
+    impl Hasher {
+        fn new() -> Hasher {
+            Hasher { lanes: [KEYS[0], KEYS[1], KEYS[2]], len: 0 }
+        }
+
+        #[inline]
+        fn stripes(&mut self, bytes: &[u8]) {
+            debug_assert!(bytes.len().is_multiple_of(STRIPE));
+            let [mut a, mut b, mut c] = self.lanes;
+            for s in bytes.chunks_exact(STRIPE) {
+                a = fold(word(s, 0) ^ KEYS[1], word(s, 8) ^ a);
+                b = fold(word(s, 16) ^ KEYS[2], word(s, 24) ^ b);
+                c = fold(word(s, 32) ^ KEYS[3], word(s, 40) ^ c);
+            }
+            self.lanes = [a, b, c];
+            self.len += bytes.len() as u64;
+        }
+
+        fn finish(mut self, rest: &[u8]) -> u64 {
+            debug_assert!(rest.len() < STRIPE);
+            if !rest.is_empty() {
+                let mut last = [0u8; STRIPE];
+                last[..rest.len()].copy_from_slice(rest);
+                self.stripes(&last);
+                self.len -= (STRIPE - rest.len()) as u64;
+            }
+            let [a, b, c] = self.lanes;
+            fold(fold(a ^ KEYS[3], b ^ self.len), c ^ KEYS[0])
+        }
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(super) fn hash(bytes: &[u8]) -> u64 {
+        let whole = bytes.len() - bytes.len() % STRIPE;
+        let mut hasher = Hasher::new();
+        hasher.stripes(&bytes[..whole]);
+        hasher.finish(&bytes[whole..])
+    }
+
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn hash_chunks(len: usize, mut read: impl FnMut(usize, &mut [u8]) -> bool, mut each: impl FnMut(usize, &[u8])) -> Option<u64> {
+        SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            scratch.resize(CHUNK, 0);
+            let mut hasher = Hasher::new();
+            let mut at = 0;
+            while len - at >= CHUNK {
+                if !read(at, &mut scratch) {
+                    return None;
+                }
+                hasher.stripes(&scratch);
+                each(at, &scratch);
+                at += CHUNK;
+            }
+            let last = &mut scratch[..len - at];
+            if !last.is_empty() {
+                if !read(at, last) {
+                    return None;
+                }
+                each(at, last);
+            }
+            let whole = last.len() - last.len() % STRIPE;
+            hasher.stripes(&last[..whole]);
+            Some(hasher.finish(&last[whole..]))
+        })
+    }
+
+    fn hash_title(start: usize, len: usize) -> Option<u64> {
+        hash_chunks(len, |at, chunk| crate::host::read_title((start + at) as *const u8, chunk), |_, _| {})
+    }
+
+    #[cfg(not(feature = "diagnostics"))]
+    pub(super) fn read_hashed(start: usize, into: &mut [u8]) -> Option<u64> {
+        hash_chunks(
+            into.len(),
+            |at, chunk| crate::host::read_title((start + at) as *const u8, chunk),
+            |at, chunk| into[at..at + chunk.len()].copy_from_slice(chunk),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) mod tests {
+        use super::*;
+
+        thread_local! {
+            pub(in super::super) static FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+
+        fn bytes(len: usize, salt: u64) -> Vec<u8> {
+            let mut x = salt.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 24) as u8
+                })
+                .collect()
+        }
+
+        fn chunked(source: &[u8]) -> (Option<u64>, Vec<u8>) {
+            let mut seen = vec![0u8; source.len()];
+            let hash = hash_chunks(
+                source.len(),
+                |at, chunk| {
+                    chunk.copy_from_slice(&source[at..at + chunk.len()]);
+                    true
+                },
+                |at, chunk| seen[at..at + chunk.len()].copy_from_slice(chunk),
+            );
+            (hash, seen)
+        }
+
+        #[test]
+        fn the_hash_is_of_the_bytes_however_they_are_cut_into_chunks() {
+            for len in [0, 1, 7, 8, 47, 48, 49, 95, 96, 4099, CHUNK - 1, CHUNK, CHUNK + 1, CHUNK + STRIPE, 2 * CHUNK + 95] {
+                let source = bytes(len, len as u64 + 1);
+                let (hash, seen) = chunked(&source);
+                assert_eq!(hash, Some(super::hash(&source)), "{len}");
+                assert_eq!(seen, source, "{len}: every byte is handed on once, in place");
+            }
+        }
+
+        #[test]
+        fn a_read_that_fails_gives_no_hash() {
+            for (len, fail_at) in [(1, 0), (CHUNK, 0), (2 * CHUNK + 5, CHUNK), (2 * CHUNK + 5, 2 * CHUNK)] {
+                let mut handed = 0;
+                let hash = hash_chunks(
+                    len,
+                    |at, chunk| {
+                        chunk.fill(0x11);
+                        at != fail_at
+                    },
+                    |_, chunk| handed += chunk.len(),
+                );
+                assert_eq!(hash, None, "{len} {fail_at}");
+                assert_eq!(handed, fail_at, "nothing of the chunk that failed is handed on");
+            }
+        }
+
+        #[test]
+        fn any_changed_byte_changes_the_hash() {
+            let len = 3 * STRIPE + 21;
+            let source = bytes(len, 7);
+            let h = hash(&source);
+            for at in 0..len {
+                let mut changed = source.clone();
+                changed[at] ^= 1;
+                assert_ne!(hash(&changed), h, "byte {at}");
+            }
+        }
     }
 }
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
@@ -4579,10 +5047,37 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     if matches!(why, Upload::Written) && shadow.object_direct.is_some() && objdirect::written(shadow) {
         return;
     }
+    let off_lock = matches!(why, Upload::Written)
+        && shadow.object_direct.is_none()
+        && shadow.readback.is_none()
+        && copy_off_lock();
+    let look = if off_lock { unchanged::look(shadow) } else { unchanged::Look::Plain };
+    if matches!(look, unchanged::Look::Probe) && unchanged::same(shadow) {
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
+            Ok(piece) if off_lock => {
+                let (data, cut) = queue_owned(&mut sends, piece, shadow);
+                let writing = OWNED_WRITERS.enter(sends.generation);
+                drop(sends);
+                // (Made for another length: dropped unlocked.)
+                drop(made);
+                // SAFETY: the piece cut for this upload alone, `shadow.len`
+                // bytes at least, in upload memory that stays mapped until
+                // the submission that takes it has finished; that take waits
+                // for `writing`, so nobody reads or reuses the piece until
+                // `writing` is dropped.
+                let into = unsafe { std::slice::from_raw_parts_mut(data, shadow.len as usize) };
+                let hashed = matches!(look, unchanged::Look::Learn);
+                if let Some(hash) = fill_owned(shadow, why, into, hashed) {
+                    shadow.sent.carried(cut, hash);
+                }
+                drop(writing);
+                return;
+            }
             Ok(piece) => {
                 owned_upload_held(sends, piece, shadow, why);
                 // (Made for another length: dropped unlocked.)
@@ -4618,6 +5113,74 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
+fn fill_owned(shadow: &Shadow, why: Upload, into: &mut [u8], hashed: bool) -> Option<u64> {
+    let len = shadow.len;
+    match &shadow.uploaded {
+        Some(object) => {
+            let why = match why {
+                Upload::First => crate::bufobj::Sent::First,
+                Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+            };
+            #[cfg(feature = "diagnostics")]
+            {
+                let mut beside = vec![0u8; len as usize];
+                let read = crate::host::read_title(shadow.start as *const u8, &mut beside);
+                if !read {
+                    beside.fill(0);
+                }
+                into.copy_from_slice(&beside);
+                crate::bufobj::sent(object, why, &beside);
+                (hashed && read).then(|| unchanged::hash(&beside))
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                let hash = if hashed {
+                    let hash = unchanged::read_hashed(shadow.start as usize, into);
+                    if hash.is_none() {
+                        into.fill(0);
+                    }
+                    hash
+                } else {
+                    if !crate::host::read_title(shadow.start as *const u8, into) {
+                        into.fill(0);
+                    }
+                    None
+                };
+                crate::bufobj::sent(object, why, into);
+                hash
+            }
+        }
+        None => {
+            if let Some(rb) = &shadow.readback {
+                let mut beside = vec![0u8; len as usize];
+                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                    beside.fill(0);
+                }
+                into.copy_from_slice(&beside);
+                crate::copyback::readbacks::sent_up(rb, &beside);
+            } else if !crate::host::read_title(shadow.start as *const u8, into) {
+                into.fill(0);
+            }
+            if !matches!(why, Upload::Readback) {
+                let i = why as usize * 2;
+                OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+                OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);
+            }
+            None
+        }
+    }
+}
+
+fn queue_owned(sends: &mut Sends, piece: crate::staging::Piece, shadow: &Arc<Shadow>) -> (*mut u8, u64) {
+    let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+    let len = shadow.len;
+    let cut = shadow.sent.cut();
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    objdirect::queued(shadow);
+    OWNED_WAITING.store(true, Ordering::Release);
+    (data, cut)
+}
+
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
 /// `shadow.len` bytes at least).
@@ -4627,59 +5190,10 @@ fn owned_upload_held(
     shadow: &Arc<Shadow>,
     why: Upload,
 ) {
-    let len = shadow.len;
-    let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-    // SAFETY: the upload memory's mapping, `len` bytes at least.
-    let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
-    match &shadow.uploaded {
-        Some(object) => {
-            let why = match why {
-                Upload::First => crate::bufobj::Sent::First,
-                Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
-            };
-            // Diagnostics builds' check hashes what goes up: read beside,
-            // not from the upload memory (write-combined).
-            #[cfg(feature = "diagnostics")]
-            {
-                let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
-                }
-                into.copy_from_slice(&beside);
-                crate::bufobj::sent(object, why, &beside);
-            }
-            #[cfg(not(feature = "diagnostics"))]
-            {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
-                    into.fill(0);
-                }
-                crate::bufobj::sent(object, why, into);
-            }
-        }
-        None => {
-            // A readback object: what goes up is what the layer left on the
-            // card, hashed beside (the upload memory is write-combined).
-            if let Some(rb) = &shadow.readback {
-                let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
-                }
-                into.copy_from_slice(&beside);
-                crate::copyback::readbacks::sent_up(rb, &beside);
-            } else if !crate::host::read_title(shadow.start as *const u8, into) {
-                // A page not readable reads as zeros.
-                into.fill(0);
-            }
-            if !matches!(why, Upload::Readback) {
-                let i = why as usize * 2;
-                OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
-                OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);
-            }
-        }
-    }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
-    objdirect::queued(shadow);
-    OWNED_WAITING.store(true, Ordering::Release);
+    // SAFETY: the upload memory's mapping, `shadow.len` bytes at least.
+    let into = unsafe { std::slice::from_raw_parts_mut(piece.data, shadow.len as usize) };
+    fill_owned(shadow, why, into, false);
+    queue_owned(&mut sends, piece, shadow);
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -4689,18 +5203,22 @@ pub(crate) fn owned_sends_waiting() -> bool {
 }
 
 /// The uploads waiting, in the order they were made, taken by submission
-/// `number`: the caller copies each ahead of the submission's lists and
-/// retires the upload buffers of their own once they are on the queue. The
-/// arenas they were cut from are used again once that submission has
-/// finished.
+/// `number`. Waits (with no lock held) for any off-lock close still copying
+/// bytes into this generation's pieces before returning.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
-    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    OWNED_WAITING.store(false, Ordering::Release);
-    let sends = std::mem::take(&mut s.sends);
-    for send in &sends {
-        s.staging.taken(send.arena, number);
-        objdirect::taken(&send.copy, number);
-    }
+    let (sends, generation) = {
+        let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        OWNED_WAITING.store(false, Ordering::Release);
+        let sends = std::mem::take(&mut s.sends);
+        for send in &sends {
+            s.staging.taken(send.arena, number);
+            objdirect::taken(&send.copy, number);
+        }
+        let generation = s.generation;
+        s.generation = generation.wrapping_add(1);
+        (sends, generation)
+    };
+    OWNED_WRITERS.wait(generation);
     sends
 }
 
@@ -7105,5 +7623,58 @@ mod range_bookkeeping_tests {
         list.reserve_exact(most + 1);
         drop(list);
         assert_eq!(Scratch::take(&WATCH_SCRATCH).capacity(), 0);
+    }
+}
+
+#[cfg(test)]
+mod offlock_writers_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn writers_only_last_writer_wakes_blocked_take_and_generations_stay_isolated() {
+        let writers = Writers::new();
+        let (first, second) = (writers.enter(4), writers.enter(4));
+        let other = writers.enter(5);
+        assert_eq!(
+            [writers.writing[0].load(Ordering::Relaxed), writers.writing[1].load(Ordering::Relaxed)],
+            [2, 1]
+        );
+        writers.blocked.store(1, Ordering::SeqCst);
+        let mut woke = 0usize;
+        writers.leave(first.writing, |_| woke += 1);
+        std::mem::forget(first);
+        assert_eq!(woke, 0);
+        writers.leave(second.writing, |_| woke += 1);
+        std::mem::forget(second);
+        assert_eq!(woke, 1);
+        writers.blocked.store(0, Ordering::SeqCst);
+        // Generation 4 is now drained even while generation 5 still has an active writer.
+        writers.wait(4);
+        drop(other);
+        writers.wait(5);
+    }
+
+    #[test]
+    fn writers_wait_blocks_until_concurrent_writer_leaves() {
+        let writers = Writers::new();
+        let gate = Barrier::new(2);
+        let copied = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let writers_ref = &writers;
+            let gate_ref = &gate;
+            let copied_ref = &copied;
+            let guard = writers_ref.enter(0);
+            let h = s.spawn(move || {
+                gate_ref.wait();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                copied_ref.store(true, Ordering::Release);
+                drop(guard);
+            });
+            gate_ref.wait();
+            writers_ref.wait(0);
+            assert!(copied.load(Ordering::Acquire));
+            h.join().unwrap();
+        });
     }
 }

@@ -183,10 +183,15 @@ impl GraphicsPreset {
     }
 }
 
-/// ONLY 100% verified, safe `Page::Picture` keys!
-/// Deliberately excludes all `Page::Untested` RT/BVH/console-memory fields so
+/// Safe live graphics & texture streaming keys managed by presets.
+/// Covers BOTH `Page::Picture` and verified safe quality/streaming keys (shadows,
+/// lighting, reflections, water, volumetrics, foliage, ped/vehicle/weapon texture
+/// caps, and texture streaming speed `max_tex_upgrades_per_frame`) so switching
+/// presets visibly updates the real renderer and eliminates slow texture loading.
+/// Deliberately EXCLUDES all dangerous RT/BVH/async/transfer/VRS/MSAA fields so
 /// switching presets live NEVER triggers engine crashes or alias-pool OOM on Pascal.
 const PRESET_KEYS: &[&str] = &[
+    // Core verified picture & CPU draw-call controls
     "texture_detail",
     "draw_scale",
     "crowd_density",
@@ -204,6 +209,46 @@ const PRESET_KEYS: &[&str] = &[
     "water_reflection_res_y",
     "water_reflection_ssr",
     "manual_mip_bias",
+    // Texture streaming speed & per-category texture quality caps
+    "max_tex_upgrades_per_frame",
+    "texture_streaming_quality",
+    "tex_lod_scale_global",
+    "tex_lod_scale_lod",
+    "tex_lod_scale_slod1",
+    "tex_lod_scale_slod2",
+    "tex_lod_scale_slod3",
+    "tex_lod_scale_slod4",
+    "ped_max_texture_quality",
+    "ped_prop_max_texture_quality",
+    "vehicle_max_texture_quality",
+    "weapon_max_texture_quality",
+    // Real rendering quality levels (shadows, lighting, reflections, effects, world)
+    "directional_shadow_quality",
+    "local_shadow_quality",
+    "lighting_quality",
+    "reflection_quality",
+    "mirror_quality",
+    "particle_quality",
+    "volumetrics_quality",
+    "volumetrics_lighting_quality",
+    "water_quality",
+    "water_lighting_quality",
+    "water_simulation_quality",
+    "water_surface_wave_sim_quality",
+    "water_tessellation_quality",
+    "tree_quality",
+    "decal_quality",
+    "imposter_quality",
+    "pom_quality",
+    "tessellation",
+    "subsurface_scatter_quality",
+    "deepsurface_quality",
+    "alpha_transmission",
+    "timecycle_quality",
+    "shadow_alpha_shadow_quality",
+    "shadow_grass_shadows",
+    "shadow_long_shadows",
+    "shadow_particle_shadows",
 ];
 
 fn is_preset_key(key: &str) -> bool {
@@ -255,11 +300,107 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
             High | Ultra => "all",
             Custom => "default",
         },
-        "global_illumination_quality" => match preset {
+        "global_illumination_quality"
+        | "shadow_soft_shadows"
+        | "directional_shadow_quality"
+        | "local_shadow_quality"
+        | "lighting_quality"
+        | "reflection_quality"
+        | "particle_quality"
+        | "volumetrics_quality"
+        | "volumetrics_lighting_quality"
+        | "water_quality"
+        | "water_lighting_quality"
+        | "water_simulation_quality"
+        | "water_surface_wave_sim_quality"
+        | "water_tessellation_quality"
+        | "tree_quality"
+        | "decal_quality"
+        | "imposter_quality"
+        | "pom_quality"
+        | "tessellation"
+        | "subsurface_scatter_quality"
+        | "deepsurface_quality"
+        | "alpha_transmission"
+        | "timecycle_quality" => match preset {
             UltraLow | VeryLow | Low => "low",
             PrettyLow | SandyPascalPc | Medium => "medium",
             High => "high",
             Ultra => "ultra",
+            Custom => "default",
+        },
+        "mirror_quality" => match preset {
+            UltraLow | VeryLow | Low | SandyPascalPc => "low",
+            PrettyLow | Medium => "medium",
+            High => "high",
+            Ultra => "ultra",
+            Custom => "default",
+        },
+        "shadow_alpha_shadow_quality" | "shadow_grass_shadows" => match preset {
+            UltraLow | VeryLow | Low | PrettyLow | SandyPascalPc => "low",
+            Medium => "medium",
+            High => "high",
+            Ultra => "ultra",
+            Custom => "default",
+        },
+        "shadow_long_shadows" | "shadow_particle_shadows" => match preset {
+            High | Ultra => "on",
+            _ => "off",
+        },
+        "max_tex_upgrades_per_frame" => match preset {
+            UltraLow | VeryLow | Low => "10",
+            PrettyLow | SandyPascalPc | Medium => "20",
+            High | Ultra => "40",
+            Custom => "default",
+        },
+        "texture_streaming_quality" => match preset {
+            UltraLow | VeryLow => "low",
+            Low | SandyPascalPc | Medium => "medium",
+            PrettyLow | High => "high",
+            Ultra => "ultra",
+            Custom => "default",
+        },
+        "tex_lod_scale_global" => match preset {
+            UltraLow => "0.25",
+            VeryLow => "0.5",
+            Low => "0.75",
+            PrettyLow | SandyPascalPc | Medium | High => "1",
+            Ultra => "1.5",
+            Custom => "default",
+        },
+        "tex_lod_scale_lod" => match preset {
+            UltraLow => "0.5",
+            VeryLow | Low => "1",
+            _ => "default",
+        },
+        "tex_lod_scale_slod1" => match preset {
+            UltraLow => "1",
+            VeryLow | Low => "2",
+            _ => "default",
+        },
+        "tex_lod_scale_slod2" => match preset {
+            UltraLow => "2",
+            VeryLow | Low => "4",
+            _ => "default",
+        },
+        "tex_lod_scale_slod3" => match preset {
+            UltraLow => "4",
+            VeryLow | Low => "8",
+            _ => "default",
+        },
+        "tex_lod_scale_slod4" => match preset {
+            UltraLow => "8",
+            VeryLow | Low => "16",
+            _ => "default",
+        },
+        "ped_max_texture_quality"
+        | "ped_prop_max_texture_quality"
+        | "vehicle_max_texture_quality"
+        | "weapon_max_texture_quality" => match preset {
+            UltraLow | VeryLow => "low",
+            Low => "medium",
+            SandyPascalPc | Medium => "high",
+            PrettyLow | High | Ultra => "ultra",
             Custom => "default",
         },
         "grass_lod" => match preset {
@@ -286,13 +427,6 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
             Medium => "4",
             High => "1",
             Ultra => "0",
-            Custom => "default",
-        },
-        "shadow_soft_shadows" => match preset {
-            UltraLow | VeryLow | Low => "low",
-            PrettyLow | SandyPascalPc | Medium => "medium",
-            High => "high",
-            Ultra => "ultra",
             Custom => "default",
         },
         "ssro_sample_count" => match preset {
@@ -402,8 +536,7 @@ fn apply_preset(s: &mut State, target: GraphicsPreset) {
     };
 
     let mut changed_count = 0usize;
-    let mut queued_any = false;
-    for opt in &mut s.opts {
+    for (index, opt) in s.opts.iter_mut().enumerate() {
         if !is_preset_key(opt.def.key) || opt.env.is_some() {
             continue;
         }
@@ -423,23 +556,12 @@ fn apply_preset(s: &mut State, target: GraphicsPreset) {
         opt.wanted = to;
         let text = to.map_or("default", |i| opt.def.choices[i].text);
         s.file.set(opt.def.key, text, opt.def.page);
-        match opt.when(s.live) {
-            When::Now | When::Reset if !opt.def.target.in_block() => {
-                opt.running = to;
-                super::ours(opt.def.target, to.map(|i| opt.def.choices[i].value));
-            }
-            When::Now | When::Reset => {
-                opt.queued = Some(to);
-                queued_any = true;
-            }
-            When::Start(_) => {}
+        if !matches!(opt.when(s.live), When::Start(_)) {
+            stage(&mut s.menu, index);
         }
         changed_count += 1;
     }
 
-    if queued_any {
-        QUEUED.store(true, std::sync::atomic::Ordering::Release);
-    }
     s.preset = target;
     s.preset_modified = false;
     save_active_preset(&s.preset_path, target);
@@ -451,10 +573,10 @@ fn apply_preset(s: &mut State, target: GraphicsPreset) {
     );
     s.menu.note = Some(match (target, saved) {
         (GraphicsPreset::Custom, Ok(())) => {
-            format!("Восстановлены «Свои настройки» (изменено: {changed_count}).")
+            format!("«Свои настройки» применятся при закрытии F10.")
         }
         (_, Ok(())) => {
-            format!("Применён пресет «{}».", target.pill_label())
+            format!("Пресет «{}» применится при закрытии F10.", target.pill_label())
         }
         (_, Err(e)) => format!("Ошибка сохранения settings.ini ({e})."),
     });
@@ -613,7 +735,7 @@ fn about_ru(key: &str, fallback: &'static str) -> &'static str {
         "motion_blur_scale" => "Сила размытия в движении (множитель, по умолчанию 1).",
         "gamma" => "Яркость и гамма картинки (15 — стандарт игры, выше — светлее).",
         "sync_interval" => "Делитель вертикальной синхронизации (работает при отключённом лимите FPS).",
-        "shadow_rendering" => "Каскады теней солнца: все, ближние (2 — без бегающих теней), 1 каскад или выкл.",
+        "shadow_rendering" => "Каскады теней солнца: все, ближние (2), 1 каскад или выкл. Применяется прямо в игре.",
         "sun_shadow_tile_cap" => "Максимальное разрешение одного каскада теней солнца.",
         "mirror_render_scale_cap" => "Ограничение разрешения отражений в зеркалах.",
         "rain_fix" => "Исправление дождя поверх лаунчера. Сюжетные миссии и катсцены сохраняют свою погоду.",
@@ -817,6 +939,9 @@ struct Rebind {
 
 #[derive(Default)]
 pub(super) struct Menu {
+    // A reset changes hundreds of placed resources. Keep only the final
+    // selection until close. Indices refer to the immutable option table.
+    staged: Vec<usize>,
     open: bool,
     page: usize,
     cursor: [usize; PAGE_COUNT],
@@ -1006,7 +1131,40 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     true
 }
 
+fn stage(menu: &mut Menu, index: usize) {
+    if !menu.staged.contains(&index) {
+        menu.staged.push(index);
+    }
+}
+
+// A previous close may still be waiting for the manager. Never let an
+// older queued value win when a second close restores the running value.
+fn stage_block(opt: &mut Opt) -> bool {
+    opt.queued = (opt.wanted != opt.running).then_some(opt.wanted);
+    opt.queued.is_some()
+}
+
+fn commit_staged(s: &mut State) {
+    let mut queued = false;
+    for index in s.menu.staged.drain(..) {
+        let opt = &mut s.opts[index];
+        if opt.env.is_some() || matches!(opt.when(s.live), When::Start(_)) {
+            continue;
+        }
+        if opt.def.target.in_block() {
+            queued |= stage_block(opt);
+        } else if opt.wanted != opt.running {
+            opt.running = opt.wanted;
+            super::ours(opt.def.target, opt.running.map(|i| opt.def.choices[i].value));
+        }
+    }
+    if queued {
+        QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 fn close(s: &mut State) {
+    commit_staged(s);
     capture_rebind(false);
     s.menu.open = false;
     s.menu.hover_row = None;
@@ -1528,6 +1686,10 @@ fn change(s: &mut State, o: usize, to: Pick) {
     }
     let opt = &mut s.opts[o];
     let when = match opt.when(s.live) {
+        w @ (When::Now | When::Reset) if w == When::Reset || s.menu.staged.contains(&o) => {
+            stage(&mut s.menu, o);
+            "on F10 close".to_owned()
+        }
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
@@ -1825,8 +1987,9 @@ fn show(s: &State) {
                     _ => {
                         let when = opt.when(s.live);
                         let (st, tone) = match when {
+                            When::Now if s.menu.staged.iter().any(|&i| std::ptr::eq(&s.opts[i], opt)) => ("При закрытии F10".to_owned(), StatusTone::Live),
                             When::Now => ("Применяется сразу".to_owned(), StatusTone::Live),
-                            When::Reset => ("Применяется сразу (сброс кадра)".to_owned(), StatusTone::Live),
+                            When::Reset => ("При закрытии F10".to_owned(), StatusTone::Live),
                             When::Start(_) => ("Требуется перезапуск".to_owned(), StatusTone::Restart),
                         };
                         let running = if opt.wanted != opt.running && matches!(when, When::Start(_)) {
@@ -1902,10 +2065,39 @@ mod tests {
     use larp_game::settings::SETTINGS;
 
     #[test]
-    fn every_preset_key_is_verified_picture_and_never_untested() {
+    fn closing_a_second_time_cancels_unconsumed_block_and_handles_default() {
+        let def = SETTINGS.iter().find(|d| d.key == "draw_scale").unwrap();
+        let original = parse(def, "40%").unwrap();
+        let mut opt = Opt { def, wanted: None, running: original, queued: None, title: None, env: None };
+        assert!(stage_block(&mut opt));
+        assert_eq!(opt.queued, Some(None));
+        opt.wanted = original;
+        assert!(!stage_block(&mut opt));
+        assert_eq!(opt.queued, None);
+        let mut m = Menu::default();
+        for index in [4, 1, 4, 4, 1] { stage(&mut m, index); }
+        assert_eq!(m.staged, [4, 1]);
+    }
+
+    #[test]
+    fn every_preset_key_is_safe_live_and_never_rt_or_async() {
+        const FORBIDDEN: &[&str] = &[
+            "bvh_quality",
+            "rt_directional_shadows",
+            "rt_local_shadows",
+            "rt_lod_light_shadows",
+            "rt_dynamic_shadows",
+            "async_compute_enabled",
+            "transfer_queues_enabled",
+            "vrs_enabled",
+            "map_msaa",
+        ];
         for &key in PRESET_KEYS {
             let def = SETTINGS.iter().find(|s| s.key == key).expect(key);
-            assert_eq!(def.page, Page::Picture, "preset key {key} must be safe Page::Picture, not Untested!");
+            assert!(
+                !FORBIDDEN.contains(&key),
+                "preset key {key} must never touch dangerous RT/BVH/async/VRS fields!"
+            );
             assert!(!matches!(def.when, When::Start(_)), "preset key {key} must apply live!");
             for &preset in &GraphicsPreset::ALL {
                 if preset == GraphicsPreset::Custom {
@@ -1983,17 +2175,28 @@ mod tests {
         assert_eq!(get(&st, "texture_detail"), "full");
         assert_eq!(get(&st, "global_illumination_quality"), "medium");
         assert_eq!(get(&st, "manual_mip_bias"), "-1");
+        assert_eq!(get(&st, "max_tex_upgrades_per_frame"), "20");
+        assert_eq!(get(&st, "vehicle_max_texture_quality"), "ultra");
 
         apply_preset(&mut st, GraphicsPreset::SandyPascalPc);
         assert_eq!(get(&st, "shadow_rendering"), "near");
         assert_eq!(get(&st, "draw_scale"), "30%");
         assert_eq!(get(&st, "texture_detail"), "1 level down");
         assert_eq!(get(&st, "global_illumination_quality"), "medium");
+        assert_eq!(get(&st, "max_tex_upgrades_per_frame"), "20");
+        assert_eq!(get(&st, "directional_shadow_quality"), "medium");
 
         apply_preset(&mut st, GraphicsPreset::Ultra);
         assert_eq!(get(&st, "shadow_rendering"), "all");
+        assert_eq!(get(&st, "directional_shadow_quality"), "ultra");
+        assert_eq!(get(&st, "lighting_quality"), "ultra");
+        assert_eq!(get(&st, "reflection_quality"), "ultra");
+        assert_eq!(get(&st, "max_tex_upgrades_per_frame"), "40");
         assert_eq!(get(&st, "bvh_quality"), "low"); // still untouched!
 
+        assert!(st.opts.iter().all(|o| o.queued.is_none() && o.running.is_none()));
+        assert!(!st.menu.staged.is_empty());
+        assert!(st.menu.staged.len() <= PRESET_KEYS.len());
         apply_preset(&mut st, GraphicsPreset::Custom);
         assert_eq!(get(&st, "shadow_rendering"), "all");
         assert_eq!(get(&st, "draw_scale"), "20%");

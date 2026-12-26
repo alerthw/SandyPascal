@@ -167,6 +167,13 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     crate::copystat::recorded(started);
 }
 
+/// Closes any open `meshemu` corner batch when a barrier, copy, sync, or wait
+/// may modify or order indirect argument buffers.
+#[inline]
+fn corner_ends(this: This) {
+    with_state(this, |_, state| state.corner_close());
+}
+
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.
@@ -374,6 +381,11 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let membership = if thin::indexed_scheduler() {
+        detach19::Ran::new(lists.len(), ran)
+    } else {
+        detach19::Ran::Sparse(ran)
+    };
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
@@ -385,7 +397,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
         drop(_uploads);
-        if !ran.contains(&i) {
+        if !membership.contains(i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
@@ -740,16 +752,17 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<Detached> = Vec::new();
+    let capacity = lists.len().min(256);
+    let mut taken: Vec<Detached> = Vec::with_capacity(capacity);
     // The lists taken, with the places of their host lists in `taken`.
-    let mut seen = crate::host::FastMap::<This, std::ops::Range<usize>>::default();
-    let mut order = Vec::new();
+    let mut seen = detach19::Places::new(lists.len());
+    let mut order = Vec::with_capacity(capacity);
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some(places) = seen.get(&this) {
-            order.extend(places.clone());
+        if let Some(places) = seen.get(this) {
+            order.extend(places);
             continue;
         }
         let Some(fresh) = spare_list() else {
@@ -949,6 +962,41 @@ extern "system" fn close(this: This) -> HRESULT {
     }
     S_OK
 }
+
+/// Hybrid 22 (`LARP_CARRIERS`): flush segment-end work (including expanded mesh
+/// batches and `prepare_close`) while keeping the underlying host list open for
+/// the next recording segment.
+fn close_segment(this: This) {
+    let _zone = larp_tracy::zone!("list: close");
+    if let Some(host) = host_list(this) {
+        // SAFETY: single translating worker exclusively owns this backing list.
+        unsafe { (*(*this.cast::<List>()).state.get()).flush_kept(host) };
+        host.end_segment();
+    }
+}
+
+/// Hybrid 22 (`LARP_CARRIERS`): start a subsequent title recording segment on
+/// an already-open backing host list without clearing `uploads` or resetting
+/// the native D3D12 command list.
+fn reset_segment(this: This, pipeline: This) {
+    let _zone = larp_tracy::zone!("list: reset");
+    {
+        // SAFETY: single translating worker exclusively owns this backing list.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        // Keep `list.earlier`: a prior `WRITE32/64`-only segment may have split
+        // via `end_at_write` onto `fresh_list()` while `list.gate` stays empty.
+        debug_assert!(list.gate.is_empty());
+        list.gate.clear();
+        list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
+        list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
+        list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    with_state(this, |host, state| {
+        host.begin_segment();
+        crate::cardzones::own(host, crate::cardzones::START);
+        state.begin_segment(pipeline);
+    });
+}
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
@@ -1063,6 +1111,7 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
+    corner_ends(this);
     if barriers.is_null() || count == 0 {
         return 0;
     }
@@ -1389,7 +1438,10 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
-    with_state(this, |host, state| state.flush_mesh_batch_and_pack(host));
+    with_state(this, |host, state| {
+        state.corner_close();
+        state.flush_mesh_batch_and_pack(host);
+    });
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -1416,7 +1468,10 @@ fn unlike(dst: This, src: This) -> bool {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
-    with_state(this, |host, state| state.flush_mesh_batch_and_pack(host));
+    with_state(this, |host, state| {
+        state.corner_close();
+        state.flush_mesh_batch_and_pack(host);
+    });
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     let Some(list) = host_list(this) else {
         return;
@@ -1478,7 +1533,10 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
-    with_state(this, |host, state| state.flush_mesh_batch_and_pack(host));
+    with_state(this, |host, state| {
+        state.corner_close();
+        state.flush_mesh_batch_and_pack(host);
+    });
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
@@ -2002,6 +2060,36 @@ extern "system" fn clear_dsv(
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
     });
+    // Hybrid 28 (`Mode::Temporal` / `LARP_SHADOW_TEMPORAL=1`): match ClearDepthStencilView
+    // 1:1 with temporal shadow draw skipping on the list's exact `frame_id()` so preserved
+    // shadow cascades/slices keep valid depth from the prior frame without blanking.
+    let mut partial_rects = [windows::Win32::Foundation::RECT::default(); 4];
+    let effective_rects = if crate::shadow_rendering::Mode::effective() == crate::shadow_rendering::Mode::Temporal {
+        // SAFETY: live D3D12 depth texture.
+        let d = unsafe { texture.GetDesc() };
+        let first_slice = record
+            .depth_desc()
+            .filter(|desc| {
+                desc.ViewDimension
+                    == windows::Win32::Graphics::Direct3D12::D3D12_DSV_DIMENSION_TEXTURE2DARRAY
+            })
+            .map_or(0, |desc| unsafe { desc.Anonymous.Texture2DArray.FirstArraySlice });
+        match crate::shadow_rendering::temporal_clear_action(
+            record.resource as usize,
+            (d.Width as u32, d.Height, u32::from(d.DepthOrArraySize), first_slice),
+            rects,
+            list.frame_id(),
+        ) {
+            crate::shadow_rendering::ClearAction::Normal => rects,
+            crate::shadow_rendering::ClearAction::Skip => return,
+            crate::shadow_rendering::ClearAction::Partial { rects: r, len } => {
+                partial_rects[..len].copy_from_slice(&r[..len]);
+                Some(&partial_rects[..len])
+            }
+        }
+    } else {
+        rects
+    };
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         // SAFETY: a live resource.
@@ -2025,15 +2113,23 @@ extern "system" fn clear_dsv(
     list.bump_indirect_epoch();
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
-        list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+        list.list.ClearDepthStencilView(
+            dsv,
+            D3D12_CLEAR_FLAGS(flags as i32 & 3),
+            depth,
+            stencil,
+            effective_rects,
+        )
     };
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
-    with_state(this, |host, state| state.flush_mesh_batch_and_pack(host));
+    with_state(this, |host, state| {
+        state.corner_close();
+        state.flush_mesh_batch_and_pack(host);
+    });
     let _zone = larp_tracy::zone_fine!("list: copy memory");
     if let Some(list) = host_list(this)
         && dst != 0
@@ -2199,7 +2295,10 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
-    with_state(this, |host,state| state.flush_mesh_batch_and_pack(host));
+    with_state(this, |host, state| {
+        state.corner_close();
+        state.flush_mesh_batch_and_pack(host);
+    });
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
@@ -2265,6 +2364,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// uses barriers). The cache action records nothing (the host's barriers
 /// make memory visible).
 extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    corner_ends(this);
     #[cfg(feature = "diagnostics")]
     if let Some(list) = host_list(this) {
         crate::barriers::sync_seen(list, true, flags, control, "nothing recorded");
@@ -2275,6 +2375,7 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    corner_ends(this);
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2839,6 +2940,7 @@ impl ValueWait {
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Option<u32>) {
     let _zone = larp_tracy::zone_fine!("list: wait for a memory value");
+    corner_ends(this);
     let wait = ValueWait {
         address,
         comparison,
@@ -2895,6 +2997,7 @@ extern "system" fn wait_value64(
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
+    corner_ends(this);
     if count == 0 {
         return;
     }
@@ -3140,8 +3243,9 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
+mod detach19;
 pub use thin::{set_stream_topology, update_dstorage_pressure};
-pub(crate) use thin::{AheadRecordings, defer_submission};
+pub(crate) use thin::{AheadRecordings, defer_submission, sample_pressure};
 
 /// Configured Windows priority of the list translators, without starting them.
 pub fn translator_priority() -> i32 {

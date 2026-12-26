@@ -177,12 +177,15 @@ Texture2D<float> depth : register(t0);
 RWStructuredBuffer<float4> world : register(u1);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
-float3 seen(int2 p, float2 size) {
-    float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+// Hoisted linear screen-to-view reconstruction (Larp-Navi 21145866/00b2ab3d):
+// eliminates 9 per-tap screen divides and aspect multiplies in `raise`.
+float3 seen_fast(int2 p, int2 max_p, float2 xy_scale, float2 xy_bias) {
+    float d = depth.Load(int3(clamp(p, int2(0, 0), max_p), 0));
     float z = min(near / max(d, 1e-7), 1000.0);
-    float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
-    return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
+    return float3((float2(p) * xy_scale + xy_bias) * z, z);
 }
+
+static const float AO_RADII[4] = { 0.35355339, 0.61237244, 0.79056942, 0.93541435 };
 
 #ifdef REDUCE_SKY
 // Read-only reduction of RAGE's world-space 128x128x6 sky cubemap.
@@ -291,13 +294,20 @@ void guard_air(uint3 at : SV_DispatchThreadID) {
 #if defined(MISS) || defined(MISS_U32)
 // Only read the group's snapshot. Sampling adjacent groups through the
 // in-place UAV would make the result depend on dispatch scheduling.
-groupshared float miss_peak[64];
+// Within-tile snapshot only. Keep two chroma differences to distinguish
+// coherent coloured reflections from isolated saturated miss pixels.
+groupshared float3 miss_peak[64];
 float3 limit_isolated(float3 c, uint2 p, uint lane, inout bool modified) {
     float peak = max(c.r, max(c.g, c.b));
-    miss_peak[lane] = peak;
+    float2 hue = (c.rb - c.gg) / max(peak, 0.001);
+    miss_peak[lane] = float3(peak, hue);
     GroupMemoryBarrierWithGroupSync();
 
-    [branch] if (chroma_scrub > 0.5 && peak > 0.08) {
+    // AlphaSky only. Mixed red/green blocks on dark glass can each have
+    // several same-colour neighbours, defeating the single-spike test.
+    bool glass = refl_cap_mult > 0.95 && world[3].a < 0.14;
+    bool check_mix = glass && peak > 0.005 && abs(hue.x) > 0.30;
+    [branch] if (chroma_scrub > 0.5 && (peak > 0.08 || check_mix)) {
         // Shift the window inward on tile edges. An ordinary clipped
         // radius-one stencil has only three neighbors at 8x8 corners, so
         // those lanes used to escape the five-neighbor test every frame.
@@ -305,13 +315,18 @@ float3 limit_isolated(float3 c, uint2 p, uint lane, inout bool modified) {
         uint2 extent = min(uint2(width, height) - (p - local), 8u);
         uint2 origin = min(max(local, 1u) - 1u, max(extent, 3u) - 3u);
         float first = 0.0, second = 0.0;
+        float support = 0.0;
+        float opposite = 0.0;
         [unroll] for (uint y = 0u; y < 3u; ++y) {
             [unroll] for (uint x = 0u; x < 3u; ++x) {
                 uint2 q = origin + uint2(x, y);
                 // Inactive lanes put zero into the snapshot before the
                 // barrier. The origin is always in [0,5] on either axis.
-                float sample_peak = miss_peak[q.y * 8u + q.x];
-                float v = all(q == local) ? 0.0 : sample_peak;
+                float3 sample_data = miss_peak[q.y * 8u + q.x];
+                float v = all(q == local) ? 0.0 : sample_data.x;
+                float2 diff = abs(sample_data.yz - hue);
+                opposite += float(v > peak * 0.20 && sample_data.y * hue.x < -0.09);
+                support += float(v > peak * 0.25 && max(diff.x, diff.y) < 0.24);
                 second = max(second, min(first, v));
                 first = max(first, v);
             }
@@ -319,10 +334,27 @@ float3 limit_isolated(float3 c, uint2 p, uint lane, inout bool modified) {
         // A single neighboring spike must not protect its twin. Keep
         // highlights with two comparable neighbors and limit an isolated
         // pair more gently than a single firefly. Scale RGB uniformly.
-        float cap = max(0.08, max(2.5 * second, 0.5 * first));
-        if (min(extent.x, 3u) * min(extent.y, 3u) >= 6u && peak > cap) {
-            modified = true;
-            c *= cap / peak;
+        if (min(extent.x, 3u) * min(extent.y, 3u) >= 6u) {
+            // Preserve structure: never blur RGB or sample outside this snapshot.
+            float cap = max(0.08, max(2.15 * second, 0.45 * first));
+            if (peak > cap) {
+                modified = true;
+                c *= cap / peak;
+            }
+            float chroma = max(abs(hue.x), abs(hue.y));
+            // Keep coherent tail lamps, neutral highlights, daylight and
+            // opaque surfaces. Use the existing tile, no new texture reads.
+            if (check_mix && opposite >= 2.0) {
+                float conflict = saturate((opposite - 1.0) * 0.45);
+                float weight = conflict * smoothstep(0.30, 0.70, abs(hue.x))
+                    * (1.0 - smoothstep(0.045, 0.14, world[3].a));
+                c = lerp(c, dot(c, LUMA).xxx, weight * 0.88);
+                modified = true;
+            } else if (peak > 0.08 && support < 2.0 && chroma > 0.45) {
+                float pull = saturate((chroma - 0.45) * 2.0) * (0.70 - support * 0.28);
+                c = lerp(c, dot(c, LUMA).xxx, pull);
+                modified = true;
+            }
         }
     }
     return c;
@@ -363,7 +395,13 @@ float3 tame_miss_spike(float3 c, out bool modified) {
             modified = true;
         }
     }
+    // The transparent sky fallback has no material ID. Only roll off its
+    // high, near-neutral daylight tail. Leave coloured lights and night alone.
     float knee = max(world[3].a * refl_cap_mult, 0.22);
+    if (chroma_scrub > 0.5 && refl_cap_mult > 0.95 && peak > 0.08) {
+        float white = smoothstep(0.75, 0.98, min(c.r, min(c.g, c.b)) / peak);
+        knee *= 1.0 - 0.18 * white * smoothstep(0.20, 0.50, world[3].a);
+    }
     float ceil_val = max(knee * 2.4, 0.55);
     // Scale all channels together so valid blue/green water reflections
     // retain their color. The soft peak limit still bounds indoor spikes.
@@ -447,6 +485,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 was = unpack(light[p]);
     float ref = max(world[3].a, 0.05);
     float3 floor_rgb = max(world[3].rgb * level, float3(1.0, 0.96, 0.92) * floor_min);
+    // Bright neutral probe leaks can wash out fine silhouettes even when
+    // the night-time chroma scrub is inactive. Keep the original soft knee.
     float soft = ref * (tile_cap_mult * 0.65);
     float top = ref * tile_cap_mult;
     float peak = max(was.r, max(was.g, was.b));
@@ -469,6 +509,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
         if (peak > soft) {
             float excess = peak - soft;
             float room = max(top - soft, 0.05);
+            float white = smoothstep(0.72, 0.97, min_c / max(peak, 1e-5));
+            room *= 1.0 - 0.35 * white * smoothstep(0.25, 0.55, ref) * chroma_scrub;
             float mapped = soft + room * (excess / (excess + room));
             was *= (mapped / peak);
             peak = mapped;
@@ -482,14 +524,21 @@ void raise(uint3 at : SV_DispatchThreadID) {
             return;
         }
     }
-    float3 c = seen(p, size);
+    float2 inv_size = 1.0 / size;
+    int2 max_p = max(int2(int(width) - 1, int(height) - 1), int2(0, 0));
+    float tan_x = tan_y * (size.x * inv_size.y);
+    float2 xy_scale = float2(2.0 * tan_x * inv_size.x, -2.0 * tan_y * inv_size.y);
+    float2 xy_bias = float2(tan_x * (inv_size.x - 1.0), tan_y * (1.0 - inv_size.y));
+    float3 c = seen_fast(p, max_p, xy_scale, xy_bias);
     // Local geometric crease AO (purely local 0.6m neighborhood, zero camera-framing dependence).
     float open = 1.0;
     float px = min(radius * size.y / (2.0 * tan_y * c.z), 40.0);
-    float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
-        float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
-        float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+        float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
+        float3 l = seen_fast(p + int2(-1, 0), max_p, xy_scale, xy_bias);
+        float3 r = seen_fast(p + int2(1, 0), max_p, xy_scale, xy_bias);
+        float3 u = seen_fast(p + int2(0, -1), max_p, xy_scale, xy_bias);
+        float3 d = seen_fast(p + int2(0, 1), max_p, xy_scale, xy_bias);
         float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
         float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
         float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
@@ -500,15 +549,17 @@ void raise(uint3 at : SV_DispatchThreadID) {
         sincos(noise * 6.2831853, s0, c0);
         float2 dir = float2(c0, s0);
         const float2 rot = float2(-0.73736888, 0.67549029);
-        for (int i = 0; i < N; i++) {
-            float2 o = dir * (sqrt((i + 0.5) / N) * px);
-            float3 v = seen(p + int2(round(o)), size) - c;
+        float inv_r2 = 1.0 / max(radius * radius, 1e-6);
+        float bias_z = 0.004 * c.z + 0.005;
+        [unroll] for (int i = 0; i < N; i++) {
+            float2 o = dir * (AO_RADII[i] * px);
+            float3 v = seen_fast(p + int2(round(o)), max_p, xy_scale, xy_bias) - c;
             float vv = dot(v, v);
-            float over = dot(v, n) - 0.004 * c.z - 0.005;
-            sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+            float over = dot(v, n) - bias_z;
+            sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_r2);
             dir = float2(dir.x * rot.x - dir.y * rot.y, dir.x * rot.y + dir.y * rot.x);
         }
-        float ao = saturate(1.0 - strength * 1.4 * sum / N);
+        float ao = saturate(1.0 - strength * 1.4 * sum * 0.25);
         open = lerp(0.40, 1.0, ao);
     }
 
@@ -684,6 +735,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             level,
             constant,
             refl = refl_on(),
+            packed = views.image_packed.is_some(),
+            chroma = chroma_scrub(),
             "ambient: world-space camera-independent GI stand-in active"
         );
     }

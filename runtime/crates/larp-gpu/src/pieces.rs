@@ -779,7 +779,13 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
+    let (read, how) = read_system(system, into);
+    match how {
+        SystemRead::InPlace => add(IN_PLACE, 1),
+        SystemRead::Faulted => add(IN_PLACE_FAULTED, 1),
+        SystemRead::Guarded => {}
+    }
+    if !read {
         add(UNREADABLE, 1);
     }
     let mut g = state();
@@ -798,6 +804,70 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         at: offset_in + at,
         len: len as u64,
     });
+}
+
+/// `LARP_PIECES_READ_IN_PLACE` (on unless `0`, `off`, `false` or `no`): a
+/// piece's system copy in the streaming allocator's arena is read where it
+/// is ([`read_system`]). Off, through the guarded reader alone, as before.
+/// Read once.
+fn read_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_PIECES_READ_IN_PLACE").ok().is_some_and(|v| {
+            ["0", "off", "false", "no"]
+                .iter()
+                .any(|s| v.trim().eq_ignore_ascii_case(s))
+        });
+        if !on {
+            tracing::info!("pieces: system copies are read through the kernel (LARP_PIECES_READ_IN_PLACE=0)");
+        }
+        on
+    })
+}
+
+/// How a piece's system copy was read ([`read_system`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SystemRead {
+    /// Copied where it is, with no call into the system.
+    InPlace,
+    /// The copy in place faulted, and the guarded reader was asked.
+    Faulted,
+    /// By the guarded reader alone (`crate::host::read_title`).
+    Guarded,
+}
+
+/// The `into.len()` bytes of a piece's system copy at `system` into `into`
+/// (upload memory of ours: written, never read). Whether every byte was
+/// read, and how.
+fn read_system(system: usize, into: &mut [u8]) -> (bool, SystemRead) {
+    let in_arena = read_in_place() && crate::pager::in_arena(system, into.len());
+    read_system_with(
+        system,
+        into,
+        in_arena,
+        |src, dst, len| {
+            #[cfg(feature = "diagnostics")]
+            crate::regions::read_any(src as usize, len);
+            crate::safecopy::copy_known(src, dst, len)
+        },
+        crate::host::read_title,
+    )
+}
+
+fn read_system_with(
+    system: usize,
+    into: &mut [u8],
+    in_arena: bool,
+    in_place: impl FnOnce(*const u8, *mut u8, usize) -> bool,
+    guarded: impl FnOnce(*const u8, &mut [u8]) -> bool,
+) -> (bool, SystemRead) {
+    if !in_arena {
+        return (guarded(system as *const u8, into), SystemRead::Guarded);
+    }
+    if in_place(system as *const u8, into.as_mut_ptr(), into.len()) {
+        return (true, SystemRead::InPlace);
+    }
+    (guarded(system as *const u8, into), SystemRead::Faulted)
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
@@ -1165,7 +1235,9 @@ mod at {
     pub(super) const ENDED_NO_PIECE: usize = 53;
     pub(super) const COPY_WAITS: usize = 54;
     pub(super) const RECTS_GONE: usize = 55;
-    pub(super) const COUNTS: usize = 56;
+    pub(super) const IN_PLACE: usize = 56;
+    pub(super) const IN_PLACE_FAULTED: usize = 57;
+    pub(super) const COUNTS: usize = 58;
 }
 use at::*;
 
@@ -1370,7 +1442,8 @@ pub(crate) fn report(frames: f64) {
          buffers made {:.3}, own buffers made {:.3}; now \
          {live} pieces ({} MB), {large} large buffers, {own} own buffers, {resting} spaces waiting, {:.1} MB up \
          waiting; refused (served from title memory) {}: no slot {}, no buffer {}; upload memory refused {}, reads \
-         not all there {}, waits for upload memory {:.2} ({:.2} gave up after 1 s)",
+         not all there {}, system copies read in place {:.2} (of them faulted and read through the kernel {}), waits \
+         for upload memory {:.2} ({:.2} gave up after 1 s)",
         per(MADE),
         per(MADE + 1),
         per(MADE + 2),
@@ -1397,6 +1470,8 @@ pub(crate) fn report(frames: f64) {
         c[NO_BUFFER],
         c[NO_UPLOAD],
         c[UNREADABLE],
+        per(IN_PLACE) + per(IN_PLACE_FAULTED),
+        c[IN_PLACE_FAULTED],
         per(WAITS),
         per(WAIT_TIMEOUTS),
     );
@@ -1513,5 +1588,123 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod system_read_tests {
+    use super::*;
+
+    fn source(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i ^ (i >> 8) ^ 0x5a) as u8).collect()
+    }
+
+    #[test]
+    fn a_system_copy_in_the_arena_is_copied_where_it_is_and_the_kernel_is_not_asked() {
+        let src = source(5000);
+        let mut into = vec![0xccu8; src.len()];
+        let how = read_system_with(
+            src.as_ptr() as usize,
+            &mut into,
+            true,
+            |from, to, len| {
+                assert_eq!((from, len), (src.as_ptr(), src.len()));
+                // SAFETY: the test's buffers, `len` bytes each.
+                unsafe { std::ptr::copy_nonoverlapping(from, to, len) };
+                true
+            },
+            |_, _| panic!("the guarded reader was asked for a copy read in place"),
+        );
+        assert_eq!(how, (true, SystemRead::InPlace));
+        assert_eq!(into, src);
+    }
+
+    #[test]
+    fn a_fault_in_place_asks_the_guarded_reader_which_writes_every_byte_again() {
+        let src = source(5000);
+        let mut into = vec![0xccu8; src.len()];
+        let how = read_system_with(
+            src.as_ptr() as usize,
+            &mut into,
+            true,
+            |_, to, len| {
+                // SAFETY: the test's destination, `len` bytes.
+                unsafe { std::ptr::write_bytes(to, 0xee, len / 2) };
+                false
+            },
+            |from, into| {
+                // SAFETY: the test's source, as long as `into`.
+                into.copy_from_slice(unsafe { std::slice::from_raw_parts(from, into.len()) });
+                true
+            },
+        );
+        assert_eq!(how, (true, SystemRead::Faulted));
+        assert_eq!(into, src, "bytes written before the fault are left in the upload");
+        let how = read_system_with(src.as_ptr() as usize, &mut into, true, |_, _, _| false, |_, _| false);
+        assert_eq!(how, (false, SystemRead::Faulted));
+    }
+
+    #[test]
+    fn outside_the_arena_or_switched_off_only_the_guarded_reader_reads() {
+        let src = source(300);
+        let mut into = vec![0u8; src.len()];
+        for readable in [true, false] {
+            let how = read_system_with(
+                src.as_ptr() as usize,
+                &mut into,
+                false,
+                |_, _, _| panic!("read in place outside the arena"),
+                |from, into| {
+                    assert_eq!(from, src.as_ptr());
+                    into.copy_from_slice(&src);
+                    readable
+                },
+            );
+            assert_eq!(how, (readable, SystemRead::Guarded));
+        }
+        assert_eq!(into, src);
+        into.fill(0);
+        assert_eq!(read_system(src.as_ptr() as usize, &mut into), (true, SystemRead::Guarded));
+        assert_eq!(into, src);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn decommitted_pages_fault_into_the_kernels_read_and_the_next_copy_is_in_place_again() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        let real = |system: usize, into: &mut [u8]| {
+            read_system_with(system, into, true, crate::safecopy::copy_known, crate::host::read_title)
+        };
+        // SAFETY: three pages of our own, reserved and committed.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!base.is_null());
+        let src = source(3 * PAGE);
+        // SAFETY: the pages just committed.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), base, src.len()) };
+        let mut into = vec![0xccu8; 3 * PAGE];
+        assert_eq!(real(base as usize, &mut into), (true, SystemRead::InPlace));
+        assert_eq!(into, src);
+        let mut part = vec![0u8; PAGE + 123];
+        assert_eq!(real(base as usize + 1000, &mut part), (true, SystemRead::InPlace));
+        assert_eq!(part, src[1000..1000 + PAGE + 123]);
+
+        // SAFETY: a page of our allocation.
+        assert_ne!(unsafe { VirtualFree(base.add(PAGE).cast(), PAGE, MEM_DECOMMIT) }, 0);
+        assert_eq!(real(base as usize, &mut into), (false, SystemRead::Faulted));
+        let mut first = vec![0u8; PAGE];
+        assert_eq!(real(base as usize, &mut first), (true, SystemRead::InPlace));
+        assert_eq!(first, src[..PAGE]);
+
+        // SAFETY: the page decommitted above, inside our reservation.
+        assert!(!unsafe { VirtualAlloc(base.add(PAGE).cast(), PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        assert_eq!(real(base as usize, &mut into), (true, SystemRead::InPlace));
+        assert_eq!(into[..PAGE], src[..PAGE]);
+        assert_eq!(into[PAGE..2 * PAGE], [0u8; PAGE]);
+        assert_eq!(into[2 * PAGE..], src[2 * PAGE..]);
+        // SAFETY: our whole allocation, released once.
+        assert_ne!(unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) }, 0);
     }
 }

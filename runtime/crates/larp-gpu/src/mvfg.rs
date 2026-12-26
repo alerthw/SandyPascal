@@ -546,13 +546,18 @@ impl Context {
         // resources that live at least as long as the list (the context's, kept by the caller until its lists have
         // run; the caller's inputs and pictures, likewise).
         unsafe {
+            // PREP writes only dilated vectors. CLEAR writes keys and level 0.
+            // Their common consumer KEYS still waits for both, via CLEAR's UAV barrier.
+            let pair_first = crate::hybrid18::on();
             let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
                 list.SetPipelineState(&shared.pipelines[pass]);
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
                 list.SetComputeRootDescriptorTable(1, table);
                 let (x, y) = groups(size);
                 list.Dispatch(x, y, 1);
-                list.ResourceBarrier(std::slice::from_ref(&all_uav));
+                if pass != PREP || !pair_first {
+                    list.ResourceBarrier(std::slice::from_ref(&all_uav));
+                }
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);

@@ -378,6 +378,8 @@ pub(crate) struct State {
     graphics: Vec<Root>,
     compute: Vec<Root>,
     vertex: [VertexView; 32],
+    /// High-water mark of title vertex bindings in this recording (`v0.9.0-cpu60 8385a72d`).
+    vertex_end: usize,
     index: IndexView,
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
@@ -487,6 +489,8 @@ pub(crate) struct State {
     /// table indices (`0..PERSISTENT_FAST`), with a hash-map fallback for any
     /// higher index: avoids per-draw hash lookups in `stage_lists`.
     persistent_fast: Vec<Option<Box<Built>>>,
+    /// Bitset of occupied slots in `persistent_fast` (`v0.9.0-cpu60 8385a72d`).
+    persistent_used: [u64; PERSISTENT_FAST.div_ceil(64)],
     persistent: crate::host::FastMap<u32, Box<Built>>,
     /// Recycled persistent tables, bounded by count and retained bytes.
     built_pool: BuiltPool,
@@ -510,11 +514,16 @@ pub(crate) struct State {
     /// `(list_id, refresh_epoch, indirect_epoch)` changes.
     table_const_raw_epoch: (u64, u64, u64),
     table_const_raw_srv: crate::host::FastMap<(usize, usize, u64, u64), u32>,
-    /// Per-list cache of single-table stage `Source::Own` scratch placements for
-    /// standing tables with `built.bytes` overlapping `table_plan.slot_bits`,
-    /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
+    /// Per-list cache of stage `Source::Own` scratch placements for standing
+    /// tables with `built.bytes` overlapping `table_plan.slot_bits` (multi-table
+    /// safe in Hybrid 25), keyed by `(built_chunk, built_offset, table_plan_ptr)`.
     own_cache_list: u64,
-    own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
+    own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize, Option<Box<[u32]>>)>,
+    /// 1-entry MRU for `own_table_cache` (avoids hashing on repeated draws).
+    last_own_table: ((usize, u64, usize), (usize, u64, usize)),
+    /// Hybrid 25: per-list 16-slot direct-mapped cache for root SRVs/CBVs across
+    /// consecutive draws sharing buffers, invalidated on scope change via generation bump.
+    root_view_cache: RootViewCache,
     /// 1-entry MRU for `list_views`: `(heap_key, chunk, view_slot)`.
     last_list_view: (usize, usize, u32),
     /// Cached `stage::region_in(&host.heap)` result for `self.heaps[0]`:
@@ -545,6 +554,12 @@ pub(crate) struct State {
     /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
     /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
     rect_indirect_cache: Option<RectIndirectCache>,
+    /// Open batch of indirect mesh records converted into single-step corner
+    /// `DrawInstanced` records (`crate::meshemu::Batch`).
+    corner: Option<crate::meshemu::Batch>,
+    /// Cached `DRAW` command signature (stride `meshemu::SLOT`) for single-step
+    /// corner draws, avoiding per-draw `SIGNATURES` mutex + COM AddRef/Release.
+    corner_sig: Option<CachedSig>,
     /// `(list.id(), Arc::as_ptr(fed_copy))` once this list has already held
     /// the fed heap copy, avoiding redundant `Shadow::refresh` calls on
     /// subsequent `BYTES_IN_HEAP` / fed-heap constant entries in release builds.
@@ -561,6 +576,57 @@ pub(crate) struct State {
     noted_pipelines: crate::host::FastSet<usize>,
     /// Buffered free-threaded `IUnknown` holds flushed via `HostList::keep_batch`.
     kept_unk: Vec<KeptUnk>,
+    /// Pinned indirect argument/count `Shadow` Arcs moved out across `execute_indirect`
+    /// and restored on return to eliminate 6-core `Arc` refcount ping-pong per draw.
+    indirect_args_pin: Option<IndirectPin>,
+    indirect_count_pin: Option<IndirectPin>,
+}
+
+/// Pinned `Shadow` span kept on [`State`] so consecutive `execute_indirect`
+/// draws reading the same indirect argument or count buffer reuse the `Arc`
+/// via `Option::take()` without atomic refcount increment/decrement traffic.
+struct IndirectPin {
+    seq: u64,
+    frame: u64,
+    from: u64,
+    until: u64,
+    entry_end: u64,
+    shadow: std::sync::Arc<crate::shadow::Shadow>,
+}
+
+impl IndirectPin {
+    #[inline]
+    fn matches(&self, seq: u64, frame: u64, address: u64, end: u64) -> bool {
+        self.seq == seq && self.frame == frame && self.from <= address && address < self.until && end <= self.entry_end
+    }
+}
+
+enum IndirectShadow {
+    Fed(&'static std::sync::Arc<crate::shadow::Shadow>),
+    Pinned(IndirectPin),
+    Owned(std::sync::Arc<crate::shadow::Shadow>),
+}
+
+impl IndirectShadow {
+    #[inline]
+    fn restore(self, slot: &mut Option<IndirectPin>) {
+        if let Self::Pinned(pin) = self {
+            *slot = Some(pin);
+        }
+    }
+}
+
+impl std::ops::Deref for IndirectShadow {
+    type Target = std::sync::Arc<crate::shadow::Shadow>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Fed(s) => s,
+            Self::Pinned(p) => &p.shadow,
+            Self::Owned(s) => s,
+        }
+    }
 }
 
 /// Free-threaded D3D12 `IUnknown` hold buffered on `State` until list close/cut.
@@ -839,6 +905,42 @@ impl Memo {
     fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
         self.find_ref(address, len, asker).cloned()
     }
+
+    /// Resolves an indirect argument or count buffer into an [`IndirectShadow`],
+    /// taking `pin` by move when it already covers `(address, len)` at the current
+    /// `(stage::seq, frame)` so consecutive draws avoid `Arc::clone`/`Arc::drop`.
+    fn take_indirect(
+        &mut self,
+        pin: &mut Option<IndirectPin>,
+        address: u64,
+        len: u64,
+        asker: Asker,
+    ) -> Option<IndirectShadow> {
+        if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
+            return Some(IndirectShadow::Fed(fed));
+        }
+        let end = address.checked_add(len.max(1))?;
+        let seq = crate::descriptor::stage::seq();
+        let frame = crate::frame::current();
+        if let Some(p) = pin.as_ref()
+            && p.matches(seq, frame, address, end)
+        {
+            p.shadow.used_again();
+            return Some(IndirectShadow::Pinned(pin.take().unwrap()));
+        }
+        let shadow = self.find_ref(address, len, asker)?.clone();
+        if self.range_count > 0
+            && self.seq == seq
+            && self.frame == frame
+            && let (from, until, entry_end) = self.range_bounds[0]
+            && from <= address
+            && address < until
+            && end <= entry_end
+        {
+            return Some(IndirectShadow::Pinned(IndirectPin { seq, frame, from, until, entry_end, shadow }));
+        }
+        Some(IndirectShadow::Owned(shadow))
+    }
 }
 
 /// Diagnostics builds: every kept answer
@@ -921,7 +1023,7 @@ struct Scratch {
     values: Vec<u32>,
     /// The tables' user-data dwords of a stage that reads its tables
     /// through lists, by root parameter ([`State::table_lists`]).
-    made: Vec<(u8, u32)>,
+    made: TableOffsets,
     /// [`State::memory_ready`]: the root views' addresses and the root
     /// constants.
     addresses: Vec<u64>,
@@ -931,6 +1033,34 @@ struct Scratch {
     // Allocate on first use. Each stage can then borrow the rest of State
     // while moving just one pointer out and back.
     tables: Option<Box<TableScratch>>,
+}
+
+/// Direct-indexed table user-data offsets (`offset * 8`, so `u32::MAX` is an
+/// unambiguous missing sentinel). Eliminates per-dword linear scans in `bind_from`.
+#[derive(Default)]
+struct TableOffsets(Vec<u32>);
+
+impl TableOffsets {
+    #[inline]
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[inline]
+    fn insert(&mut self, slot: u8, offset: u64) {
+        let i = usize::from(slot);
+        if i >= self.0.len() {
+            self.0.resize(i + 1, u32::MAX);
+        }
+        if self.0[i] == u32::MAX {
+            self.0[i] = (offset * 8) as u32;
+        }
+    }
+
+    #[inline]
+    fn get(&self, slot: u8) -> Option<u32> {
+        self.0.get(usize::from(slot)).copied().filter(|&v| v != u32::MAX)
+    }
 }
 
 /// Temporary data for the tables of one shader stage.
@@ -953,9 +1083,13 @@ struct TableScratch {
 struct TableSnapshot {
     entries: Vec<[u64; 4]>,
     halves: Vec<[u64; 4]>,
+    handles: Vec<u64>,
+    indices: Vec<usize>,
+    sparse: Vec<[u64; 4]>,
 }
 
 impl TableSnapshot {
+    #[cfg(test)]
     fn capture(
         &mut self,
         built: &Built,
@@ -1002,6 +1136,133 @@ impl TableSnapshot {
         self.halves.clear();
         self.halves.extend(halves.iter().map(|&dword| read(dword / 8)));
     }
+
+    /// Snapshot all `entries` of a table that lies wholly inside the heap (`count <= in_heap`)
+    /// using one batched stripe pass per 32 records and zero pre-fill.
+    #[inline]
+    fn capture_table_all(&mut self, table: u64, entries: &[u32]) {
+        use crate::descriptor::{read_records_table_batch, read_records_table_batch_uninit};
+        let len = entries.len();
+        if len <= self.entries.len() {
+            self.entries.truncate(len);
+            read_records_table_batch(table, entries, crate::tablefill::INDEX, &mut self.entries);
+        } else {
+            self.entries.clear();
+            self.entries.reserve(len);
+            read_records_table_batch_uninit(
+                table,
+                entries,
+                crate::tablefill::INDEX,
+                &mut self.entries.spare_capacity_mut()[..len],
+            );
+            // SAFETY: `read_records_table_batch_uninit` initializes every element in `..len`.
+            unsafe { self.entries.set_len(len) };
+        }
+    }
+
+    /// Batched, zero-fill-free table snapshot sharing one stripe validation pass
+    /// per 32 records across both full (`all`) and sparse standing reads.
+    fn capture_batched(
+        &mut self,
+        built: &Built,
+        all: bool,
+        dirty: u8,
+        reads: Reads<'_>,
+        halves: &[u32],
+        table: u64,
+        in_heap: u32,
+    ) {
+        use crate::descriptor::{read_records_handles, read_records_handles_uninit};
+        let handle = |k: u32| {
+            if k < in_heap {
+                table.checked_add(u64::from(k) * 32).unwrap_or(0)
+            } else {
+                0
+            }
+        };
+        let len = built.entries.len();
+        self.handles.clear();
+        if all && built.count <= in_heap {
+            self.capture_table_all(table, &built.entries);
+        } else if all {
+            self.handles
+                .extend(built.entries.iter().map(|&e| handle(e & crate::tablefill::INDEX)));
+            if len <= self.entries.len() {
+                self.entries.truncate(len);
+                read_records_handles(&self.handles, &mut self.entries);
+            } else {
+                self.entries.clear();
+                self.entries.reserve(len);
+                read_records_handles_uninit(&self.handles, &mut self.entries.spare_capacity_mut()[..len]);
+                // SAFETY: `read_records_handles_uninit` initializes every element in `..len`.
+                unsafe { self.entries.set_len(len) };
+            }
+        } else {
+            self.indices.clear();
+            let only_owed = built.bytes.is_empty() && built.lasts_mask & dirty == 0;
+            let mut max_idx = 0usize;
+            let mut take = |k: u32| {
+                if let Some(&i) = built.at.get(k as usize)
+                    && i != 0
+                {
+                    let idx = usize::from(i) - 1;
+                    max_idx = max_idx.max(idx + 1);
+                    self.indices.push(idx);
+                    self.handles.push(handle(k));
+                }
+            };
+            for (at, mut bits) in reads.bits.iter().copied().enumerate() {
+                if only_owed {
+                    bits &= built.owing.get(at).copied().unwrap_or(0);
+                }
+                while bits != 0 {
+                    take(at as u32 * 64 + bits.trailing_zeros());
+                    bits &= bits - 1;
+                }
+            }
+            for &k in reads.picks {
+                if !reads.names(k) && (!only_owed || built.owes(k)) {
+                    take(k);
+                }
+            }
+            let sparse_len = self.handles.len();
+            if sparse_len > 0 {
+                if self.entries.len() < max_idx {
+                    self.entries.resize(max_idx, [0; 4]);
+                }
+                if sparse_len <= self.sparse.len() {
+                    self.sparse.truncate(sparse_len);
+                    read_records_handles(&self.handles, &mut self.sparse);
+                } else {
+                    self.sparse.clear();
+                    self.sparse.reserve(sparse_len);
+                    read_records_handles_uninit(&self.handles, &mut self.sparse.spare_capacity_mut()[..sparse_len]);
+                    // SAFETY: `read_records_handles_uninit` initializes every element in `..sparse_len`.
+                    unsafe { self.sparse.set_len(sparse_len) };
+                }
+                for (&i, &record) in self.indices.iter().zip(&self.sparse) {
+                    self.entries[i] = record;
+                }
+            }
+        }
+        if halves.is_empty() {
+            self.halves.clear();
+        } else {
+            self.handles.clear();
+            self.handles.extend(halves.iter().map(|&dword| handle(dword / 8)));
+            let n = halves.len();
+            if n <= self.halves.len() {
+                self.halves.truncate(n);
+                read_records_handles(&self.handles, &mut self.halves);
+            } else {
+                self.halves.clear();
+                self.halves.reserve(n);
+                read_records_handles_uninit(&self.handles, &mut self.halves.spare_capacity_mut()[..n]);
+                // SAFETY: `read_records_handles_uninit` initializes every element in `..n`.
+                unsafe { self.halves.set_len(n) };
+            }
+        }
+    }
 }
 
 /// Resolve the captured generation, including constants encoded in the record.
@@ -1042,7 +1303,7 @@ impl Scratch {
         use crate::host::Reuse;
         let Scratch { values, made, addresses, constants, rtvs, tables } = self;
         values.reuse();
-        made.reuse();
+        made.0.reuse();
         addresses.reuse();
         constants.reuse();
         rtvs.reuse();
@@ -1113,11 +1374,7 @@ impl State {
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
         self.table_slots.iter_mut().flatten().for_each(SlotTable::reuse);
-        for slot in &mut self.persistent_fast {
-            if let Some(built) = slot.take() {
-                self.built_pool.recycle(built);
-            }
-        }
+        self.built_pool.recycle_fast(&mut self.persistent_fast, &mut self.persistent_used);
         for (_, built) in self.persistent.drain() {
             self.built_pool.recycle(built);
         }
@@ -1129,6 +1386,8 @@ impl State {
         self.table_const_raw_srv.clear();
         self.own_cache_list = 0;
         self.own_table_cache.clear();
+        self.last_own_table = ((0, 0, 0), (0, 0, 0));
+        self.root_view_cache.invalidate();
         self.transient_tables.invalidate();
         self.last_list_view = (0, 0, 0);
         self.tables_gone = true;
@@ -1240,10 +1499,13 @@ struct Built {
     /// A transient table's, for a build from the list of the fill before
     /// at this root slot ([`State::stand`]): whether a list stood here when
     /// the fill now bound was bound ([`State::set_table`]), the layout the
-    /// list was built from, and by entry the 32 bytes of the record its
-    /// word was found from (`[0; 4]` for none / past the heap's end).
+    /// list was built from, the streaming `stage::seq` under which its words
+    /// were validated (`LARP_TRANSIENT_KEEP_ON_STREAM`), and by entry the
+    /// 32 bytes of the record its word was found from (`[0; 4]` for none /
+    /// past the heap's end).
     prior: bool,
     layout: u64,
+    revision_seq: u64,
     records: Vec<[u64; 4]>,
     /// The entries and the bytes' slots of the list before, while a build
     /// reads them (kept for their room).
@@ -1307,6 +1569,9 @@ struct SlotTable {
     table: u64,
     described: Described,
     used: bool,
+    /// Monotonic generation bumped on every transient/unfilled table binding in this slot
+    /// so `draw/pascal.rs` can prove zero table rewrite occurred between coalesced mesh draws.
+    fill_gen: u64,
     built: Box<Built>,
 }
 
@@ -1322,8 +1587,10 @@ impl SlotTable {
     fn forget(&mut self) {
         self.table = 0;
         self.described = Described::None;
-        self.used = false;
-        self.built.reuse();
+        self.fill_gen = self.fill_gen.wrapping_add(1);
+        // Skip resetting `Built` for slots never touched since the last reuse (`8385a72d`).
+        self.reuse();
+        debug_assert!(!self.built.made && !self.built.prior && self.built.words.is_empty());
     }
 }
 
@@ -1353,6 +1620,21 @@ struct BuiltPool {
 }
 
 impl BuiltPool {
+    /// Ascending bitset scan preserves which boxes survive the pool budget (`8385a72d`).
+    fn recycle_fast(&mut self, slots: &mut [Option<Box<Built>>], used: &mut [u64]) {
+        for (group, mask) in used.iter_mut().enumerate() {
+            let mut bits = std::mem::take(mask);
+            while bits != 0 {
+                let i = group * 64 + bits.trailing_zeros() as usize;
+                if let Some(built) = slots[i].take() {
+                    self.recycle(built);
+                }
+                bits &= bits - 1;
+            }
+        }
+        debug_assert!(slots.iter().all(Option::is_none));
+    }
+
     fn recycle(&mut self, mut b: Box<Built>) {
         b.reuse();
         let bytes = b.retained_bytes();
@@ -1415,6 +1697,7 @@ impl Built {
         self.offset = src.offset;
         self.prior = false;
         self.layout = src.layout;
+        self.revision_seq = src.revision_seq;
         self.entries.clear();
         self.entries.extend_from_slice(&src.entries);
         self.owing.clear();
@@ -1480,6 +1763,13 @@ impl Built {
                 self.owing[k as usize / 64] |= 1 << (k % 64);
             }
         }
+    }
+
+    /// Whether this list can be built on for the next fill of `count` slots
+    /// (upstream #4761 / `6a669516`): avoids indexing past short vectors.
+    #[inline]
+    fn sized_for(&self, count: u32) -> bool {
+        before_sized_for(count, self.entries.len(), self.records.len(), self.words.len(), self.at.len())
     }
 
     /// Empties the list and drops oversized scratch vectors.
@@ -1595,6 +1885,9 @@ enum Source {
     Table(At),
     /// From this word of `Scratch::words` on.
     Own(usize),
+    /// Hybrid 25: multi-table `own_table_cache` hit (keeps exact word backup
+    /// inside `own_table_cache` in case another table rolls a scratch chunk).
+    CachedOwn((usize, u64, usize)),
 }
 
 const STAGED_MEMO_LEN: usize = 512;
@@ -1680,6 +1973,26 @@ impl StagedMemo {
         (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - STAGED_MEMO_LEN.ilog2())) as usize
     }
 
+    /// Software-prefetch the memo slot and staging entry 3 records ahead
+    /// (`LARP_STAND_PREFETCH`, v0.9.0-cpu60 `d1bcdd2e`).
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn prefetch_ahead(&self, records: &[[u64; 4]], i: usize) {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        let Some(&words) = i.checked_add(3).and_then(|j| records.get(j)) else {
+            return;
+        };
+        let Some(crate::descriptor::DecodedRecord::Staged(r)) = crate::descriptor::record_from_words(words) else {
+            return;
+        };
+        if self.enabled {
+            let entry = &self.entries[Self::index(Self::key(&r))];
+            // SAFETY: addressed entry lives inside `self.entries` owned by this state.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(entry).cast()) };
+        }
+        crate::descriptor::stage::prefetch_entry(&r);
+    }
+
     #[inline]
     fn insert(&mut self, key: u64, slot: u32, texture: bool) {
         if self.enabled && key != 0 {
@@ -1730,13 +2043,51 @@ impl StagedMemo {
     }
 }
 
+#[inline]
+fn before_sized_for(count: u32, entries: usize, records: usize, words: usize, at: usize) -> bool {
+    records == entries && words == count.max(1) as usize && at == words
+}
+
+#[inline]
+fn staged_slot_answers(record: &crate::descriptor::Record, slot: u32) -> bool {
+    crate::descriptor::stage::quick(record).is_some_and(|q| q.index == slot)
+}
+
+/// Revalidate a cached transient table entry after a streaming `stage::seq`
+/// bump (`LARP_TRANSIENT_KEEP_ON_STREAM`, v0.9.0-cpu60 `5d661a04`).
+#[inline]
+fn carry_after_streaming(own: Own, words: [u64; 4], slot: u32) -> bool {
+    match own {
+        Own::None => {
+            crate::descriptor::stage::numbered(slot).is_some()
+                && matches!(
+                    crate::descriptor::record_from_words(words),
+                    Some(crate::descriptor::DecodedRecord::Staged(r)) if staged_slot_answers(&r, slot)
+                )
+        }
+        Own::Place => true,
+        _ => false,
+    }
+}
+
+fn transient_keep_on_stream_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_TRANSIENT_KEEP_ON_STREAM"))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn stand_prefetch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_STAND_PREFETCH"))
+}
+
 #[inline(always)]
 fn records_eq_nonzero(a: &[u64; 4], b: &[u64; 4]) -> bool {
     let diff = (a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]);
     (diff == 0) & ((b[0] | b[1] | b[2] | b[3]) != 0)
 }
 
-const TRANSIENT_SETS: usize = 64;
+const TRANSIENT_SETS: usize = 128;
 const TRANSIENT_MAX_ENTRIES: usize = 32;
 const TRANSIENT_MAX_SLOTS: u32 = 256;
 const TABLE_SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
@@ -1747,6 +2098,18 @@ fn transient_table_cache_on() -> bool {
         !cfg!(feature = "diagnostics") && crate::enabled_by_default("LARP_TRANSIENT_TABLE_CACHE")
     })
 }
+
+/// Hybrid 28 (`LARP_TRANSIENT_ADAPTIVE`, default ON): tracks per-layout hit rate in
+/// a zero-allocation 16-slot direct-mapped table and bypasses `TransientTableCache`
+/// hashing, probing, and deep-copy insertion for layouts with < 20% hit rate.
+fn transient_adaptive_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !cfg!(feature = "diagnostics") && crate::enabled_by_default("LARP_TRANSIENT_ADAPTIVE")
+    })
+}
+
+const LAYOUT_STAT_SLOTS: usize = 16;
 
 #[derive(Default)]
 struct TransientWay {
@@ -1761,30 +2124,114 @@ struct TransientSet {
     mru: usize,
 }
 
-/// Per-list 32-set 2-way cache of built transient descriptor tables keyed by
-/// `(layout, count, entry shapes, captured records)` (VODKA `ae5890b5`).
+/// Per-list 128-set 2-way cache of built transient descriptor tables keyed by
+/// `(layout, count, entry shapes, captured records)` (VODKA `ae5890b5`),
+/// augmented with Hybrid 28 adaptive per-layout cold-miss bypass.
 #[derive(Default)]
 struct TransientTableCache {
     scope: Option<(u64, StagedScope)>,
     generation: u32,
     sets: Vec<TransientSet>,
+    // Index of the last hit or insertion. Its contents are always revalidated.
+    recent: Option<usize>,
+    /// Direct-mapped per-layout `(layout, probes, hits)` for adaptive bypass.
+    layout_stats: [(u64, u16, u16); LAYOUT_STAT_SLOTS],
 }
 
 impl TransientTableCache {
+    #[inline]
+    fn layout_slot(layout: u64) -> usize {
+        ((layout ^ (layout >> 16) ^ (layout >> 32)) as usize) & (LAYOUT_STAT_SLOTS - 1)
+    }
+
+    /// Returns `false` when `layout` is proven cold (`probes >= 32` and `< 20%` hit rate),
+    /// with automatic periodic decay so layouts that turn hot re-enter the cache.
+    #[inline]
+    fn should_probe(&mut self, layout: u64) -> bool {
+        if !transient_adaptive_on() {
+            return true;
+        }
+        let slot = &mut self.layout_stats[Self::layout_slot(layout)];
+        if slot.0 != layout {
+            *slot = (layout, 0, 0);
+            return true;
+        }
+        if slot.1 < 32 {
+            return true;
+        }
+        if u32::from(slot.2) * 5 >= u32::from(slot.1) {
+            return true;
+        }
+        // Cold layout: skip cache 15 out of 16 times, probing 1/16 to detect phase changes.
+        slot.1 = slot.1.wrapping_add(1);
+        if slot.1 >= 512 {
+            slot.1 >>= 2;
+            slot.2 >>= 2;
+        }
+        (slot.1 & 15) == 0
+    }
+
+    #[inline]
+    fn note_outcome(&mut self, layout: u64, hit: bool) {
+        if !transient_adaptive_on() {
+            return;
+        }
+        let slot = &mut self.layout_stats[Self::layout_slot(layout)];
+        if slot.0 != layout {
+            *slot = (layout, 1, u16::from(hit));
+            return;
+        }
+        slot.1 = slot.1.saturating_add(1);
+        if hit {
+            slot.2 = slot.2.saturating_add(1);
+        }
+        if slot.1 >= 512 {
+            slot.1 >>= 1;
+            slot.2 >>= 1;
+        }
+    }
     fn invalidate(&mut self) {
         self.scope = None;
     }
 
     #[inline]
     fn sync(&mut self, part: u64, scope: StagedScope) {
-        if self.scope != Some((part, scope)) {
-            self.scope = Some((part, scope));
-            self.generation = self.generation.wrapping_add(1);
-            if self.generation == 0 {
-                self.sets.clear();
-                self.generation = 1;
+        self.sync_with(part, scope, transient_keep_on_stream_on());
+    }
+
+    #[inline]
+    fn sync_with(&mut self, part: u64, scope: StagedScope, keep_on_stream: bool) {
+        if self.scope == Some((part, scope)) {
+            return;
+        }
+        if let Some((old_part, old)) = self.scope.replace((part, scope))
+            && keep_on_stream
+            && old_part == part
+            && scope == (StagedScope { seq: scope.seq, ..old })
+        {
+            return;
+        }
+        self.recent = None;
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.sets.clear();
+            self.generation = 1;
+        }
+    }
+
+    #[inline]
+    fn revalidate_built(b: &mut Built, seq: u64, records: &[[u64; 4]]) -> bool {
+        if b.revision_seq == seq {
+            return true;
+        }
+        for (i, &entry) in b.entries.iter().enumerate() {
+            let k = (entry & crate::tablefill::INDEX) as usize;
+            if !carry_after_streaming(Own::of(entry), records[i], b.words[k]) {
+                return false;
             }
         }
+        b.revision_seq = seq;
+        true
     }
 
     #[inline]
@@ -1798,12 +2245,35 @@ impl TransientTableCache {
         h ^ (h >> 32)
     }
 
+    // A matching snapshot implies the same key and the same set. Use only
+    // the MRU way so a collision resolves exactly like the regular lookup.
+    fn recent_match(&mut self, layout: u64, count: u32, entries: &[u32], records: &[[u64; 4]]) -> Option<&Built> {
+        let seq = self.scope?.1.seq;
+        let set = self.sets.get_mut(self.recent?)?;
+        let way = &mut set.ways[set.mru];
+        let b = &mut way.built;
+        if way.generation == self.generation
+            && b.layout == layout
+            && b.count == count
+            && b.records.len() == records.len()
+            && b.entries.len() == entries.len()
+            && b.records.iter().zip(records).all(|(a, b)| records_eq_nonzero(a, b))
+            && b.entries.iter().zip(entries).all(|(a, b)| (a ^ b) & TABLE_SHAPE == 0)
+            && Self::revalidate_built(b, seq, records)
+        {
+            Some(b)
+        } else {
+            None
+        }
+    }
+
     fn lookup(&mut self, hash: u64, layout: u64, count: u32, entries: &[u32], records: &[[u64; 4]]) -> Option<&Built> {
-        self.scope?;
-        let set = self.sets.get_mut(hash as usize & (TRANSIENT_SETS - 1))?;
+        let seq = self.scope?.1.seq;
+        let index = hash as usize & (TRANSIENT_SETS - 1);
+        let set = self.sets.get_mut(index)?;
         for i in [set.mru, set.mru ^ 1] {
-            let way = &set.ways[i];
-            let b = &way.built;
+            let way = &mut set.ways[i];
+            let b = &mut way.built;
             if way.generation == self.generation
                 && way.hash == hash
                 && b.layout == layout
@@ -1812,9 +2282,11 @@ impl TransientTableCache {
                 && b.records.len() == records.len()
                 && b.entries.iter().zip(entries).all(|(a, b)| (a ^ b) & TABLE_SHAPE == 0)
                 && b.records.iter().zip(records).all(|(a, b)| records_eq_nonzero(a, b))
+                && Self::revalidate_built(b, seq, records)
             {
                 set.mru = i;
-                return Some(b);
+                self.recent = Some(index);
+                return Some(&set.ways[i].built);
             }
         }
         None
@@ -1827,7 +2299,9 @@ impl TransientTableCache {
         if self.sets.is_empty() {
             self.sets.resize_with(TRANSIENT_SETS, TransientSet::default);
         }
-        let set = &mut self.sets[hash as usize & (TRANSIENT_SETS - 1)];
+        let index = hash as usize & (TRANSIENT_SETS - 1);
+        self.recent = Some(index);
+        let set = &mut self.sets[index];
         set.mru ^= 1;
         let way = &mut set.ways[set.mru];
         way.built.copy_standing_cached(built);
@@ -2090,9 +2564,10 @@ impl Bits {
     }
 
     fn clear(&mut self) {
-        for at in self.set.drain(..) {
+        for &at in &self.set {
             self.words[at as usize] = 0;
         }
+        self.set.clear();
     }
 }
 
@@ -2348,10 +2823,17 @@ const DRAW_COUNTER_SHARDS: usize = 16;
 struct DrawCounterShard {
     drawn: AtomicU64,
     dispatched: AtomicU64,
+    corner_drawn: AtomicU64,
+    mesh_drawn: AtomicU64,
 }
 
 static DRAW_COUNTERS: [DrawCounterShard; DRAW_COUNTER_SHARDS] = [const {
-    DrawCounterShard { drawn: AtomicU64::new(0), dispatched: AtomicU64::new(0) }
+    DrawCounterShard {
+        drawn: AtomicU64::new(0),
+        dispatched: AtomicU64::new(0),
+        corner_drawn: AtomicU64::new(0),
+        mesh_drawn: AtomicU64::new(0),
+    }
 }; DRAW_COUNTER_SHARDS];
 
 #[inline]
@@ -2379,6 +2861,22 @@ fn inc_drawn() {
 #[inline]
 fn inc_dispatched() {
     my_counter_shard().dispatched.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+fn inc_corner_drawn() {
+    let n = my_counter_shard().corner_drawn.fetch_add(1, Ordering::Relaxed) + 1;
+    if (n & 127) == 0 {
+        crate::meshemu::add_drawn(128);
+    }
+}
+
+#[inline]
+fn inc_mesh_drawn() {
+    let n = my_counter_shard().mesh_drawn.fetch_add(1, Ordering::Relaxed) + 1;
+    if (n & 63) == 0 {
+        crate::hybrid18::MESH.fetch_add(64, Ordering::Relaxed);
+    }
 }
 
 /// Draws run on the host so far.
@@ -2938,28 +3436,124 @@ enum Arg {
 
 const HAD_INLINE_WORDS: usize = 32;
 
-/// One root parameter's argument as the host list has it.
-struct Had {
-    /// 0 while not known, else the [`Arg`].
-    kind: u8,
-    /// Number of valid words in `inline` (`u8::MAX` means `overflow` is active).
-    inline_len: u8,
-    /// A view's address or a table's handle.
-    value: u64,
-    /// Inline block of constants (covers all normal `<= 32` dword root constant
-    /// parameters without a heap pointer chase).
-    inline: [u32; HAD_INLINE_WORDS],
-    /// Overflow storage for unusually large root constant blocks (`> 32` dwords).
-    overflow: Vec<u32>,
+/// Hybrid 25: 16-slot direct-mapped root SRV/CBV cache across consecutive draws
+/// within one `(list_id, refresh_epoch, live_serial, stage_seq, upload_blocks)`.
+const ROOT_CACHE_SLOTS: usize = 16;
+
+#[derive(Clone, Copy, Default)]
+struct CachedRootSrv {
+    epoch: u32,
+    address: u64,
+    size: u64,
+    biased: bool,
+    gpu: Option<u64>,
 }
 
-impl Default for Had {
+#[derive(Clone, Copy, Default)]
+struct CachedRootCbv {
+    epoch: u32,
+    address: u64,
+    size: u64,
+    gpu: Option<u64>,
+}
+
+struct RootViewCache {
+    scope: (u64, u64, u64, u64, usize, u64),
+    epoch: u32,
+    srvs: [CachedRootSrv; ROOT_CACHE_SLOTS],
+    cbvs: [CachedRootCbv; ROOT_CACHE_SLOTS],
+}
+
+impl Default for RootViewCache {
     fn default() -> Self {
-        Self { kind: 0, inline_len: 0, value: 0, inline: [0; HAD_INLINE_WORDS], overflow: Vec::new() }
+        Self {
+            scope: (0, 0, 0, 0, 0, 0),
+            epoch: 0,
+            srvs: [CachedRootSrv::default(); ROOT_CACHE_SLOTS],
+            cbvs: [CachedRootCbv::default(); ROOT_CACHE_SLOTS],
+        }
     }
 }
 
-impl Had {
+impl RootViewCache {
+    #[inline]
+    fn invalidate(&mut self) {
+        self.scope = (0, 0, 0, 0, 0, 0);
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.srvs = [CachedRootSrv::default(); ROOT_CACHE_SLOTS];
+            self.cbvs = [CachedRootCbv::default(); ROOT_CACHE_SLOTS];
+            self.epoch = 1;
+        }
+    }
+
+    #[inline]
+    fn sync(&mut self, scope: (u64, u64, u64, u64, usize, u64)) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                self.srvs = [CachedRootSrv::default(); ROOT_CACHE_SLOTS];
+                self.cbvs = [CachedRootCbv::default(); ROOT_CACHE_SLOTS];
+                self.epoch = 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn slot(address: u64) -> usize {
+        ((address >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize
+    }
+
+    #[inline]
+    fn get_srv(&self, address: u64, size: u64, biased: bool) -> Option<Option<u64>> {
+        let e = &self.srvs[Self::slot(address)];
+        (self.epoch != 0 && e.epoch == self.epoch && e.address == address && e.size == size && e.biased == biased)
+            .then_some(e.gpu)
+    }
+
+    #[inline]
+    fn put_srv(&mut self, address: u64, size: u64, biased: bool, gpu: Option<u64>) {
+        self.srvs[Self::slot(address)] = CachedRootSrv { epoch: self.epoch, address, size, biased, gpu };
+    }
+
+    #[inline]
+    fn get_cbv(&self, address: u64, size: u64) -> Option<Option<u64>> {
+        let e = &self.cbvs[Self::slot(address)];
+        (self.epoch != 0 && e.epoch == self.epoch && e.address == address && e.size == size).then_some(e.gpu)
+    }
+
+    #[inline]
+    fn put_cbv(&mut self, address: u64, size: u64, gpu: Option<u64>) {
+        self.cbvs[Self::slot(address)] = CachedRootCbv { epoch: self.epoch, address, size, gpu };
+    }
+}
+
+/// Dense 16-byte root parameter slot (4 params per 64-byte L1 cache line) for
+/// `Arg::Srv`/`Cbv`/`Uav`/`Table`/`Constants` tracking in [`Sent`].
+#[derive(Clone, Copy, Default)]
+struct SentSlot {
+    value: u64,
+    kind: u8,
+}
+const _: () = assert!(std::mem::size_of::<SentSlot>() == 16);
+
+/// Stored words for a root-constants parameter (typically 1-2 per pipeline),
+/// kept out-of-line from [`SentSlot`] so non-constant root params stay dense.
+struct ConstWords {
+    /// Number of valid words in `inline` (`u8::MAX` means `overflow` is active).
+    inline_len: u8,
+    inline: [u32; HAD_INLINE_WORDS],
+    overflow: Vec<u32>,
+}
+
+impl Default for ConstWords {
+    fn default() -> Self {
+        Self { inline_len: 0, inline: [0; HAD_INLINE_WORDS], overflow: Vec::new() }
+    }
+}
+
+impl ConstWords {
     #[inline]
     fn words(&self) -> &[u32] {
         let n = usize::from(self.inline_len);
@@ -2988,43 +3582,71 @@ impl Had {
 /// The root arguments the host list has, by bind point (graphics, compute)
 /// and root parameter, as the binds sent them under the root signature set
 /// there ([`State::host_roots`]): a bind sends an argument only if it is
-/// another than the list has. A list keeps its root arguments from draw to
-/// draw while the root signature stays, and vkd3d-proton does not compare
-/// them: every set marks its parameter dirty, and the next draw sends the
-/// driver what is dirty (the constants, the tables' offsets, the root
-/// descriptors), equal or not.
-///
-/// Known from the root signature's set on ([`Sent::begin`]). Whatever else
-/// sets root arguments on the list, a pass of the layer's, sets its own
-/// root signature for them, after which the next bind sets the pipeline's
-/// again (`State::host_compute_lost`, `State::set_again`). A dword written
-/// alone into a block of constants leaves the block not known
-/// ([`Sent::forget`]).
-#[derive(Default)]
+/// another than the list has.
 struct Sent {
-    had: [Vec<Had>; 2],
+    /// Inline fixed-size table of 64 root params per bind point (4 params per
+    /// 64-byte cache line, zero `Vec` indirection or reallocation).
+    slots: [[SentSlot; 64]; 2],
+    /// Bit `param` is 1 iff `slots[idx][param]` holds the live host value for `param < 64`.
+    valid: [u64; 2],
+    /// Out-of-line constant word buffers only for root params bound as `Arg::Constants`.
+    const_params: [Vec<(u32, ConstWords)>; 2],
+    /// Direct O(1) index into `const_params[idx]` for `param < 64` (`u8::MAX`: absent).
+    const_slot: [[u8; 64]; 2],
+}
+
+impl Default for Sent {
+    fn default() -> Self {
+        Self {
+            slots: [[SentSlot::default(); 64]; 2],
+            valid: [0; 2],
+            const_params: [Vec::new(), Vec::new()],
+            const_slot: [[u8::MAX; 64]; 2],
+        }
+    }
 }
 
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
-    /// known.
+    /// known. O(1) single store.
+    #[inline]
     fn begin(&mut self, compute: bool) {
-        self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
-    }
-
-    fn forget(&mut self, compute: bool, param: u32) {
-        if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
-            h.kind = 0;
-        }
+        self.valid[usize::from(compute)] = 0;
     }
 
     #[inline]
-    fn at(&mut self, compute: bool, param: u32) -> &mut Had {
-        let had = &mut self.had[usize::from(compute)];
-        if had.len() <= param as usize {
-            had.resize_with(param as usize + 1, Had::default);
+    fn forget(&mut self, compute: bool, param: u32) {
+        if param < 64 {
+            self.valid[usize::from(compute)] &= !(1u64 << param);
         }
-        &mut had[param as usize]
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn is_valid(&self, idx: usize, param: u32) -> bool {
+        param < 64 && (self.valid[idx] & (1u64 << param)) != 0
+    }
+
+    #[inline]
+    fn const_words_mut(&mut self, idx: usize, param: u32) -> &mut ConstWords {
+        let list = &mut self.const_params[idx];
+        if param < 64 && crate::tablefill::bind_unified_on() {
+            let slot = self.const_slot[idx][param as usize];
+            if slot != u8::MAX {
+                return &mut list[slot as usize].1;
+            }
+            let pos = list.len();
+            list.push((param, ConstWords::default()));
+            if pos < u8::MAX as usize {
+                self.const_slot[idx][param as usize] = pos as u8;
+            }
+            return &mut list[pos].1;
+        }
+        if let Some(pos) = list.iter().position(|(p, _)| *p == param) {
+            return &mut list[pos].1;
+        }
+        list.push((param, ConstWords::default()));
+        &mut list.last_mut().unwrap().1
     }
 
     /// Sets the view at address `value`, or the table at handle `value`, at
@@ -3037,13 +3659,19 @@ impl Sent {
     #[inline]
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
         use crate::tablefill::{N, add};
+        let idx = usize::from(compute);
         let table = kind == Arg::Table;
-        let had = self.at(compute, param);
-        if (had.kind, had.value) == (kind as u8, value) {
-            add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
-            return;
+        if param < 64 {
+            let bit = 1u64 << param;
+            let slot = &mut self.slots[idx][param as usize];
+            if (self.valid[idx] & bit) != 0 && slot.kind == kind as u8 && slot.value == value {
+                add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
+                return;
+            }
+            slot.kind = kind as u8;
+            slot.value = value;
+            self.valid[idx] |= bit;
         }
-        (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
         let l = &list.list;
         // SAFETY: the caller's.
@@ -3071,39 +3699,46 @@ impl Sent {
     #[inline]
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
-        let had = self.at(compute, param);
-        if had.kind == Arg::Constants as u8 {
-            let prev = had.words();
-            if prev.len() == values.len() {
-                let mut lo = 0usize;
-                while lo < values.len() && prev[lo] == values[lo] {
-                    lo += 1;
-                }
-                if lo == values.len() {
-                    add(N::RootConstantsSame, 1);
+        let idx = usize::from(compute);
+        if param < 64 {
+            let bit = 1u64 << param;
+            let was_const =
+                (self.valid[idx] & bit) != 0 && self.slots[idx][param as usize].kind == Arg::Constants as u8;
+            if was_const {
+                let cw = self.const_words_mut(idx, param);
+                let prev = cw.words();
+                if prev.len() == values.len() {
+                    let mut lo = 0usize;
+                    while lo < values.len() && prev[lo] == values[lo] {
+                        lo += 1;
+                    }
+                    if lo == values.len() {
+                        add(N::RootConstantsSame, 1);
+                        return;
+                    }
+                    let mut hi = values.len() - 1;
+                    while hi > lo && prev[hi] == values[hi] {
+                        hi -= 1;
+                    }
+                    let span = (hi - lo + 1) as u32;
+                    cw.words_mut()[lo..=hi].copy_from_slice(&values[lo..=hi]);
+                    add(N::RootConstants, 1);
+                    let l = &list.list;
+                    // SAFETY: the caller's; `lo..=hi` lies within `values`.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, span, values.as_ptr().add(lo).cast(), lo as u32);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, span, values.as_ptr().add(lo).cast(), lo as u32);
+                        }
+                    }
                     return;
                 }
-                let mut hi = values.len() - 1;
-                while hi > lo && prev[hi] == values[hi] {
-                    hi -= 1;
-                }
-                let span = (hi - lo + 1) as u32;
-                had.words_mut()[lo..=hi].copy_from_slice(&values[lo..=hi]);
-                add(N::RootConstants, 1);
-                let l = &list.list;
-                // SAFETY: the caller's; `lo..=hi` lies within `values`.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, span, values.as_ptr().add(lo).cast(), lo as u32);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, span, values.as_ptr().add(lo).cast(), lo as u32);
-                    }
-                }
-                return;
             }
+            self.valid[idx] |= bit;
+            self.slots[idx][param as usize].kind = Arg::Constants as u8;
+            self.const_words_mut(idx, param).set_words(values);
         }
-        had.kind = Arg::Constants as u8;
-        had.set_words(values);
         add(N::RootConstants, 1);
         let (l, count) = (&list.list, values.len() as u32);
         // SAFETY: the caller's.
@@ -3140,6 +3775,149 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// Hybrid 22 (`LARP_CARRIERS`): begin the next title recording segment on
+    /// the same open host command list. Exhaustive destructuring guarantees
+    /// every title-visible binding resets identically to `reset()`, while
+    /// host-side caches (`memo`, `seen`, `transient_tables`, `host_pipeline`,
+    /// `host_roots`, `host_heaps`, `heap_tables`, `host_topology`, `dynamic`,
+    /// `held`, `live`, `list_views`, `byte_views`, `upload_blocks`, `scratch`,
+    /// `kept_*`) stay hot across all segments of the carrier.
+    pub(crate) fn begin_segment(&mut self, pipeline: This) {
+        use crate::host::Reuse;
+        self.mesh_batch = None;
+        self.mesh_pack = None;
+        self.mesh_sources.clear();
+        self.mesh_pingpong.reset();
+        let State {
+            mesh_batch: _, mesh_pack: _, mesh_sources: _, mesh_pingpong: _,
+            pipeline: title_pipeline,
+            heaps,
+            graphics,
+            compute,
+            vertex,
+            vertex_end,
+            index,
+            targets,
+            depth,
+            targets_key,
+            depth_state,
+            targets_noted,
+            topology,
+            topology_set,
+            // Host list state kept hot until the title sets another or a twin pass ran.
+            host_topology: _,
+            pending_replay,
+            dirty_targets,
+            target_handles,
+            depth_handle,
+            targets_set,
+            target_views,
+            depth_view,
+            viewports,
+            scissors,
+            blend,
+            stencil,
+            depth_bounds,
+            quad_mask,
+            quad_classed,
+            quad_bits,
+            #[cfg(feature = "diagnostics")]
+            quad_unused,
+            #[cfg(feature = "diagnostics")]
+            views,
+            // Host-side bindings & caches preserved across segments on the same open HostList.
+            host_pipeline: _,
+            host_roots: _,
+            sent: _,
+            host_heaps: _,
+            heap_tables: _,
+            dynamic: _,
+            held: _,
+            live: _,
+            seen: _,
+            staged_memo: _,
+            transient_tables: _,
+            root_uav_slots: _,
+            table_slots,
+            persistent_fast: _,
+            persistent_used: _,
+            persistent: _,
+            built_pool: _,
+            lent: _,
+            singles: _,
+            list_views: _,
+            byte_views: _,
+            table_const_raw_epoch: _,
+            table_const_raw_srv: _,
+            own_cache_list: _,
+            own_table_cache: _,
+            last_own_table: _,
+            root_view_cache: _,
+            last_list_view: _,
+            last_staged_heap: _,
+            last_sig,
+            tables_gone: _,
+            upload_blocks: _,
+            part: _,
+            scratch: _,
+            memo: _,
+            input_vertex: _,
+            input_index: _,
+            input_copies: _,
+            rect_indirect_cache: _,
+            corner,
+            corner_sig: _,
+            fed_held: _,
+            indirect_held: _,
+            kept_list: _,
+            kept_ptrs: _,
+            noted_pipelines: _,
+            kept_unk: _,
+            indirect_args_pin,
+            indirect_count_pin,
+        } = self;
+        *title_pipeline = pipeline as usize;
+        *heaps = [0; 2];
+        graphics.reuse();
+        compute.reuse();
+        vertex[..std::mem::take(vertex_end)].fill(VertexView::default());
+        debug_assert_eq!(*vertex, [VertexView::default(); 32]);
+        *index = IndexView::default();
+        targets.reuse();
+        *depth = 0;
+        *targets_key = 0;
+        *depth_state = 0;
+        *targets_noted = None;
+        *topology = 0;
+        *topology_set = false;
+        *pending_replay = true;
+        *dirty_targets = false;
+        target_handles.reuse();
+        *depth_handle = 0;
+        *targets_set = false;
+        target_views.reuse();
+        *depth_view = None;
+        viewports.reuse();
+        scissors.reuse();
+        *blend = None;
+        *stencil = None;
+        *depth_bounds = None;
+        *quad_mask = None;
+        *quad_classed = None;
+        *quad_bits = 0;
+        #[cfg(feature = "diagnostics")]
+        {
+            *quad_unused = false;
+        }
+        #[cfg(feature = "diagnostics")]
+        views.reuse();
+        table_slots.iter_mut().flatten().for_each(SlotTable::forget);
+        *last_sig = (0, 0, None);
+        *corner = None;
+        *indirect_args_pin = None;
+        *indirect_count_pin = None;
+    }
+
     /// What dropping it and taking `State::default()` did, keeping the
     /// containers' capacity (`crate::host::Reuse`): the dynamic slots given
     /// back first, as [`Drop`] does, then each field in the order of its
@@ -3159,6 +3937,7 @@ impl State {
             graphics,
             compute,
             vertex,
+            vertex_end,
             index,
             targets,
             depth,
@@ -3201,6 +3980,7 @@ impl State {
             root_uav_slots,
             table_slots,
             persistent_fast,
+            persistent_used,
             persistent,
             built_pool,
             lent,
@@ -3211,6 +3991,8 @@ impl State {
             table_const_raw_srv,
             own_cache_list,
             own_table_cache,
+            last_own_table,
+            root_view_cache,
             last_list_view,
             last_staged_heap,
             last_sig,
@@ -3223,12 +4005,16 @@ impl State {
             input_index,
             input_copies,
             rect_indirect_cache,
+            corner,
+            corner_sig,
             fed_held,
             indirect_held,
             kept_list,
             kept_ptrs,
             noted_pipelines,
             kept_unk,
+            indirect_args_pin,
+            indirect_count_pin,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -3237,7 +4023,8 @@ impl State {
         *heaps = [0; 2];
         graphics.reuse();
         compute.reuse();
-        *vertex = [VertexView::default(); 32];
+        vertex[..std::mem::take(vertex_end)].fill(VertexView::default());
+        debug_assert_eq!(*vertex, [VertexView::default(); 32]);
         *index = IndexView::default();
         targets.reuse();
         *depth = 0;
@@ -3279,11 +4066,7 @@ impl State {
         transient_tables.invalidate();
         root_uav_slots.reuse();
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
-        for slot in persistent_fast.iter_mut() {
-            if let Some(built) = slot.take() {
-                built_pool.recycle(built);
-            }
-        }
+        built_pool.recycle_fast(persistent_fast, persistent_used);
         for (_, built) in persistent.drain() {
             built_pool.recycle(built);
         }
@@ -3298,6 +4081,8 @@ impl State {
         table_const_raw_srv.reuse();
         *own_cache_list = 0;
         own_table_cache.reuse();
+        *last_own_table = ((0, 0, 0), (0, 0, 0));
+        root_view_cache.invalidate();
         *last_list_view = (0, 0, 0);
         *last_staged_heap = (0, false);
         *last_sig = (0, 0, None);
@@ -3310,17 +4095,22 @@ impl State {
         *input_index = None;
         input_copies.clear();
         *rect_indirect_cache = None;
+        *corner = None;
+        *corner_sig = None;
         *fed_held = (0, 0);
         *indirect_held = (0, 0);
         *kept_list = 0;
         kept_ptrs.clear();
         noted_pipelines.clear();
         kept_unk.reuse();
+        *indirect_args_pin = None;
+        *indirect_count_pin = None;
     }
 
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock
     /// before `list` is checked for `untouched()` or closed.
     pub(crate) fn flush_kept(&mut self, list: &HostList) {
+        self.corner = None;
         self.flush_mesh_batch_and_pack_why(list, pascal::FlushReason::CloseOrCut);
         if self.kept_list == list.id() && !self.kept_unk.is_empty() {
             list.keep_batch(&mut self.kept_unk);
@@ -3469,9 +4259,9 @@ impl State {
     /// A draw with the bound pipeline whose quad sample mask enables no pixel
     /// and whose first stage stores nothing: it is not recorded (no pixel of
     /// it exists, and its vertices leave nothing behind).
-    fn skip_shadow_draw(&self) -> bool {
+    fn skip_shadow_draw(&self, list: &HostList) -> bool {
         use crate::shadow_rendering::Mode;
-        let mode = Mode::current();
+        let mode = Mode::effective();
         if mode == Mode::All || !self.target_views.is_empty() || self.target_handles.iter().any(|&h| h != 0) {
             return false;
         }
@@ -3482,7 +4272,12 @@ impl State {
         let slice = view.depth_desc()
             .filter(|d| d.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY)
             .map_or(0, |d| unsafe { d.Anonymous.Texture2DArray.FirstArraySlice });
-        mode.skips((desc.Width as u32, desc.Height, u32::from(desc.DepthOrArraySize), slice), &self.viewports)
+        mode.skips_at(
+            view.resource as usize,
+            (desc.Width as u32, desc.Height, u32::from(desc.DepthOrArraySize), slice),
+            &self.viewports,
+            list.frame_id(),
+        )
     }
 
     fn masked_out(&mut self) -> bool {
@@ -3596,8 +4391,10 @@ impl State {
             }
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
+            at.fill_gen = at.fill_gen.wrapping_add(1);
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
         } else if at.table != handle || at.described == Described::None {
+            at.fill_gen = at.fill_gen.wrapping_add(1);
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
         }
         set(self.roots(compute), slot, Root::Table(handle));
@@ -3629,6 +4426,7 @@ impl State {
                 && *slot != *v
             {
                 *slot = *v;
+                self.vertex_end = self.vertex_end.max(start as usize + i + 1);
                 changed = true;
             }
         }
@@ -3910,10 +4708,58 @@ impl State {
         self.mark_replay_needed(true);
     }
 
+    /// Ends any open batch of `meshemu` corner indirect records (called on
+    /// barriers, copies, syncs, waits, or buffer-writing dispatches/draws).
+    pub(crate) fn corner_close(&mut self) {
+        self.corner = None;
+    }
+
+    #[inline]
+    fn corner_close_if_stores(&mut self) {
+        if self.corner.is_some()
+            && crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| p.stores_buffers)
+        {
+            self.corner = None;
+        }
+    }
+
+    #[inline]
+    fn corner_close_if_stores_for(&mut self, p: &HostPipeline) {
+        if self.corner.is_some() && p.stores_buffers {
+            self.corner = None;
+        }
+    }
+
+    fn corner_place_at(
+        &mut self,
+        list: &HostList,
+        args: &std::sync::Arc<crate::shadow::Shadow>,
+        offset: u64,
+        vertices: u32,
+    ) -> Option<u64> {
+        const CORNER_USE: usize = usize::MAX - 0x79;
+        if list.first_use(CORNER_USE) {
+            self.corner = None;
+        }
+        if let Some(b) = &mut self.corner
+            && let Some(at) = b.place(args.id(), offset, vertices)
+        {
+            return Some(at);
+        }
+        self.corner = None;
+        let mut b = crate::meshemu::Batch::open(list, args)?;
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        let at = b.place(args.id(), offset, vertices);
+        self.corner = Some(b);
+        at
+    }
+
     /// Marks host pipeline/roots/heaps/inputs invalid and defers graphics
     /// fixed-function replay until [`Self::flush_replay`] before a graphics draw.
     fn mark_replay_needed(&mut self, dirty_targets: bool) {
         self.rect_indirect_cache = None;
+        self.corner = None;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -4320,6 +5166,23 @@ impl State {
     }
 
     fn bind_from(&mut self, list: &HostList, p: &HostPipeline, compute: bool, source_compute: bool) -> bool {
+        let mut sample = crate::hybrid16::sample_bind();
+        let unified = crate::tablefill::bind_unified_on();
+        let mut srv_seen: [(u64, u64, bool, Option<u64>); 8] = [(0, 0, false, None); 8];
+        let mut srv_seen_len = 0usize;
+        let mut cbv_seen: [(u64, u64, Option<u64>); 8] = [(0, 0, None); 8];
+        let mut cbv_seen_len = 0usize;
+        if unified {
+            let last_up = self.upload_blocks.last().map_or(0, |b| b.start as u64);
+            self.root_view_cache.sync((
+                list.id(),
+                list.refresh_key().1,
+                self.live.serial(),
+                crate::descriptor::stage::seq(),
+                self.upload_blocks.len(),
+                last_up,
+            ));
+        }
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
@@ -4438,6 +5301,7 @@ impl State {
         } else {
             None
         };
+        let mut stage_counts: Option<Counts> = None;
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -4457,16 +5321,20 @@ impl State {
             if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
                 return false;
             }
-            // On GPUs without DXR Tier 1.1 (e.g. Pascal), skip compute passes that walk
-            // unbuilt console BVH structures by raw address or prepare dead RT bins/budgets.
-            // Never skip passes tracked by the ambient stand-in or TAA2 resolve.
+            // On GPUs without DXR Tier 1.1 (e.g. Pascal), skip ONLY audited dead-RT
+            // compute passes that never leave lighting or indirect buffers blank.
+            // Never blanket-skip `plan.memory && !plan.structures` (caused black screen
+            // because non-RT raw-memory lighting/tonemap passes also have `!plan.structures`
+            // on non-DXR cards!).
             if stage.shader.stage == "compute"
                 && larp_shader::emit::sites::host_without_inline_rays()
                 && stage.shader.ambient.is_none()
                 && !stage.shader.taa2_resolve
             {
-                if plan.memory && !plan.structures && skip_unbuilt_rt() {
-                    log_rt_skip_once(&stage.shader.hash, "unbuilt-BVH RT compute pass (LARP_SKIP_UNBUILT_RT=1)");
+                if stage.shader.skip_kind.has(crate::pipeline::SkipKind::AUDITED_RT_PASS)
+                    && skip_unbuilt_rt()
+                {
+                    log_rt_skip_once(&stage.shader.hash, "audited non-DXR dead-RT pass (LARP_SKIP_UNBUILT_RT=1)");
                     return false;
                 }
                 if stage.shader.skip_kind.has(crate::pipeline::SkipKind::DEAD_RT_SHADOW_PREP)
@@ -4492,10 +5360,12 @@ impl State {
             crate::nullviews::begin();
             // A stage that reads a view descriptor through a table reads
             // its view tables through lists (`t<SLOT_TABLES>`).
-            let mut made = std::mem::take(&mut self.scratch.made);
-            made.clear();
+            self.scratch.made.clear();
+            if let Some(s) = sample.as_mut() {
+                s.mark(1);
+            }
             let list_view = if plan.lists {
-                self.table_lists(list, t, plan, source_compute, list_ctx, &mut made)
+                self.table_lists(list, t, plan, source_compute, list_ctx, &mut stage_counts)
             } else {
                 #[cfg(feature = "diagnostics")]
                 if !plan.table_used.is_empty() {
@@ -4508,12 +5378,14 @@ impl State {
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
             STORES.set(true);
             if plan.lists && list_view.is_none() {
-                self.scratch.made = made;
                 once!(
                     "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory or \
                      no free slot)"
                 );
                 return false;
+            }
+            if let Some(s) = sample.as_mut() {
+                s.mark(3);
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
@@ -4525,7 +5397,6 @@ impl State {
                 // CPU).
                 let writes = writes && t.stores_by_address;
                 let Some(ready) = self.memory_ready(list, source_compute, writes) else {
-                    self.scratch.made = made;
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;
                 };
@@ -4533,6 +5404,9 @@ impl State {
             } else {
                 None
             };
+            if let Some(s) = sample.as_mut() {
+                s.mark(2);
+            }
             if let Some((param, dwords)) = stage.user_data {
                 let dwords = dwords as usize;
                 let mut stack_values = [0u32; 64];
@@ -4548,7 +5422,19 @@ impl State {
                     Some(v) => v.as_mut_slice(),
                     None => &mut stack_values[..dwords],
                 };
-                for u in &t.host.user_data {
+                let mut remaining = t.host.user_data.as_slice();
+                let span = plan.constant_prefix.or(plan.constant_span);
+                if let Some((slot, from, to, len)) = span
+                    && crate::hybrid16::active()
+                    && let Some(Root::Constants(words)) = self.roots_ref(source_compute).get(slot as usize)
+                    && let Some(src) = words.get(from as usize..from as usize + len)
+                    && let Some(dst) = values.get_mut(to as usize..to as usize + len)
+                {
+                    dst.copy_from_slice(src);
+                    remaining = &remaining[len..];
+                    crate::hybrid16::SPANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                for u in remaining {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if source_compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
@@ -4562,12 +5448,12 @@ impl State {
                         continue;
                     }
                     let listed = if u.root == RootType::Table {
-                        made.iter().find(|m| m.0 == u.slot)
+                        self.scratch.made.get(u.slot)
                     } else {
                         None
                     };
                     values[u.index as usize] = match listed {
-                        Some(&(_, offset)) => offset,
+                        Some(offset) => offset,
                         None => self.user_value(source_compute, u.slot, u.root, u.dword),
                     };
                 }
@@ -4577,7 +5463,9 @@ impl State {
                     self.scratch.values = v;
                 }
             }
-            self.scratch.made = made;
+            if let Some(s) = sample.as_mut() {
+                s.mark(3);
+            }
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -4650,8 +5538,28 @@ impl State {
                     if srv {
                         #[cfg(feature = "diagnostics")]
                         crate::nullviews::clear();
+                        let biased = plan.biased(slot);
                         // The shader adds the bytes a raw view begins early by.
-                        let gpu = self.root_srv(list, address, size, plan.biased(slot));
+                        let gpu = if unified {
+                            if let Some(cached) = self.root_view_cache.get_srv(address, size, biased) {
+                                cached
+                            } else if let Some(&(_, _, _, cached)) = srv_seen[..srv_seen_len]
+                                .iter()
+                                .find(|&&(a, s, b, _)| a == address && s == size && b == biased)
+                            {
+                                cached
+                            } else {
+                                let resolved = self.root_srv(list, address, size, biased);
+                                self.root_view_cache.put_srv(address, size, biased, resolved);
+                                if srv_seen_len < srv_seen.len() {
+                                    srv_seen[srv_seen_len] = (address, size, biased, resolved);
+                                    srv_seen_len += 1;
+                                }
+                                resolved
+                            }
+                        } else {
+                            self.root_srv(list, address, size, biased)
+                        };
                         if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
                             return false;
                         }
@@ -4661,12 +5569,36 @@ impl State {
                     }
                     // A constant buffer view inside a block the list handed
                     // out: the block's bytes (on 256 bytes of it only).
-                    let block = (!self.upload_blocks.is_empty())
-                        .then(|| self.upload_view(list, address))
-                        .flatten()
-                        .map(|(_, gpu)| gpu)
-                        .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
+                    let resolved = if unified {
+                        if let Some(cached) = self.root_view_cache.get_cbv(address, size) {
+                            cached
+                        } else if let Some(&(_, _, cached)) =
+                            cbv_seen[..cbv_seen_len].iter().find(|&&(a, s, _)| a == address && s == size)
+                        {
+                            cached
+                        } else {
+                            let block = (!self.upload_blocks.is_empty())
+                                .then(|| self.upload_view(list, address))
+                                .flatten()
+                                .map(|(_, gpu)| gpu)
+                                .filter(|gpu| gpu % 256 == 0);
+                            let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size));
+                            self.root_view_cache.put_cbv(address, size, gpu);
+                            if cbv_seen_len < cbv_seen.len() {
+                                cbv_seen[cbv_seen_len] = (address, size, gpu);
+                                cbv_seen_len += 1;
+                            }
+                            gpu
+                        }
+                    } else {
+                        let block = (!self.upload_blocks.is_empty())
+                            .then(|| self.upload_view(list, address))
+                            .flatten()
+                            .map(|(_, gpu)| gpu)
+                            .filter(|gpu| gpu % 256 == 0);
+                        block.or_else(|| root_view(list, &mut self.memo, address, size))
+                    };
+                    let Some(gpu) = resolved else {
                         continue;
                     };
                     // SAFETY: an open list; the address is in live memory.
@@ -4936,31 +5868,40 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        // Publish the frame stamp only after all descriptor updates and refresh
-        // requests are recorded so concurrent list recorders on the same frame
-        // never skip the pass before refreshes are queued (larp #5504).
+        // Claim `frame` atomically before acquiring `WHOLE_PASS` so same-frame
+        // sibling recording threads return immediately instead of stalling on
+        // the mutex while the winning thread sweeps heap descriptors (#5573).
         struct HeapPass<'a> {
             completed: &'a AtomicU64,
             stamp: u64,
             _lock: std::sync::MutexGuard<'a, ()>,
         }
         impl<'a> HeapPass<'a> {
-            fn begin(completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
+            fn begin(
+                claimed: &AtomicU64,
+                completed: &'a AtomicU64,
+                lock: &'a std::sync::Mutex<()>,
+                frame: u64,
+            ) -> Option<Self> {
                 let stamp = frame.saturating_add(1);
-                if completed.load(Ordering::Acquire) >= stamp {
+                if claimed.load(Ordering::Acquire) >= stamp {
+                    return None;
+                }
+                if claimed.fetch_max(stamp, Ordering::AcqRel) >= stamp {
                     return None;
                 }
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
             }
             fn finish(self) {
-                self.completed.store(self.stamp, Ordering::Release);
+                self.completed.fetch_max(self.stamp, Ordering::Release);
             }
         }
-        static FRAME: AtomicU64 = AtomicU64::new(0);
+        static CLAIMED: AtomicU64 = AtomicU64::new(0);
+        static COMPLETED: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let frame = crate::frame::current();
-        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
+        let Some(pass) = HeapPass::begin(&CLAIMED, &COMPLETED, &WHOLE_PASS, frame) else {
             return Some(gpu);
         };
         let started = std::time::Instant::now();
@@ -5301,6 +6242,7 @@ impl State {
         };
         let roots = self.roots_ref(compute);
         let mut stores = false;
+        let mut stage_counts: Option<Counts> = None;
         for stage in &p.stages {
             let t = stage.translated();
             stores |= t.stores || t.stores_images;
@@ -5344,6 +6286,7 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, title_list: This, x: u32, y: u32, z: u32, threads: bool) {
         self.flush_mesh_batch_and_pack_why(list, pascal::FlushReason::NonMesh);
         self.rect_indirect_cache = None;
+        self.corner = None;
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -5407,7 +6350,9 @@ impl State {
                 !(shader.replaced || shader.stores || shader.stores_images)
             })
         });
-        list.bump_indirect_epoch();
+        if Self::pipeline_writes_buffers(p) {
+            list.bump_indirect_epoch();
+        }
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -5680,6 +6625,7 @@ impl State {
     fn record_views(&self, p: &HostPipeline, compute: bool) -> Vec<crate::passrec::Named> {
         let roots = self.roots_ref(compute);
         let mut out = Vec::new();
+        let mut stage_counts: Option<Counts> = None;
         for stage in &p.stages {
             for table_plan in &stage.plan.tables {
                 let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) else {
@@ -5752,6 +6698,7 @@ impl State {
         let mut arguments = arguments;
         // (The draw's line: the dump's own wait adds one.)
         let op = crate::capture::last_op();
+        let mut stage_counts: Option<Counts> = None;
         for stage in &p.stages {
             let hash = stage.shader.hash.to_ascii_lowercase();
             let mut entries = wanted.iter().filter(|w| hash.starts_with(w.hash.as_str())).peekable();
@@ -6127,6 +7074,7 @@ impl State {
         let views = (self.heaps[0] != 0)
             .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
             .flatten();
+        let mut stage_counts: Option<Counts> = None;
         for stage in &p.stages {
             let t = stage.translated();
             let _ = write!(text, " | {}:", stage.shader.hash);
@@ -6179,6 +7127,7 @@ impl State {
             Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4),
             _ => None,
         };
+        let mut stage_counts: Option<Counts> = None;
         for stage in &p.stages {
             let program = stage.shader.hash.to_string();
             if !program.starts_with(&w.hash) {
@@ -6271,6 +7220,7 @@ impl State {
             })
         };
         let mut text = format!("{kind} {}", p.name);
+        let mut stage_counts: Option<Counts> = None;
         for stage in &p.stages {
             let t = stage.translated();
             let _ = write!(text, " | {}: stores {} stores-by-address {}", stage.shader.hash, t.stores, t.stores_by_address);
@@ -6375,6 +7325,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return Vec::new();
         };
+        let mut stage_counts: Option<Counts> = None;
         for stage in &p.stages {
             // Our own buffers of a program that reads title memory by
             // address or picks buffers from the heap by index.
@@ -6438,9 +7389,10 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.rect_indirect_cache = None;
-        if self.skip_shadow_draw() || self.masked_out() {
+        if self.skip_shadow_draw(list) || self.masked_out() {
             return;
         }
+        self.corner_close_if_stores();
         // More than 65,535 groups in a dimension is undefined on the host
         // (D3D12's limit); cut to that, said once.
         let x = if x > 65_535 {
@@ -6473,7 +7425,11 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             list.note_gpu_work();
-            list.bump_indirect_epoch();
+            if crate::pipeline::host_pipeline(self.pipeline as This)
+                .is_none_or(Self::pipeline_writes_buffers)
+            {
+                list.bump_indirect_epoch();
+            }
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
             #[cfg(feature = "diagnostics")]
@@ -6482,6 +7438,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
+            inc_mesh_drawn();
             inc_drawn();
         }
         self.queried(list, ran);
@@ -6566,13 +7523,13 @@ impl State {
         if !crate::rr::ready() {
             return;
         }
-        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
+        if p.rr_view {
             let words = self.probe_view_words(true, 1, 152, 0, 120);
             if !words.is_empty() {
                 crate::rr::note_view(&words);
             }
         }
-        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+        if p.rr_hit_distance
             && let Some(resource) = self.resolve_table_resource(true, 1, 56)
         {
             crate::rr::note_hit_distance(resource);
@@ -6737,14 +7694,14 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
-        made: &mut Vec<(u8, u32)>,
+        stage_counts: &mut Option<Counts>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
         let handle = self.with_table_scratch(|state, scratch| {
-            state.stage_lists(list, t, plan, compute, list_ctx, made, scratch)
+            state.stage_lists(list, t, plan, compute, list_ctx, stage_counts, scratch)
         });
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
@@ -6789,7 +7746,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
-        made: &mut Vec<(u8, u32)>,
+        stage_counts: &mut Option<Counts>,
         scratch: &mut TableScratch,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
@@ -6801,28 +7758,34 @@ impl State {
             }
             return None;
         };
-        // The counts the lists stand under, before any record's slot is
-        // loaded: a count that moves after this is found moved at the next
-        // bind.
-        let now = {
+        let unified = crate::tablefill::bind_unified_on();
+        // The counts the lists stand under, hoisted once per draw across
+        // stages when no preceding stage called `stand()` (eliminates 4 atomic
+        // loads on every second/third stage of a fast-path draw).
+        let now = if unified && let Some(cached) = *stage_counts {
+            cached
+        } else {
             let moved = crate::descriptor::stage::moved();
             self.seen.refreshes_now(list);
             self.seen.textures_now(list);
             self.seen.objects_now();
-            Counts {
+            let c = Counts {
                 moved,
                 buffers: self.seen.buffers_emptied,
                 textures: self.seen.textures_emptied,
                 objects: self.seen.objects_emptied,
+            };
+            if staged_here {
+                self.staged_memo.observe_move(c.moved);
             }
+            *stage_counts = Some(c);
+            c
         };
-        if staged_here {
-            self.staged_memo.observe_move(now.moved);
-        }
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
-        let mut last_own_cache_key: Option<(usize, u64, usize)> = None;
+        let mut own_cache_pending: [(usize, (usize, u64, usize)); 8] = [(0, (0, 0, 0)); 8];
+        let mut own_cache_pending_len = 0usize;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -6893,6 +7856,7 @@ impl State {
             if self.own_cache_list != list_id {
                 self.own_cache_list = list_id;
                 self.own_table_cache.clear();
+                self.last_own_table = ((0, 0, 0), (0, 0, 0));
             }
             let single_table_stage = plan.tables.len() == 1;
             let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
@@ -6940,6 +7904,7 @@ impl State {
                         }
                         crate::tablefill::add(crate::tablefill::N::Skipped, 1);
                     }
+                    crate::hybrid16::TBL_FAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     starts.push(Placed {
                         slot,
                         source: Source::Table(at),
@@ -6971,13 +7936,25 @@ impl State {
                             && (table_plan.named_bits.get(idx).is_some_and(|w| w & bit != 0)
                                 || picks.contains(&k))
                     });
+                let key = (built.chunk, built.offset, table_plan_ptr);
                 let cached_own = if cfg!(not(feature = "diagnostics"))
                     && needs_byte_views
-                    && single_table_stage
+                    && (unified || single_table_stage)
                     && picks.is_empty()
                 {
-                    let key = (built.chunk, built.offset, table_plan_ptr);
-                    self.own_table_cache.get(&key).copied()
+                    if unified && single_table_stage && self.last_own_table.0 == key {
+                        Some(self.last_own_table.1)
+                    } else {
+                        let hit = self
+                            .own_table_cache
+                            .get(&key)
+                            .filter(|v| single_table_stage || v.3.is_some())
+                            .map(|&(c, o, l, _)| (c, o, l));
+                        if unified && let Some(v) = hit {
+                            self.last_own_table = (key, v);
+                        }
+                        hit
+                    }
                 } else {
                     None
                 };
@@ -7000,14 +7977,20 @@ impl State {
                             crate::tablefill::add(crate::tablefill::N::Skipped, 1);
                         }
                         if let Some((own_chunk, own_offset, own_len)) = cached_own {
+                            crate::hybrid16::TBL_OWN_HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             starts.push(Placed {
                                 slot,
-                                source: Source::Table(at),
+                                source: if single_table_stage {
+                                    Source::Table(at)
+                                } else {
+                                    Source::CachedOwn(key)
+                                },
                                 len: own_len,
                                 chunk: own_chunk,
                                 offset: own_offset,
                             });
                         } else {
+                            crate::hybrid16::TBL_FAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             starts.push(Placed {
                                 slot,
                                 source: Source::Table(at),
@@ -7034,6 +8017,8 @@ impl State {
                     continue;
                 }
             }
+            *stage_counts = None;
+            crate::hybrid16::TBL_STAND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
@@ -7116,13 +8101,16 @@ impl State {
                     }
                 } else {
                     let mut handles = [0u64; 32];
-                    let mut records = [[0u64; 4]; 32];
+                    let mut records = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; 32];
                     for chunk in viewed.chunks(32) {
                         for (h, &(k, _, _)) in handles.iter_mut().zip(chunk) {
                             *h = table.checked_add(u64::from(k) * 32).unwrap_or(0);
                         }
-                        crate::descriptor::read_records_handles(&handles[..chunk.len()], &mut records[..chunk.len()]);
-                        for (&(k, kind, _), &record) in chunk.iter().zip(&records[..chunk.len()]) {
+                        let n = chunk.len();
+                        crate::descriptor::read_records_handles_uninit(&handles[..n], &mut records[..n]);
+                        for (&(k, kind, _), record) in chunk.iter().zip(&records[..n]) {
+                            // SAFETY: `read_records_handles_uninit` initialized `records[..n]`.
+                            let record = unsafe { record.assume_init() };
                             let word = self.view_entry(list, host, heap_key, record, kind)?;
                             if let Some(w) = words.get_mut(start + k as usize) {
                                 *w = word;
@@ -7132,13 +8120,15 @@ impl State {
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
                 if cfg!(not(feature = "diagnostics"))
-                    && single_table_stage
+                    && (unified || single_table_stage)
                     && twins.is_empty()
                     && !viewed.is_empty()
                     && picks.is_empty()
                     && reach as usize <= len
+                    && own_cache_pending_len < own_cache_pending.len()
                 {
-                    last_own_cache_key = Some((b_chunk, b_offset, table_plan_ptr));
+                    own_cache_pending[own_cache_pending_len] = (starts.len() - 1, (b_chunk, b_offset, table_plan_ptr));
+                    own_cache_pending_len += 1;
                 }
             }
             // Diagnostics: the constant views in the heap view this stage
@@ -7183,11 +8173,23 @@ impl State {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
                 }
             }
-            if cfg!(not(feature = "diagnostics"))
-                && starts.len() == 1
-                && let Some(key) = last_own_cache_key
-            {
-                self.own_table_cache.insert(key, (starts[0].chunk, starts[0].offset, starts[0].len));
+            if cfg!(not(feature = "diagnostics")) && own_cache_pending_len > 0 {
+                let single = starts.len() == 1;
+                for &(idx, key) in &own_cache_pending[..own_cache_pending_len] {
+                    let p = &starts[idx];
+                    let backup = if single {
+                        None
+                    } else if let Source::Own(start) = p.source {
+                        words.get(start..start + p.len).map(Box::from)
+                    } else {
+                        None
+                    };
+                    let val = (p.chunk, p.offset, p.len);
+                    if single || backup.is_some() {
+                        self.own_table_cache.insert(key, (val.0, val.1, val.2, backup));
+                        self.last_own_table = (key, val);
+                    }
+                }
             }
         }
         // One chunk: that of the stage's own lists, written just now, else
@@ -7216,6 +8218,12 @@ impl State {
                         let from: &[u32] = match p.source {
                             Source::Table(table) => &self.built_ref(compute, table).words,
                             Source::Own(start) => &words[start..start + p.len],
+                            Source::CachedOwn(key) => {
+                                let Some(saved) = self.own_table_cache.get(&key).and_then(|v| v.3.as_deref()) else {
+                                    return None;
+                                };
+                                saved
+                            }
                         };
                         // SAFETY: room for `away` words at `to`, of the list's
                         // scratch memory, which nothing else writes; `at` and
@@ -7261,7 +8269,9 @@ impl State {
             }
         };
         if !lone {
-            made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
+            for p in starts.iter() {
+                self.scratch.made.insert(p.slot, p.offset);
+            }
         }
         Some(host.gpu_handle(view))
     }
@@ -7327,12 +8337,12 @@ impl State {
         let persistent = matches!(described, Described::Persistent(_));
         if persistent {
             let all = !stands || built.counts.moved != now.moved || cfg!(feature = "diagnostics");
-            snapshot.capture(built, all, built.counts.dirty_mask(now), reads, halves, read);
+            snapshot.capture_batched(built, all, built.counts.dirty_mask(now), reads, halves, table, in_heap);
         }
         // No driver calls, staging, residency waits or scratch uploads under
         // the rewrite lock. Live still protects the staged slots we resolve.
         drop(guard);
-        let mut transient_insert = None;
+        let mut transient_insert: Option<(u64, u64)> = None;
         let mut transient_hit = false;
         let mut transient_captured = false;
         if !stands
@@ -7342,9 +8352,9 @@ impl State {
             && count <= TRANSIENT_MAX_SLOTS
             && count <= in_heap
             && (1..=TRANSIENT_MAX_ENTRIES).contains(&built.entries.len())
+            && self.transient_tables.should_probe(layout)
         {
-            snapshot.entries.clear();
-            snapshot.entries.extend(built.entries.iter().map(|&e| read(e & tablefill::INDEX)));
+            snapshot.capture_table_all(table, &built.entries);
             transient_captured = true;
             let scope = StagedScope {
                 heap_key,
@@ -7356,22 +8366,39 @@ impl State {
             self.staged_memo.sync(scope);
             if scope.moved == now.moved {
                 self.transient_tables.sync(self.part, scope);
-                let hash = TransientTableCache::hash(layout, count, &built.entries, &snapshot.entries);
-                if let Some(saved) = self.transient_tables.lookup(hash, layout, count, &built.entries, &snapshot.entries) {
+                let hit = if let Some(saved) =
+                    self.transient_tables.recent_match(layout, count, &built.entries, &snapshot.entries)
+                {
                     built.copy_standing_cached(saved);
+                    true
+                } else {
+                    let hash = TransientTableCache::hash(layout, count, &built.entries, &snapshot.entries);
+                    let found = self
+                        .transient_tables
+                        .lookup(hash, layout, count, &built.entries, &snapshot.entries)
+                        .is_some_and(|saved| {
+                            built.copy_standing_cached(saved);
+                            true
+                        });
+                    if !found {
+                        transient_insert = Some((hash, scope.seq));
+                    }
+                    found
+                };
+                self.transient_tables.note_outcome(layout, hit);
+                if hit {
                     built.check_transient_reads(reads, |word, kind, texture| {
                         crate::descriptor::stage::numbered(word).is_some_and(|n| {
                             self.seen.named.test(n) && self.seen.ready(list, n, kind, texture).is_some()
                         })
                     });
                     transient_hit = true;
-                } else {
-                    transient_insert = Some(hash);
                 }
             }
         }
         let record_at = |i: usize, k: u32| if persistent || transient_captured { snapshot.entries[i] } else { read(k) };
         if !stands && !transient_hit {
+            crate::hybrid16::TBL_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
             // fill: it stood when this fill was bound, in the same part of
@@ -7394,7 +8421,8 @@ impl State {
             let from_before = from_before
                 && count == built.count
                 && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0)
+                && built.sized_for(count);
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -7415,7 +8443,13 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            #[cfg(target_arch = "x86_64")]
+            let prefetch = stand_prefetch_on() && staged_here && (persistent || transient_captured);
             for i in 0..built.entries.len() {
+                #[cfg(target_arch = "x86_64")]
+                if prefetch {
+                    self.staged_memo.prefetch_ahead(&snapshot.entries, i);
+                }
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let title = title(k);
@@ -7482,7 +8516,8 @@ impl State {
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
             (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
-            if let Some(hash) = transient_insert {
+            if let Some((hash, seq)) = transient_insert {
+                built.revision_seq = seq;
                 self.transient_tables.remember(hash, built, host.title_null(), &self.seen);
             }
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
@@ -7700,51 +8735,63 @@ impl State {
         record: Option<DecodedRecord>,
         kind: ResourceType,
     ) -> Option<Lasts> {
-        use crate::descriptor::stage;
-        if staged_here
-            && let Some(DecodedRecord::Staged(r)) = &record
-            && let Some((texture, lasts)) = self.staged_memo.read_again(
-                StagedMemo::key(r),
-                word,
-                &mut self.seen,
-                |seen, n, texture| seen.ready(list, n, kind, texture),
-            )
-        {
-            #[cfg(feature = "diagnostics")]
-            self.repeat_checked(list, r, !texture);
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = texture;
-            count_view(Sight::Repeat);
-            return Some(lasts);
-        }
-        if let Some(DecodedRecord::Staged(r)) = record
-            && let Some(q) = stage::quick(&r)
-            && q.index == word
-            && let Some(n) = stage::numbered(word)
-        {
-            if self.seen.named.test(n)
-                && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
-            {
-                #[cfg(feature = "diagnostics")]
-                self.repeat_checked(list, &r, !q.texture);
-                count_view(Sight::Repeat);
-                return Some(lasts);
-            }
-            if let Some(taken) = stage::find(&r, &self.live)
-                && taken.index() == word
-            {
-                return match readable(list, kind, taken.view(), Some(&taken)) {
-                    Some(steady) if self.seen.named.test(n) => {
-                        self.seen.made_ready(list, n, steady);
-                        Some(steady.lasts())
+        use crate::descriptor::stage::{self, ProbeOrFind};
+        match record {
+            Some(DecodedRecord::Constant(..)) | None => return Some(Lasts::List),
+            Some(DecodedRecord::Staged(r)) => {
+                if staged_here
+                    && let Some((texture, lasts)) = self.staged_memo.read_again(
+                        StagedMemo::key(&r),
+                        word,
+                        &mut self.seen,
+                        |seen, n, texture| seen.ready(list, n, kind, texture),
+                    )
+                {
+                    #[cfg(feature = "diagnostics")]
+                    self.repeat_checked(list, &r, !texture);
+                    #[cfg(not(feature = "diagnostics"))]
+                    let _ = texture;
+                    count_view(Sight::Repeat);
+                    return Some(lasts);
+                }
+                match stage::probe_or_find(&r, &self.live, |q| {
+                    if q.index != word {
+                        return None;
                     }
-                    _ => None,
-                };
+                    let n = stage::numbered(word)?;
+                    if self.seen.named.test(n)
+                        && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
+                    {
+                        return Some((q.texture, lasts));
+                    }
+                    None
+                }) {
+                    ProbeOrFind::Quick((texture, lasts)) => {
+                        #[cfg(feature = "diagnostics")]
+                        self.repeat_checked(list, &r, !texture);
+                        #[cfg(not(feature = "diagnostics"))]
+                        let _ = texture;
+                        count_view(Sight::Repeat);
+                        return Some(lasts);
+                    }
+                    ProbeOrFind::Found(taken) if taken.index() == word => {
+                        if let Some(n) = stage::numbered(word) {
+                            return match readable(list, kind, taken.view(), Some(&taken)) {
+                                Some(steady) if self.seen.named.test(n) => {
+                                    self.seen.made_ready(list, n, steady);
+                                    Some(steady.lasts())
+                                }
+                                _ => None,
+                            };
+                        }
+                    }
+                    ProbeOrFind::Found(_) | ProbeOrFind::Miss => {}
+                }
+                match crate::descriptor::view_of_record(&r) {
+                    Some(View::Constant(..)) | None => Some(Lasts::List),
+                    Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
+                }
             }
-        }
-        match decoded_view(record) {
-            Some(View::Constant(..)) | None => Some(Lasts::List),
-            Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
         }
     }
 
@@ -7765,7 +8812,10 @@ impl State {
                         self.persistent_fast.resize_with(idx + 1, || None);
                     }
                     let pool = &mut self.built_pool;
-                    self.persistent_fast[idx].get_or_insert_with(|| pool.take())
+                    self.persistent_fast[idx].get_or_insert_with(|| {
+                        self.persistent_used[idx / 64] |= 1 << (idx % 64);
+                        pool.take()
+                    })
                 } else {
                     let pool = &mut self.built_pool;
                     self.persistent.entry(i).or_insert_with(|| pool.take())
@@ -7896,7 +8946,7 @@ impl State {
         kept: Option<(Own, u32)>,
         decoded: Option<DecodedRecord>,
     ) -> Option<Entry> {
-        use crate::descriptor::stage::{self, Found, Got};
+        use crate::descriptor::stage::{self, Found, Got, ProbeOrTake};
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let count = |_what: usize| {
@@ -7923,6 +8973,46 @@ impl State {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
+        let constants = |word: u32| Some(Entry { word, owed: false, lasts: Lasts::List, own: Own::Place });
+        // Fast direct path for constant buffer records: skips StagedMemo,
+        // stage::probe_or_take, and 128-byte Option<View> construction.
+        if let Some(DecodedRecord::Constant(address, size)) = decoded {
+            if let Some(word) = kept_as(Own::Place) {
+                count(constant_kind);
+                return constants(word);
+            }
+            if address == 0 || size == 0 {
+                let index = self.null_constants(heap_key, host)?;
+                count(constant_kind);
+                #[cfg(feature = "diagnostics")]
+                drawstat::add(drawstat::CONSTANTS_NULL, 1);
+                return constants(index);
+            }
+            return match table_constants(list, host, &mut self.memo, &mut self.fed_held, address, size) {
+                Some(Constants::InHeap(units)) => {
+                    count(constant_kind);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        list.heap_constants(address, size, self.pipeline);
+                        drawstat::add(drawstat::CONSTANTS_OTHER_KIND, u64::from(kind != ResourceType::Cbv));
+                    }
+                    constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
+                }
+                Some(Constants::At(buffer, offset)) => {
+                    let len = u64::from(size).next_multiple_of(256);
+                    let (index, made) = self.table_raw_at(list, heap_key, host, &buffer, offset, len)?;
+                    count(constant_kind);
+                    if made {
+                        count(constant_made_kind);
+                    }
+                    constants(index)
+                }
+                None => {
+                    count(null_kind);
+                    Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
+                }
+            };
+        }
         let record = match decoded {
             Some(DecodedRecord::Staged(r)) => Some(r),
             _ => None,
@@ -7946,27 +9036,6 @@ impl State {
             let lasts = ready.unwrap_or(if e.texture() { Lasts::Textures } else { Lasts::Buffers });
             return Some(Entry { word: e.slot, owed: ready.is_none(), lasts, own: Own::None });
         }
-        if staged_here
-            && let Some(r) = &record
-            && let Some(q) = stage::quick(r)
-            && let Some(n) = stage::numbered(q.index)
-            && self.seen.named.test(n)
-        {
-            let ready = self.seen.ready(list, n, kind, q.texture);
-            if ready.is_some() || !read {
-                if self.staged_memo.enabled && (!cfg!(feature = "diagnostics") || ready.is_some()) {
-                    self.staged_memo.insert(StagedMemo::key(r), q.index, q.texture);
-                }
-                #[cfg(feature = "diagnostics")]
-                self.repeat_checked(list, r, read && !q.texture);
-                count_view(if q.carried { Sight::Carried } else { Sight::Table });
-                count_view(Sight::Repeat);
-                count(staged_kind);
-                as_constants();
-                let lasts = ready.unwrap_or(if q.texture { Lasts::Textures } else { Lasts::Buffers });
-                return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
-            }
-        }
         // What follows a view's slot: its memory made readable if the stage
         // reads the entry.
         let after = |view: &View, staged: Option<&stage::Taken>| {
@@ -7983,8 +9052,32 @@ impl State {
             }
         };
         let view = match record {
-            Some(r) if staged_here => match stage::take(&r, &self.live) {
-                Got::Staged(taken) => {
+            Some(r) if staged_here => match stage::probe_or_take(&r, &self.live, |q| {
+                let n = stage::numbered(q.index)?;
+                if !self.seen.named.test(n) {
+                    return None;
+                }
+                let ready = self.seen.ready(list, n, kind, q.texture);
+                if ready.is_some() || !read {
+                    Some((q, ready))
+                } else {
+                    None
+                }
+            }) {
+                ProbeOrTake::Quick((q, ready)) => {
+                    if self.staged_memo.enabled && (!cfg!(feature = "diagnostics") || ready.is_some()) {
+                        self.staged_memo.insert(StagedMemo::key(&r), q.index, q.texture);
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    self.repeat_checked(list, &r, read && !q.texture);
+                    count_view(if q.carried { Sight::Carried } else { Sight::Table });
+                    count_view(Sight::Repeat);
+                    count(staged_kind);
+                    as_constants();
+                    let lasts = ready.unwrap_or(if q.texture { Lasts::Textures } else { Lasts::Buffers });
+                    return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
+                }
+                ProbeOrTake::Take(Got::Staged(taken)) => {
                     // What its making noted (a structured view read raw).
                     #[cfg(feature = "diagnostics")]
                     let why = taken.why();
@@ -8032,8 +9125,8 @@ impl State {
                     let lasts = ready.unwrap_or(if texture { Lasts::Textures } else { Lasts::Buffers });
                     return Some(Entry { word: index, owed: ready.is_none(), lasts, own: Own::None });
                 }
-                Got::Direct(view) | Got::Other(view) => Some(view),
-                Got::Refused(view) => {
+                ProbeOrTake::Take(Got::Direct(view) | Got::Other(view)) => Some(*view),
+                ProbeOrTake::Take(Got::Refused(view)) => {
                     null_read(&view);
                     let index = match kept_as(Own::Refused) {
                         Some(index) => index,
@@ -8048,7 +9141,7 @@ impl State {
                     as_constants();
                     return Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
                 }
-                Got::Gone => None,
+                ProbeOrTake::Take(Got::Gone) => None,
             },
             _ => {
                 let view = decoded_view(decoded);
@@ -8058,7 +9151,6 @@ impl State {
                 view
             }
         };
-        let constants = |word: u32| Some(Entry { word, owed: false, lasts: Lasts::List, own: Own::Place });
         // A constant view's place, kept: its bytes were asked for when it was
         // made.
         if matches!(view, Some(View::Constant(..)))
@@ -8226,8 +9318,35 @@ impl State {
         }
     }
 
+    /// Whether any stage in `p` writes to GPU buffers (or uses a replaced shader
+    /// whose buffer writes are not reflected in static flags). Read-only passes
+    /// cannot mutate indirect argument buffers, so they do not need to bump
+    /// `HostList::indirect_epoch`.
+    #[inline(always)]
+    pub(super) fn pipeline_writes_buffers(p: &HostPipeline) -> bool {
+        p.writes_buffers
+    }
+
+    /// `LARP_VIEW_CACHE_HOST_KEY` (default ON; `0`/`off`/`false`/`no` restores
+    /// epoch-scoped invalidation): a raw SRV descriptor in `table_const_raw_srv`
+    /// is keyed by `(heap_key, host_buffer_ptr, offset, len)` which is immutable
+    /// for the entire host list lifetime (`list_id`), regardless of refresh or
+    /// indirect epoch bumps.
+    #[inline]
+    fn host_view_cache_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            !std::env::var("LARP_VIEW_CACHE_HOST_KEY").ok().is_some_and(|v| {
+                ["0", "off", "false", "no"]
+                    .iter()
+                    .any(|s| v.trim().eq_ignore_ascii_case(s))
+            })
+        })
+    }
+
     /// Cache only the raw SRV descriptor slot within the current
-    /// `(list_id, refresh_epoch, indirect_epoch)` scope. Callers always
+    /// scope (`(list_id, 0, 0)` with `LARP_VIEW_CACHE_HOST_KEY`, or
+    /// `(list_id, refresh_epoch, indirect_epoch)` when disabled). Callers always
     /// resolve/refresh the underlying constant buffer first.
     #[inline]
     fn table_raw_slot(
@@ -8258,7 +9377,11 @@ impl State {
         len: u64,
     ) -> Option<(u32, bool)> {
         let (list_id, refresh_epoch) = list.refresh_key();
-        let epoch = (list_id, refresh_epoch, list.indirect_epoch());
+        let epoch = if Self::host_view_cache_enabled() {
+            (list_id, 0, 0)
+        } else {
+            (list_id, refresh_epoch, list.indirect_epoch())
+        };
         self.table_raw_slot(epoch, (heap_key, buffer.as_raw() as usize, offset, len), |state| {
             let slot = state.single(heap_key, host)?;
             host.raw_at(slot, buffer, offset, len);
@@ -8352,6 +9475,7 @@ impl State {
             return vec!["no host pipeline".into()];
         };
         let mut out = Vec::new();
+        let mut stage_counts: Option<Counts> = None;
         for stage in &p.stages {
             let t = stage.translated();
             for u in &t.used {
@@ -8395,9 +9519,10 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
-        if self.skip_shadow_draw() || self.masked_out() {
+        if self.skip_shadow_draw(list) || self.masked_out() {
             return;
         }
+        self.corner_close_if_stores();
         self.flush_mesh_batch_why(list, pascal::FlushReason::NonMesh);
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
@@ -8580,9 +9705,10 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
-        if self.skip_shadow_draw() || self.masked_out() {
+        if self.skip_shadow_draw(list) || self.masked_out() {
             return;
         }
+        self.corner_close_if_stores();
         self.flush_mesh_batch_why(list, pascal::FlushReason::NonMesh);
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
@@ -8669,7 +9795,7 @@ impl State {
         const MESH: u32 = 10;
         // (done: nothing of it exists)
         if kind != DISPATCH
-            && (self.masked_out() || (matches!(kind, DRAW | INDEXED | MESH) && self.skip_shadow_draw()))
+            && (self.masked_out() || (matches!(kind, DRAW | INDEXED | MESH) && self.skip_shadow_draw(list)))
         {
             return true;
         }
@@ -8724,21 +9850,69 @@ impl State {
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
+        let Some(args) = self.memo.take_indirect(&mut self.indirect_args_pin, arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
             return false;
         };
         let counter = match count {
-            Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
+            Some(at) => match self.memo.take_indirect(&mut self.indirect_count_pin, at, 4, Asker::Indirect) {
                 Some(s) => Some((s, at)),
                 None => {
+                    args.restore(&mut self.indirect_args_pin);
                     why("count outside title buffers");
                     return false;
                 }
             },
             None => None,
         };
+        let ran = (|| -> bool {
         let offset = args.offset(arguments);
+        // What may write arguments ends the open batch of corner records.
+        if kind == DISPATCH {
+            self.corner = None;
+        } else {
+            self.corner_close_if_stores_for(p);
+        }
+        // Single-step `meshemu` corner draws for indirect mesh dispatches:
+        // convert the 3-word mesh record into a 4-word DrawInstanced record
+        // on the GPU (batched up to 256 per pass, 1 barrier per batch) and
+        // execute with a DRAW signature while the mesh PSO is bound.
+        if kind == MESH && max == 1 && count.is_none() {
+            let mut vertices = p.corner_vertices.load(Ordering::Relaxed);
+            if vertices == 0 {
+                vertices = crate::meshemu::corner(&p.pso);
+                if vertices != 0 {
+                    p.corner_vertices.store(vertices, Ordering::Relaxed);
+                }
+            }
+            if vertices != 0 {
+                if self.corner_sig.is_none() {
+                    if let Some(sig) = host_signature_cloned(DRAW, crate::meshemu::SLOT) {
+                        self.corner_sig = Some(CachedSig(sig));
+                    }
+                }
+                if self.corner_sig.is_some() {
+                    args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+                    if let Some(at) = self.corner_place_at(list, &args, offset, vertices) {
+                        if !self.prepare_with(list, p, false) {
+                            why("prepare failed");
+                            return false;
+                        }
+                        list.note_gpu_work();
+                        #[cfg(not(feature = "diagnostics"))]
+                        list.note_program(|| self.program_text("indirect corner"));
+                        let draw = &self.corner_sig.as_ref().unwrap().0;
+                        let scratch = &self.corner.as_ref().unwrap().scratch;
+                        // SAFETY: an open list with everything set; scratch is the list's, signature cached on State.
+                        unsafe { list.list.ExecuteIndirect(draw, 1, scratch, at, None, 0) };
+                        inc_corner_drawn();
+                        inc_mesh_drawn();
+                        inc_drawn();
+                        return true;
+                    }
+                }
+            }
+        }
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
@@ -8867,8 +10041,8 @@ impl State {
         if exec_kind == DISPATCH {
             self.observe_rr_dispatch(p);
         }
-        // Any dispatch/mesh or storing draw could modify indirect buffers read later.
-        if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
+        // Only pipelines that write to buffers (or use replaced shaders) can modify indirect buffers read later.
+        if Self::pipeline_writes_buffers(p) {
             list.bump_indirect_epoch();
             self.rect_indirect_cache = None;
         }
@@ -8935,9 +10109,18 @@ impl State {
             self.finish_ambient(list, p);
             inc_dispatched();
         } else {
+            if exec_kind == MESH {
+                inc_mesh_drawn();
+            }
             inc_drawn();
         }
         true
+        })();
+        args.restore(&mut self.indirect_args_pin);
+        if let Some((s, _)) = counter {
+            s.restore(&mut self.indirect_count_pin);
+        }
+        ran
     }
 }
 
@@ -10127,9 +11310,13 @@ mod lasts_tests {
         use crate::pipeline::SkipKind;
 
         assert!(SkipKind::from_container("compute", b"xxCS_RayBudgeting_Tilexx").has(SkipKind::DEAD_RT_SHADOW_PREP));
-        assert!(SkipKind::from_container("compute", b"CS_SetRTShadowsIndirectArgs").has(SkipKind::DEAD_RT_SHADOW_PREP));
+        assert!(SkipKind::from_container("compute", b"CS_ShadowTileBalanceRTCost").has(SkipKind::DEAD_RT_SHADOW_PREP));
         assert!(SkipKind::from_container("compute", b"CS_GenerateRayBins").has(SkipKind::DEAD_RT));
-        assert!(SkipKind::from_container("compute", b"CS_IrradianceCache_Update").has(SkipKind::DEAD_RT));
+        assert!(SkipKind::from_container("compute", b"CS_SortRayTiles").has(SkipKind::DEAD_RT));
+        // Black-screen regression guard: passes feeding indirect args or world irradiance MUST NOT be skipped.
+        assert!(!SkipKind::from_container("compute", b"CS_SetRTShadowsIndirectArgs").has(SkipKind::DEAD_RT_SHADOW_PREP));
+        assert!(!SkipKind::from_container("compute", b"CS_IrradianceCache_Update").has(SkipKind::DEAD_RT));
+        assert!(!SkipKind::from_container("compute", b"CS_WriteRTClassificationResults").has(SkipKind::DEAD_RT));
         assert!(!SkipKind::from_container("pixel", b"CS_GenerateRayBins").has(SkipKind::DEAD_RT));
         assert!(!SkipKind::from_container("compute", b"CS_ClearRayCounts").has(SkipKind::DEAD_RT));
         assert!(!SkipKind::from_container("compute", b"CS_ScreenProbes_TemporalResolve").has(SkipKind::DEAD_RT));
@@ -10198,6 +11385,39 @@ mod lasts_tests {
         state.clear();
         assert!(state.table_const_raw_srv.is_empty());
     }
+
+    #[test]
+    fn sent_bitmask_begin_and_forget_are_o1_and_handle_overflow_params() {
+        use super::{Arg, Sent, SentSlot};
+        assert_eq!(std::mem::size_of::<SentSlot>(), 16);
+        let mut sent = Sent::default();
+        assert!(!sent.is_valid(0, 0));
+        assert!(!sent.is_valid(0, 63));
+        assert!(!sent.is_valid(0, 64));
+
+        // Normal params (< 64) track via 16-byte dense slots + valid bitmask.
+        sent.slots[0][0] = SentSlot { value: 0x1000, kind: Arg::Srv as u8 };
+        sent.valid[0] |= 1u64 << 0;
+        sent.slots[0][63] = SentSlot { value: 0x2000, kind: Arg::Table as u8 };
+        sent.valid[0] |= 1u64 << 63;
+        sent.slots[1][5] = SentSlot { value: 0x3000, kind: Arg::Cbv as u8 };
+        sent.valid[1] |= 1u64 << 5;
+        assert!(sent.is_valid(0, 0));
+        assert!(sent.is_valid(0, 63));
+        assert!(sent.is_valid(1, 5));
+
+        sent.forget(false, 0);
+        assert!(!sent.is_valid(0, 0));
+        assert!(sent.is_valid(0, 63));
+
+        // begin(false) clears graphics only, leaving compute intact.
+        sent.begin(false);
+        assert!(!sent.is_valid(0, 63));
+        assert!(sent.is_valid(1, 5));
+
+        sent.begin(true);
+        assert!(!sent.is_valid(1, 5));
+    }
 }
 
 static ELIDED: [std::sync::atomic::AtomicU64; 2] =
@@ -10254,5 +11474,80 @@ fn log_rt_skip_once(hash: &str, reason: &str) {
     let set = seen.get_or_insert_with(std::collections::HashSet::new);
     if set.insert(hash.to_owned()) {
         tracing::info!(hash, reason, "draw: skipped non-DXR ray-tracing compute pass");
+    }
+}
+
+#[test]
+fn hybrid17_transient_match_needs_scope_generation_shape_and_all_words() {
+    let mut c = TransientTableCache::default();
+    c.sync(4, StagedScope::default());
+    c.sets.resize_with(1, TransientSet::default);
+    c.recent = Some(0);
+    let way = &mut c.sets[0].ways[0];
+    way.generation = c.generation;
+    way.built.layout = 2;
+    way.built.count = 1;
+    way.built.entries.push(0);
+    way.built.records.push([1,2,3,4]);
+    assert!(c.recent_match(2,1,&[0],&[[1,2,3,4]]).is_some());
+    assert!(c.recent_match(2,1,&[0],&[[1,2,3,5]]).is_none());
+    assert!(c.recent_match(2,1,&[1],&[[1,2,3,4]]).is_none());
+    assert!(c.recent_match(2,2,&[0],&[[1,2,3,4]]).is_none());
+    c.sets[0].ways[0].built.records[0] = [0;4];
+    assert!(c.recent_match(2,1,&[0],&[[0;4]]).is_none());
+    c.sync(5, StagedScope::default());
+    assert!(c.recent.is_none());
+}
+
+#[test]
+fn hybrid26_transient_keep_on_stream_retains_generation_only_on_seq_change() {
+    let mut c = TransientTableCache::default();
+    let scope = StagedScope { heap_key: 1, list_id: 2, live_serial: 3, moved: 4, seq: 10 };
+    c.sync_with(0, scope, true);
+    let gen0 = c.generation;
+    // Sequence-only bump retains generation when keep_on_stream is on.
+    let streamed = StagedScope { seq: 11, ..scope };
+    c.sync_with(0, streamed, true);
+    assert_eq!(c.generation, gen0);
+    // Any other scope change invalidates generation.
+    c.sync_with(0, StagedScope { moved: 5, ..streamed }, true);
+    assert_ne!(c.generation, gen0);
+    // With keep_on_stream off, seq bump also invalidates generation.
+    let gen1 = c.generation;
+    c.sync_with(0, StagedScope { seq: 12, moved: 5, ..streamed }, false);
+    assert_ne!(c.generation, gen1);
+    // Size check guard (#4761).
+    assert!(before_sized_for(4, 3, 3, 4, 4));
+    assert!(!before_sized_for(4, 3, 2, 4, 4));
+    assert!(!before_sized_for(5, 3, 3, 4, 4));
+}
+
+#[test]
+fn hybrid28_transient_adaptive_skips_cold_layout_and_keeps_hot_layout() {
+    let mut c = TransientTableCache::default();
+    let cold_layout = 0x1111_u64;
+    let hot_layout = 0x2222_u64;
+    // Warm up cold layout with 32 consecutive misses (0% hit rate).
+    for _ in 0..32 {
+        assert!(c.should_probe(cold_layout));
+        c.note_outcome(cold_layout, false);
+    }
+    // Cold layout should now skip most probes (only periodic 1/16 re-probe).
+    let mut cold_probes = 0usize;
+    for _ in 0..32 {
+        if c.should_probe(cold_layout) {
+            cold_probes += 1;
+            c.note_outcome(cold_layout, false);
+        }
+    }
+    assert!(cold_probes <= 4, "cold layout probed too often: {cold_probes}");
+
+    // Warm up hot layout with 50% hit rate; should ALWAYS probe.
+    for i in 0..40 {
+        assert!(c.should_probe(hot_layout));
+        c.note_outcome(hot_layout, i % 2 == 0);
+    }
+    for _ in 0..16 {
+        assert!(c.should_probe(hot_layout));
     }
 }

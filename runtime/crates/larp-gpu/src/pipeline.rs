@@ -63,17 +63,33 @@ impl SkipKind {
     pub(crate) const DEAD_RT_SHADOW_PREP: u8 = 1 << 0;
     pub(crate) const DEAD_RT: u8 = 1 << 1;
     pub(crate) const READ_ONLY_CS: u8 = 1 << 2;
+    /// Community-verified non-DXR Pascal dead-RT compute passes (confirmed
+    /// black-screen-free on GTX 1060/1070/1070 Ti/1080 Ti across 1rayhan-r,
+    /// krambovic, and 2mhx).
+    pub(crate) const AUDITED_RT_PASS: u8 = 1 << 3;
 
     // Audited native and translated Prop/Grass/Simple BatchCull_ImposterOnly.
     // No UAV writes, atomics or external signalling. Never generalize by name:
     // the other BatchCull variants produce visibility and indirect commands.
     fn audited(mut self, stage: &str, full: &blake3::Hash) -> Self {
-        if stage == "compute" && matches!(full.to_hex().as_str(),
-            "662066070a554a0686e5a76a8e9d70d7d2ff8ec00a1797d5f688584f5cbc94ca"
-            | "2b4d837bac705f57ce2392a53acbc285f3b653284a83036fcd19fc32586c9f67"
-            | "c82b690ff676472a4431bbf3852420f3d864b1e45384448b4d1e18962ec85b39")
+        let hex = full.to_hex();
+        if stage == "compute"
+            && matches!(
+                hex.as_str(),
+                "662066070a554a0686e5a76a8e9d70d7d2ff8ec00a1797d5f688584f5cbc94ca"
+                    | "2b4d837bac705f57ce2392a53acbc285f3b653284a83036fcd19fc32586c9f67"
+                    | "c82b690ff676472a4431bbf3852420f3d864b1e45384448b4d1e18962ec85b39"
+            )
         {
             self.0 |= Self::READ_ONLY_CS;
+        }
+        if stage == "compute"
+            && matches!(
+                &hex.as_str()[..16],
+                "f22a76fcb967ee59" | "b58eb3ca6ee46427" | "f607780aa8e502d0"
+            )
+        {
+            self.0 |= Self::AUDITED_RT_PASS;
         }
         self
     }
@@ -84,19 +100,16 @@ impl SkipKind {
         }
         let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
         let mut bits = 0u8;
-        if has(b"CS_RayBudgeting_")
-            || has(b"CS_SetRTShadowsIndirectArgs")
-            || has(b"CS_ShadowTileBalanceRTCost")
-        {
+        // Never skip CS_SetRTShadowsIndirectArgs, CS_IrradianceCache_*,
+        // CS_WriteRTClassificationResults, CS_CalcRTClassificationListCounts,
+        // or CS_GenerateRayBinOffsets: downstream lighting / ExecuteIndirect
+        // passes read their outputs and blank the screen if skipped.
+        if has(b"CS_RayBudgeting_") || has(b"CS_ShadowTileBalanceRTCost") {
             bits |= Self::DEAD_RT_SHADOW_PREP;
         }
         if has(b"CS_GenerateRayBins")
-            || has(b"CS_GenerateRayBinOffsets")
             || has(b"CS_GenerateRayCoords")
             || has(b"CS_SortRayTiles")
-            || has(b"CS_CalcRTClassificationListCounts")
-            || has(b"CS_WriteRTClassificationResults")
-            || has(b"CS_IrradianceCache_")
         {
             bits |= Self::DEAD_RT;
         }
@@ -962,13 +975,17 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
-    if hashes.is_empty() || shaders.iter().any(|shader| shader.cull) {
-        return None;
+    if !hashes.is_empty()
+        && !shaders.iter().any(|shader| shader.cull)
+        && let Some(shader) = shaders.iter().find(|shader| hashes.contains(&shader.hash))
+    {
+        return Some(shader.hash.as_str());
     }
-    shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+    // GTX 10 / Pascal hangs under meshemu (`LARP_PASCAL_HANGS=1` keeps them).
+    if let Some(shader) = shaders.iter().find(|shader| crate::meshemu::pascal_left_out(&shader.hash)) {
+        return Some(shader.hash.as_str());
+    }
+    None
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {

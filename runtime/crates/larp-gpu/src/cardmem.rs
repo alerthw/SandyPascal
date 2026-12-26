@@ -264,7 +264,9 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
         1 => u32::from(far),
         2 => u32::from(band <= 2),
         3 => 1 + u32::from(far),
-        _ => MOST_TEXTURE_DROP,
+        // Adaptive pressure has a two-level ceiling. The independent
+        // user setting can still request a third level via texture_drop().
+        _ => 2,
     }
 }
 
@@ -334,6 +336,11 @@ impl Pressure {
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
+        // Decay bounce backoff whenever a lowering holds for BOUNCE_FRAMES at
+        // ANY level (#3040): an 8 GB card rarely stays at level 0.
+        if self.since_lower != u32::MAX && self.since_lower.is_multiple_of(BOUNCE_FRAMES) {
+            self.bounces = self.bounces.saturating_sub(1);
+        }
         // The card past its target raises only to CARD_OVER_MOST and holds
         // there: much of its use is no streamed texture's (the runtime's,
         // the title's targets and geometry), and thinning the near ones for
@@ -345,8 +352,9 @@ impl Pressure {
             self.hot += 1;
             if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
                 self.hot = 0;
-                if self.since_lower <= BOUNCE_FRAMES {
+                if self.since_lower < BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
+                    self.since_lower = u32::MAX;
                 }
                 self.level += 1;
                 return Some(self.level);
@@ -364,9 +372,6 @@ impl Pressure {
             self.calm = 0;
             self.level -= 1;
             self.since_lower = 0;
-            if self.level == 0 {
-                self.bounces = self.bounces.saturating_sub(1);
-            }
             return Some(self.level);
         }
         None
@@ -439,7 +444,7 @@ const SUMMARY_FRAMES: u64 = 900;
 // Sample only for the periodic summary. Missing counters must not look like
 // zero headroom when a query is unsupported.
 #[cfg(windows)]
-fn host_memory_mb() -> [Option<u64>; 4] {
+pub(crate) fn host_memory_mb() -> [Option<u64>; 4] {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;

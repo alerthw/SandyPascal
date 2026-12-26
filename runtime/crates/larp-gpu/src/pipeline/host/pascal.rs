@@ -13,6 +13,9 @@ pub(crate) struct MeshDraw {
     /// raster stages / GS): the raster root signature holds only `m.srv`, so replay
     /// can skip root/table snapshotting and full `State::bind` completely.
     pub(crate) trivial_raster: bool,
+    /// Table slots shared between `expansion` (compute) and raster pixel stage `p`.
+    /// Only slots in this mask need `Box<Built>` stashing across the compute -> raster boundary.
+    pub(crate) ps_shared_table_mask: u64,
 }
 
 fn pipeline_root(
@@ -240,6 +243,8 @@ fn expanded_mesh_pipeline_with(
     );
     let (indirect_dispatch, indirect_draw) =
         mesh_indirect_signatures(&host.device, &cs_root, uav, &root, srv);
+    let (cs_writes_buffers, cs_stores_buffers, cs_rr_view, cs_rr_hit_distance) = precompute_stage_flags(&cs_stages);
+    let (cs_root_mask, cs_table_mask) = precompute_stage_masks(&cs_stages);
     let expansion = HostPipeline {
         compute: true,
         mesh: false,
@@ -254,6 +259,13 @@ fn expanded_mesh_pipeline_with(
         rects: RectMode::None,
         group_base: None,
         triangle_inputs: false,
+        writes_buffers: cs_writes_buffers,
+        stores_buffers: cs_stores_buffers,
+        rr_view: cs_rr_view,
+        rr_hit_distance: cs_rr_hit_distance,
+        used_root_mask: cs_root_mask,
+        used_table_mask: cs_table_mask,
+        corner_vertices: std::sync::atomic::AtomicU32::new(0),
         mesh_draw: None,
         name: format!("expand {mesh:?}").into(),
         state: String::new(),
@@ -263,6 +275,9 @@ fn expanded_mesh_pipeline_with(
         card_name: std::sync::OnceLock::new(),
     };
     let trivial_raster = pixel.is_none() && stages.is_empty() && gs_bytes.is_none();
+    let (writes_buffers, stores_buffers, rr_view, rr_hit_distance) = precompute_stage_flags(&stages);
+    let (ps_root_mask, ps_table_mask) = precompute_stage_masks(&stages);
+    let ps_shared_table_mask = ps_table_mask & cs_table_mask;
     Ok(HostPipeline {
         compute: false,
         mesh: true,
@@ -277,6 +292,13 @@ fn expanded_mesh_pipeline_with(
         rects: RectMode::None,
         group_base: None,
         triangle_inputs: gs_bytes.is_some(),
+        writes_buffers,
+        stores_buffers,
+        rr_view,
+        rr_hit_distance,
+        used_root_mask: ps_root_mask,
+        used_table_mask: ps_table_mask,
+        corner_vertices: std::sync::atomic::AtomicU32::new(0),
         mesh_draw: Some(Box::new(MeshDraw {
             indirect_dispatch,
             indirect_draw,
@@ -286,6 +308,7 @@ fn expanded_mesh_pipeline_with(
             group_bytes: m.bytes_per_group,
             group_vertices: m.vertices_per_group,
             trivial_raster,
+            ps_shared_table_mask,
         })),
         name: label.into(),
         state,

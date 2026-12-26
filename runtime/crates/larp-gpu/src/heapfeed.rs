@@ -360,7 +360,7 @@ const SMALL_MAX: usize = 4096;
 /// Copy-queue default maximum gap between two small fed-heap writes that may be
 /// bridged (from CPU title memory, only when outside `cards_own`) into a single
 /// sequential staging write and `CopyBufferRegion`.
-/// City-spin `LARP_CARD_TIMES` showed ~2,000–3,100 fed-heap copies/frame with
+/// City-spin `LARP_CARD_TIMES` showed ~2,000вЂ“3,100 fed-heap copies/frame with
 /// ~593 B average gap (`> 512 B`), stalling the graphics queue 0.73 ms behind
 /// the copy queue; 2048 B + 1 MiB budget cuts copy-queue waits nearly in half.
 const COALESCE_GAP: u64 = 2048;
@@ -405,6 +405,20 @@ fn scatter_requires_opt_in_and_disables_default_gap_bridging() {
     }
     assert!(scatter_requested(Some("1")));
     assert_eq!(default_gap(scatter_requested(Some("1"))), 0);
+}
+
+// Limit speculative reads of the gaps between recorded writes only on
+// large scatter batches. This never removes an announced byte.
+fn burst_gap(gap: u64, writes: usize, scatter: bool) -> u64 {
+    if scatter && writes >= 1024 { gap.min(1024) } else { gap }
+}
+
+#[test]
+fn hybrid18_gap_respects_explicit_limits() {
+    assert_eq!(burst_gap(8192, 1023, true), 8192);
+    assert_eq!(burst_gap(8192, 1024, true), 1024);
+    assert_eq!(burst_gap(8192, 4096, false), 8192);
+    for g in [0, 1, 64, 512, 1024] { assert_eq!(burst_gap(g, 65536, true), g); }
 }
 
 fn coalesce_gap() -> u64 {
@@ -1357,6 +1371,9 @@ struct SubmitCoalescer {
     writes: Vec<ShardedSmallWrite>,
     overlap_writes: Vec<ShardedSmallWrite>,
     scratch_pool: Vec<Vec<u8>>,
+    // Metadata travels with the corresponding scratch buffer. Keep an empty
+    // vector per producer to swap under the shard locks; merge after unlock.
+    inbox: [Vec<ShardedSmallWrite>; SHARDS_MADE],
     blocks: Vec<CoalescedBlock>,
     block_buf: Vec<u8>,
     skip_ranges: Vec<(usize, usize)>,
@@ -1371,6 +1388,7 @@ static SUBMIT_COALESCE: Mutex<SubmitCoalescer> = Mutex::new(SubmitCoalescer {
     writes: Vec::new(),
     overlap_writes: Vec::new(),
     scratch_pool: Vec::new(),
+    inbox: [const { Vec::new() }; SHARDS_MADE],
     blocks: Vec::new(),
     block_buf: Vec::new(),
     skip_ranges: Vec::new(),
@@ -1632,7 +1650,7 @@ fn shard_bytes<'a>(scratches: &'a [Vec<u8>], w: &ShardedSmallWrite) -> &'a [u8] 
 /// Coalesces one conflict-free epoch. Assembles multi-write chunks in L2-cached
 /// RAM (`block_buf`) and performs one sequential copy into write-combined upload
 /// staging (crucial on Sandy Bridge / narrow WC-buffer CPUs, where scattered small
-/// writes directly into WC memory regress `small.heap` by +2.5–3 ms/frame).
+/// writes directly into WC memory regress `small.heap` by +2.5вЂ“3 ms/frame).
 /// GPU copies exclude alignment padding.
 #[allow(clippy::too_many_arguments)]
 fn flush_sharded_batch(
@@ -1922,6 +1940,7 @@ fn stage_pieces(
     while i < pieces.len() {
         let mut want = None;
         let mut n = 0;
+        let mut outstanding = 0usize;
         {
             let mut s = first.take().unwrap_or_else(|| shards()[index].lock().unwrap_or_else(|e| e.into_inner()));
             while i < pieces.len() && n < pending.len() {
@@ -1961,6 +1980,12 @@ fn stage_pieces(
                         i += 1;
                         s.counts[2 * event as usize] += 1;
                         s.counts[2 * event as usize + 1] += byte_len as u64;
+                        // Release the shard and finish large copies before reserving
+                        // more ranges. Never publish partial pieces or skip a fence.
+                        outstanding += byte_len;
+                        if outstanding >= 1024 * 1024 && crate::hybrid18::on() {
+                            break;
+                        }
                     }
                     Err(w) => {
                         want = Some(w);
@@ -1986,6 +2011,64 @@ fn stage_pieces(
             }
         }
     }
+}
+
+/// No FEED or shard lock held. Preserve the exact previous shard and
+/// capture order. The chronological overlap pass below still sees every
+/// sequence number, including writes straddling a large copy.
+fn collect_captured(out: &mut Vec<ShardedSmallWrite>, inbox: &mut [Vec<ShardedSmallWrite>]) {
+    debug_assert!(out.is_empty());
+    let total = inbox.iter().map(Vec::len).sum::<usize>();
+    if total == 0 { return; }
+    // A single producer can donate storage without a memcpy. Both vectors
+    // remain available for the next generation.
+    if let Some(single) = inbox.iter_mut().find(|batch| batch.len() == total) {
+        std::mem::swap(out, single);
+        return;
+    }
+    out.reserve(total);
+    for batch in inbox {
+        out.append(batch);
+    }
+}
+
+#[test]
+fn captured_metadata_keeps_generation_boundary_order_and_offsets() {
+    let mut batches: [Vec<ShardedSmallWrite>; SHARDS_MADE] = std::array::from_fn(|_| Vec::new());
+    let mut out = Vec::new();
+    for round in 0..64usize {
+        let mut expected = Vec::new();
+        for (idx, batch) in batches.iter_mut().enumerate() {
+            assert!(batch.is_empty());
+            if (round >> (idx % 6)) & 1 == 0 { continue; }
+            for j in 0..(round * 3 + idx) {
+                let w = ShardedSmallWrite {
+                    at: (j % 11) as u64,
+                    seq: (round * 10000 + j * SHARDS_MADE + idx) as u64,
+                    scratch_off: (j * 4) as u32,
+                    len: 4,
+                    shard: idx as u8,
+                };
+                batch.push(w);
+                expected.push(w);
+            }
+        }
+        collect_captured(&mut out, &mut batches);
+        assert_eq!(out, expected);
+        assert!(batches.iter().all(Vec::is_empty));
+        out.clear();
+    }
+}
+
+#[test]
+fn single_shard_handoff_reuses_the_producer_allocation() {
+    let mut batches = [Vec::new(), vec![ShardedSmallWrite::default(); 1024]];
+    let before = batches[1].as_ptr();
+    let mut out = Vec::with_capacity(8);
+    collect_captured(&mut out, &mut batches);
+    assert_eq!(out.as_ptr(), before);
+    assert_eq!(out.len(), 1024);
+    assert!(batches[1].is_empty());
 }
 
 /// Every shard's large-write queue and small-write scratch, taken for submission
@@ -2041,7 +2124,8 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
             if !pending_small.is_empty() {
                 std::mem::swap(scratch, &mut sc.scratch_pool[idx]);
                 scratch.clear();
-                sc.writes.extend(pending_small.drain(..));
+                debug_assert!(sc.inbox[idx].is_empty());
+                std::mem::swap(pending_small, &mut sc.inbox[idx]);
                 small_min = small_min.min(*pending_min_at);
                 small_max = small_max.max(*pending_max_end);
                 *pending_min_at = u64::MAX;
@@ -2156,12 +2240,16 @@ fn writers_done(generation: usize) {
         WRITING[generation].load(Ordering::Acquire) != 0
             || active_shards.iter().any(|w| w.0[generation].load(Ordering::Acquire) != 0)
     };
+    // Writers can be lower-priority title threads. Repeated yields under
+    // pressure do not necessarily schedule them. Park on their completion
+    // address sooner. The completion check and wake protocol stay unchanged.
+    let park_at = if crate::hybrid18::on() { 72 } else { 320 };
     let mut since = None;
     while busy() {
         spins += 1;
         if spins < 64 {
             std::hint::spin_loop();
-        } else if spins < 320 {
+        } else if spins < park_at {
             since.get_or_insert_with(std::time::Instant::now);
             std::thread::yield_now();
         } else {
@@ -2177,7 +2265,10 @@ fn writers_done(generation: usize) {
     }
     if let Some(since) = since {
         let elapsed = since.elapsed();
-        crate::host::note_hitch_us(crate::host::HITCH_HEAPFEED, elapsed.as_micros() as u64);
+        let us = elapsed.as_micros() as u64;
+        crate::hybrid18::COPY_WAIT.fetch_add(us, Ordering::Relaxed);
+        crate::hybrid18::COPY_MAX.fetch_max(us, Ordering::Relaxed);
+        crate::host::note_hitch_us(crate::host::HITCH_HEAPFEED, us);
         waited_long(elapsed);
     }
 }
@@ -3675,7 +3766,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
     let (generation, small_min, small_max) = take_all(number, &mut queued, &mut sc);
     direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
-    let heap_info = (!queued.is_empty() || !sc.writes.is_empty()).then(|| {
+    let heap_info = (!queued.is_empty() || small_min != u64::MAX).then(|| {
         let heap = guard.heap.as_ref().expect("queued copies have a fed heap");
         (heap.start, heap.shadow.buffer.clone())
     });
@@ -3689,7 +3780,9 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         return;
     };
     let mut chunks = CHUNKS.take();
-    if !sc.writes.is_empty() {
+    if small_min != u64::MAX {
+        let SubmitCoalescer { writes, inbox, .. } = &mut *sc;
+        collect_captured(writes, inbox);
         let own_gen = CARDS_OWN_GEN.load(Ordering::Acquire);
         if sc.cards_own_gen != own_gen {
             sc.cards_own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -3711,6 +3804,10 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         let mut uploads = SubmitUploads { staging, made: &mut made, chunks: &mut chunks };
         let cards_own_slice: &[(usize, usize)] = cards_own.as_deref().map_or(&[], Vec::as_slice);
         let max_gap = if cards_own_slice.is_empty() { 0 } else { coalesce_gap() };
+        let max_gap = if max_gap > 1024 && writes.len() >= 1024 && crate::hybrid18::on() && heap_scatter_enabled() {
+            crate::hybrid18::HEAP.fetch_add(1, Ordering::Relaxed);
+            burst_gap(max_gap, writes.len(), true)
+        } else { max_gap };
         let clean_sorted = partition_overlapping_small_writes(
             queued.iter().map(|q| (q.at, q.at.saturating_add(q.len), q.seq)),
             writes,

@@ -40,10 +40,11 @@ pub fn prepare_pipelines(
     let host =
         crate::host::host().ok_or_else(|| anyhow::anyhow!("D3D12 host initialization failed"))?;
     crate::descriptor::host::probe_view_limit();
+    let meshemu = crate::meshemu::patch();
     if mesh_only {
         anyhow::ensure!(
-            !host.mesh_shaders(),
-            "mesh-only warming requires the software mesh path"
+            !host.mesh_shaders() || meshemu,
+            "mesh-only warming requires the software mesh path or meshemu proxy"
         );
     } else {
         manifest::load();
@@ -73,7 +74,7 @@ pub fn prepare_pipelines(
     let total = variants.len();
     anyhow::ensure!(total != 0, "no matching recorded pipeline descriptions");
     let scope = if mesh_only { "mesh only" } else { "all" };
-    println!("Recorded PSOs ({scope}): {total}; workers: {workers}");
+    println!("Recorded PSOs ({scope}, meshemu={meshemu}): {total}; workers: {workers}");
     println!("Pipeline cache: {}", directory.display());
     println!("PSO 0/{total}");
     let _ = std::io::stdout().flush();
@@ -135,14 +136,17 @@ pub fn prepare_pipelines(
         let names = cache_names.into_inner().unwrap_or_else(|e| e.into_inner());
         let absent = names.iter().filter(|name| !blobs::on_disk(name)).count();
         println!(
-            "Verified mesh graphics blobs: {}/{} on disk",
+            "Verified mesh graphics blobs: {}/{} on disk{}",
             names.len() - absent,
-            names.len()
+            names.len(),
+            if meshemu { " (meshemu proxy active)" } else { "" }
         );
-        anyhow::ensure!(
-            absent == 0,
-            "{absent} mesh graphics blobs are still missing"
-        );
+        if !meshemu {
+            anyhow::ensure!(
+                absent == 0,
+                "{absent} mesh graphics blobs are still missing"
+            );
+        }
     } else if let Some(result) = manifest::flush() {
         result?;
     }

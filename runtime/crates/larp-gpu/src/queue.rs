@@ -65,6 +65,11 @@ static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new())
 /// completely when no queue is waiting.
 static WAITING_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[inline]
+pub(crate) fn has_waiting_queues() -> bool {
+    WAITING_LEN.load(Ordering::Acquire) != 0
+}
+
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
 /// taking a submission off its front until the submission is sent, so a
@@ -236,8 +241,12 @@ fn submit_cut(this: This, lists: &[This]) {
     // `LARP_SUBMIT_AHEAD`: detach host lists on the title thread and prepare/submit on the layer thread.
     if crate::submitahead::on() {
         let began = std::time::Instant::now();
-        let ahead = Ahead::take(this, lists);
-        crate::dlssfg::submitted(lists);
+        let mut ahead = Ahead::take(this, lists);
+        if crate::submitahead::async_present_on() {
+            ahead.dlssfg_lists = lists.iter().map(|&l| l as usize).collect();
+        } else {
+            crate::dlssfg::submitted(lists);
+        }
         crate::submitahead::push_lists(ahead, began);
         return;
     }
@@ -334,6 +343,7 @@ pub(crate) struct Ahead {
     head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
     tail: crate::list::Parts,
     lists: usize,
+    dlssfg_lists: Vec<usize>,
 }
 
 // SAFETY: detached host command lists are Send, and the queue stays live until `release`,
@@ -352,6 +362,7 @@ impl Ahead {
             head,
             tail,
             lists: lists.len(),
+            dlssfg_lists: Vec::new(),
         }
     }
 
@@ -359,11 +370,65 @@ impl Ahead {
         self.lists
     }
 
+    /// Whether `other` can be merged into `self` as one host submission:
+    /// same title queue, same host queue, already detached (not pending thin),
+    /// and no cut/memory-value wait tail on either submission.
+    #[inline]
+    pub(crate) fn queue_addr(&self) -> usize {
+        self.queue
+    }
+
+    pub(crate) fn can_coalesce(&self, other: &Ahead) -> bool {
+        if self.queue != other.queue
+            || self.to != other.to
+            || !self.tail.is_empty()
+            || !other.tail.is_empty()
+            || self.lists + other.lists > 128
+        {
+            return false;
+        }
+        match (&self.thin, &other.thin) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.can_coalesce(b),
+            _ => false,
+        }
+    }
+
+    /// Appends `other`'s detached head lists or deferred thin recordings into `self`
+    /// so both run in one host `execute_late` submission in strict FIFO order.
+    pub(crate) fn coalesce(&mut self, mut other: Ahead) {
+        debug_assert!(self.can_coalesce(&other));
+        self.lists += other.lists;
+        self.dlssfg_lists.extend(other.dlssfg_lists);
+        if let (Some(a), Some(b)) = (self.thin.as_mut(), other.thin.take()) {
+            a.coalesce(b);
+            return;
+        }
+        for (taken_b, order_b) in other.head {
+            if let Some((taken_a, order_a)) = self.head.last_mut() {
+                let base = taken_a.len();
+                taken_a.extend(taken_b);
+                order_a.extend(order_b.into_iter().map(|i| i + base));
+            } else {
+                self.head.push((taken_b, order_b));
+            }
+        }
+    }
+
     pub(crate) fn run(mut self) {
         let this = self.queue as This;
         let t0 = std::time::Instant::now();
         if let Some(batch) = self.thin.take() {
-            self = batch.detach(|backs| Self::take(this, backs));
+            let defer_fg = crate::submitahead::async_present_on();
+            self = batch.detach(|backs| {
+                if defer_fg {
+                    crate::dlssfg::submitted(backs);
+                }
+                Self::take(this, backs)
+            });
+        } else if !self.dlssfg_lists.is_empty() {
+            let raw: Vec<This> = self.dlssfg_lists.iter().map(|&p| p as This).collect();
+            crate::dlssfg::submitted(&raw);
         }
         let wait_thin_us = t0.elapsed().as_micros() as u64;
         let Some(host) = crate::host::host() else {
@@ -528,7 +593,7 @@ fn coalesce_runs<T>(
     completed: impl FnOnce(usize) -> u64,
     mut met: impl FnMut(&crate::list::ValueWait) -> bool,
 ) {
-    const MAX_LISTS: usize = 32;
+    const MAX_LISTS: usize = 96;
     if !matches!(held.front(), Some(Held::Run(..) | Held::Value(_))) {
         return;
     }
@@ -558,14 +623,19 @@ fn coalesce_runs<T>(
 
 /// One pass over the waiting queues, [`RELEASING`] held by the caller.
 fn drain_held(all: bool) {
+    thread_local! {
+        static DRAIN_QUEUES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut queues = DRAIN_QUEUES.take();
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
+        queues.clear();
+        queues.extend_from_slice(&lock(&WAITING));
         let mut moved = false;
-        for q in queues {
+        for &q in &queues {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
@@ -713,6 +783,8 @@ fn drain_held(all: bool) {
             break;
         }
     }
+    queues.clear();
+    DRAIN_QUEUES.set(queues);
     stands_at_value(at_value);
 }
 
@@ -897,6 +969,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
                         head: Vec::new(),
                         tail: Vec::new(),
                         lists: lists.len(),
+                        dlssfg_lists: Vec::new(),
                     };
                     crate::submitahead::push_lists(ahead, began);
                     return;
@@ -1002,13 +1075,15 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
     if !this.is_null() && crate::submitahead::busy() {
-        let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
-        crate::submitahead::push_call(move || {
-            let _ = signal_now(queue as This, fence.as_this(), value);
-        });
+        let fence = crate::fence::FenceRef::retain(fence);
+        crate::submitahead::push_signal(this as usize, fence, value);
         return S_OK;
     }
     signal_now(this, fence, value)
+}
+
+pub(crate) fn run_queued_signal(queue: usize, fence: crate::fence::FenceRef, value: u64) {
+    let _ = signal_now(queue as This, fence.as_this(), value);
 }
 
 fn signal_now(this: This, fence: This, value: u64) -> HRESULT {
@@ -1202,6 +1277,93 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+/// Last pipelined `PresentX` ticket queued onto `larp-submit-ahead` (`LARP_ASYNC_PRESENT=1`).
+/// Frame `N` waits only for `N - 1`'s ticket, capping in-flight latency to 1 frame.
+static PREV_PRESENT_TICKET: AtomicU64 = AtomicU64::new(0);
+
+/// Resolves owned host textures for the title's `PresentX` planes while `plane_parameters` is live.
+fn resolve_present_planes(
+    planes: u32,
+    plane_parameters: *const Plane,
+) -> Option<(std::sync::Arc<crate::resource::HostTexture>, Vec<std::sync::Arc<crate::resource::HostTexture>>)> {
+    if planes == 0 || plane_parameters.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes `planes` plane descriptions.
+    let all = unsafe { std::slice::from_raw_parts(plane_parameters, planes as usize) };
+    const HDR10_COLOUR_SPACE: u32 = 12;
+    let base = all
+        .iter()
+        .position(|p| p.colour_space == HDR10_COLOUR_SPACE && p.count > 0 && !p.resources.is_null())
+        .unwrap_or(0);
+    let plane = all.get(base)?;
+    if plane.count == 0 || plane.resources.is_null() {
+        return None;
+    }
+    // SAFETY: the plane lists `count` resources.
+    let resource = unsafe { *plane.resources };
+    let (texture, _) = crate::resource::host_side(resource)?;
+    let over: Vec<_> = all
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != base)
+        // SAFETY: each plane lists `count` resources.
+        .filter_map(|(_, plane)| unsafe {
+            (plane.count > 0 && !plane.resources.is_null())
+                .then(|| crate::resource::host_copy(*plane.resources))
+                .flatten()
+        })
+        .collect();
+    Some((texture, over))
+}
+
+fn finish_present_on_worker(
+    frame: u64,
+    resolved: Option<(std::sync::Arc<crate::resource::HostTexture>, Vec<std::sync::Arc<crate::resource::HostTexture>>)>,
+) {
+    if crate::host::late() {
+        release_held(false, Releaser::Present);
+    }
+    release_held(true, Releaser::Present);
+    if frame.is_power_of_two() {
+        let (draws, dispatches) = crate::list::take_counts();
+        let (drawn, dispatched) = {
+            static DRAWN: AtomicU64 = AtomicU64::new(0);
+            static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+            let since = |last: &AtomicU64, now: u64| now - last.swap(now, Ordering::Relaxed);
+            (
+                since(&DRAWN, crate::draw::drawn()),
+                since(&DISPATCHED, crate::draw::dispatched()),
+            )
+        };
+        tracing::debug!(
+            frame,
+            draws,
+            drawn,
+            dispatches,
+            dispatched,
+            "present: draws and dispatches since the last line, and those run on the host"
+        );
+        if frame >= 256 {
+            let (hits, misses) = crate::shader_cache::counts();
+            tracing::debug!(hits, misses, "shaders: from the cache and translated so far");
+        }
+    }
+    crate::capture::frame_drew(frame, crate::draw::drawn());
+    if let Some((texture, over)) = resolved
+        && let Some(host) = crate::host::host()
+    {
+        let reflex = crate::reflex::present_begin();
+        let _ = host.present(&texture, &over, frame);
+        crate::reflex::present_end(reflex);
+    }
+    crate::portable::frame();
+    if let Some(hook) = ON_PRESENT.get() {
+        hook();
+    }
+    larp_tracy::frame_mark();
+}
+
 /// Shows the planes' first resources in our window, the later planes laid
 /// over the first (`crate::planes`).
 ///
@@ -1217,6 +1379,26 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    // Hybrid 27 (`LARP_ASYNC_PRESENT=1`): pipeline `PresentX` onto `larp-submit-ahead`
+    // after waiting only for the previous frame's present (max 1 frame in flight).
+    // Startup frames (<= 4), capture frames, and unresolved planes fall back to sync drain.
+    if crate::submitahead::async_present_on() && FRAMES.load(Ordering::Relaxed) >= 4 {
+        let next_frame = FRAMES.load(Ordering::Relaxed) + 1;
+        let capture_now = crate::capture::wanted(next_frame) || crate::capture::listed(next_frame);
+        if !capture_now {
+            let resolved = resolve_present_planes(planes, plane_parameters);
+            if planes == 0 || plane_parameters.is_null() || resolved.is_some() {
+                let prev = PREV_PRESENT_TICKET.load(Ordering::Acquire);
+                crate::submitahead::wait_ticket(prev, crate::submitahead::Drain::Present);
+                let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+                let ticket = crate::submitahead::push_present(move || {
+                    finish_present_on_worker(frame, resolved);
+                });
+                PREV_PRESENT_TICKET.store(ticket, Ordering::Release);
+                return S_OK;
+            }
+        }
+    }
     crate::submitahead::drain(crate::submitahead::Drain::Present);
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
@@ -1528,15 +1710,15 @@ mod tests {
                 assert_eq!(lists.len(), 1 + usize::from(merge));
             }
         }
-        let mut held = (0..65).map(|i| Held::Run(vec![i], vec![0], [0; 2])).collect::<VecDeque<_>>();
-        for expected in [0..32, 32..64, 64..65] {
+        let mut held = (0..193).map(|i| Held::Run(vec![i], vec![0], [0; 2])).collect::<VecDeque<_>>();
+        for expected in [0..96, 96..192, 192..193] {
             let Some(Held::Run(mut lists, mut order, after)) = held.pop_front() else { panic!() };
             coalesce_runs(&mut held, &mut lists, &mut order, after, 0, |_| 0, |_| unreachable!());
             assert_eq!(lists, expected.collect::<Vec<_>>());
             assert_eq!(order, (0..lists.len()).collect::<Vec<_>>());
         }
         assert!(held.is_empty());
-        let mut repeats = VecDeque::from([Held::Run(vec![1], vec![0; 32], [0; 2])]);
+        let mut repeats = VecDeque::from([Held::Run(vec![1], vec![0; 96], [0; 2])]);
         coalesce_runs(&mut repeats, &mut vec![0], &mut vec![0], [0; 2], 0, |_| 0, |_| unreachable!());
         assert_eq!(repeats.len(), 1);
     }

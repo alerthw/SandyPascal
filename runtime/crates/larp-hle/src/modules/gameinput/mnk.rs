@@ -1566,6 +1566,25 @@ pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     bound_keys_of(&b)
 }
 
+// The first polls after leaving a vehicle can still see the driving
+// layout tag or a transient identity map (A = jump on Standard).
+#[derive(Default)]
+struct FootRestore {
+    previous: PadLayout,
+    last_ride: Option<Instant>,
+}
+impl FootRestore {
+    fn resolve(&mut self, now: Instant, next: PadLayout) -> PadLayout {
+        if self.last_ride.is_some_and(|t| now.duration_since(t) < Duration::from_millis(1200))
+            && next == PadLayout::default() {
+            return self.previous;
+        }
+        self.last_ride = None;
+        self.previous = next;
+        next
+    }
+}
+
 fn on_foot_layout(b: &Bindings, layout: PadLayout) -> PadLayout {
     // Even a valid permutation can move a deliberate unbind onto a required
     // button. Preserve literal controls instead of losing that button.
@@ -1943,6 +1962,7 @@ struct AnalogTriggers {
     pressure: [Option<f32>; 2],
     last: Option<Instant>,
     held_over: [bool; 2],
+    workout_since: [Option<Instant>; 2],
 }
 
 impl AnalogTriggers {
@@ -1951,6 +1971,7 @@ impl AnalogTriggers {
             self.mode = mode;
             self.pressure = [None; 2];
             self.level = [0.0; 2];
+            self.workout_since = [None; 2];
             self.last = None;
         }
         if !mode.paired() {
@@ -1973,6 +1994,23 @@ impl AnalogTriggers {
                 None => 0.5,
                 Some(p) => (p + f32::from(dir) * dt / 0.8).clamp(0.0, 1.0),
             });
+            // A deliberate workout hold has an analog release. Short taps and
+            // manual trim remain digital, and the two sides release independently.
+            if mode == TriggerMode::Digital {
+                if self.pressure[i].is_some() {
+                    self.workout_since[i] = None;
+                    self.level[i] = 0.0;
+                } else if held[i] {
+                    self.workout_since[i].get_or_insert(now);
+                    self.level[i] = 1.0;
+                } else if self.workout_since[i].is_some_and(|start| now.duration_since(start) >= Duration::from_millis(180)) {
+                    self.level[i] = (self.level[i] - dt / 0.85).max(0.0);
+                    if self.level[i] == 0.0 { self.workout_since[i] = None; }
+                } else {
+                    self.workout_since[i] = None;
+                    self.level[i] = 0.0;
+                }
+            }
             if self.pressure[i].is_some() {
                 // Never build up a hidden mouse squeeze behind a hold.
                 self.level[i] = 0.0;
@@ -1987,6 +2025,8 @@ impl AnalogTriggers {
         for (i, trigger) in [&mut pad.left_trigger, &mut pad.right_trigger].into_iter().enumerate() {
             if self.mode == TriggerMode::Scripted {
                 *trigger = self.pressure[i].unwrap_or(self.level[i]);
+            } else if self.mode == TriggerMode::Digital && self.pressure[i].is_none() {
+                *trigger = trigger.max(self.level[i]);
             } else if let Some(p) = self.pressure[i] {
                 // Digital clicks take priority over explicit light holds.
                 *trigger = trigger.max(p);
@@ -2091,6 +2131,7 @@ impl CameraCycle {
 struct Mouse {
     window: usize,
     routing: HeldLayout,
+    foot_restore: FootRestore,
     triggers: AnalogTriggers,
     camera_cycle: CameraCycle,
     velocity: [f32; 2],
@@ -2728,6 +2769,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     crate::mouselook::set_right_stick_override(rs_mouse);
     let true_cinematic = crate::vehicle::is_true_cinematic_camera_active();
     let actual_seat = if in_world { crate::vehicle::seat() } else { Seat::None };
+    if actual_seat != Seat::None { m.foot_restore.last_ride = Some(now); }
     let context = crate::native_actions::right_stick_context(|| actual_seat);
     let aiming = b.axes[0].iter().copied().any(&held);
     let camera_locked = in_world && !unlocked && !radial_wheel
@@ -2893,7 +2935,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         in_world && driving && !radial_wheel && !quick_nav && !partner_menu && !any_cinematic && !radio_active;
     let selected = if (on_foot && b.auto_pad_layout) || route_driving {
         let detected = crate::native_actions::pad_layout(seat);
-        let next = if on_foot { on_foot_layout(b, detected) } else { detected };
+        let next = if on_foot { on_foot_layout(b, m.foot_restore.resolve(now, detected)) } else { detected };
         m.routing.select(b, seat, next, keys, held)
     } else {
         m.routing = HeldLayout::default();
@@ -3244,7 +3286,10 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
                 unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
                 return Some(1);
             }
-            wm::WM_KILLFOCUS => LATCHED.lose_focus(),
+            wm::WM_KILLFOCUS => {
+                LATCHED.lose_focus();
+                super::menumouse::cancel();
+            }
             _ => {
                 super::menumouse::window_message(ui, hwnd, message, wparam, lparam);
             }
@@ -3635,6 +3680,74 @@ mod tests {
         );
         // Exercise the final retention guard even if the caller would enable it.
         mouse.triggers.finish(pad, true)
+    }
+
+    #[test]
+    fn hybrid18_live_bindings_exit_and_workout() {
+        let Some(path) = std::env::var_os("SP_TEST_LIVE_BINDINGS") else { return };
+        let ini = std::fs::read_to_string(path).unwrap();
+        let b = parse(ini.trim_start_matches('\u{feff}')).unwrap();
+        assert!(b.auto_pad_layout);
+        let t = Instant::now();
+        let mut prev = FootRestore::default();
+        let standard = PadLayout::with_routes(&[(6,10),(5,7),(7,6),(10,5)]);
+        prev.resolve(t, standard);
+        prev.last_ride = Some(t);
+        let mut sprint = Sprint::default();
+        for ms in [0, 60, 400, 950, 1150] {
+            let now = t + Duration::from_millis(ms);
+            let layout = on_foot_layout(&b, prev.resolve(now, PadLayout::default()));
+            for (key, expected) in [(0xa0, LEFT_STICK), (0x20, A)] {
+                let keys = [ks(b'W'), ks(key)];
+                let held = |vk| key_held(&keys, vk);
+                let (buttons, sprint_tap_release) = sprint.sample(&b, held, true, now);
+                let p = eval_pad(&b, held, &keys, Seat::None, false, false, UiMode::None, PadState::default(),
+                    buttons, [0.0; 2], GameplayControls { layout, sprint_tap_release, ..Default::default() });
+                assert_eq!(p.buttons & (A | LEFT_STICK), expected);
+            }
+        }
+        let mut mouse = Mouse::default();
+        let mut workout = |ms, keys: &[u8]| sample_triggers(&mut mouse, &b, t + Duration::from_millis(ms),
+            Seat::None, TriggerContext::Digital, true, keys).pad;
+        workout(0, &[1,2]);
+        workout(500, &[1,2]);
+        let mut last = 1.0;
+        for ms in (550..=1350).step_by(50) {
+            let p = workout(ms, &[1]);
+            assert_eq!(p.right_trigger, 1.0);
+            assert!(p.left_trigger < last);
+            last = p.left_trigger;
+        }
+        assert!(last < 0.001);
+    }
+
+    #[test]
+    fn exit_keeps_standard_until_layout_refresh() {
+        let t = Instant::now();
+        let standard = PadLayout::with_routes(&[(6, 10), (10, 5), (5, 7), (7, 6)]);
+        let mut f = FootRestore::default();
+        assert_eq!(f.resolve(t, standard), standard);
+        f.last_ride = Some(t);
+        assert_eq!(f.resolve(t + Duration::from_millis(900), PadLayout::default()), standard);
+        assert_eq!(f.resolve(t + Duration::from_millis(1250), PadLayout::default()), PadLayout::default());
+    }
+
+    #[test]
+    fn workout_long_hold_releases_smoothly_and_can_be_interrupted() {
+        let mut state = AnalogTriggers::default();
+        let t = Instant::now();
+        let mut step = |ms, keys| {
+            state.step(t + Duration::from_millis(ms), TriggerMode::Digital, keys, [None; 2]);
+            let p = state.finish(PadState::default(), true).pad;
+            [p.left_trigger, p.right_trigger]
+        };
+        assert_eq!(step(0, [true; 2]), [1.0; 2]);
+        step(300, [true; 2]);
+        let [l,r] = step(375, [false,true]);
+        assert!(l > 0.8 && l < 1.0 && r == 1.0);
+        assert_eq!(step(400, [true; 2]), [1.0; 2]);
+        for ms in (500..1400).step_by(100) { step(ms, [false; 2]); }
+        assert_eq!(step(1400, [false; 2]), [0.0; 2]);
     }
 
     #[test]

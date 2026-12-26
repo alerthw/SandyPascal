@@ -219,7 +219,7 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
     let data_dir = paths.local_root.join("data");
     let logs_dir = paths.local_root.join("logs");
     for d in [&cache_dir, &data_dir, &logs_dir] {
-        let _ = fs::create_dir_all(d);
+        fs::create_dir_all(d).map_err(|e| format!("Cannot create {}: {e}", d.display()))?;
     }
 
     let eng = load_engine(paths);

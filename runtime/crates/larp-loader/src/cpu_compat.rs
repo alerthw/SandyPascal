@@ -9,6 +9,7 @@ unsafe extern "C" {
     fn sandy_prepare(base: *mut u8, size: u32) -> i32;
     fn sandy_register_range(base: *mut u8, size: u32);
     fn sandy_unmap(base: *mut u8);
+    fn sandy_veh_hits() -> u64;
 }
 
 pub fn initialize() -> Result<()> {
@@ -61,6 +62,15 @@ pub(crate) unsafe fn register_range(base: *mut u8, size: u32) {
     if EMULATE.load(Ordering::Acquire) {
         // SAFETY: base..base+size is an executable trampoline page holding displaced guest code.
         unsafe { sandy_register_range(base, size) };
+    }
+}
+
+pub fn veh_hits() -> u64 {
+    if EMULATE.load(Ordering::Acquire) {
+        // SAFETY: reads a process-global relaxed atomic counter.
+        unsafe { sandy_veh_hits() }
+    } else {
+        0
     }
 }
 

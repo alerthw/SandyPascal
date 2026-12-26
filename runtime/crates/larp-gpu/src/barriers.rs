@@ -1647,34 +1647,39 @@ pub(crate) fn mesh_scratch_barrier(list: &HostList, buffer: &ID3D12Resource, to_
     std::mem::forget(barrier.pResource);
 }
 
-/// Emits one Enhanced Barrier covering both ping-pong Pascal mesh scratch
-/// buffers (`VS|CS -> CS`, `SRV|UAV -> UAV`), marking both buffers clean for
-/// subsequent compute expansions so every even batch skips its `VS->CS` stall.
-pub(crate) fn mesh_scratch_barrier_pair(
+/// Hybrid 26 4-Arena rotating mesh pool barrier: drains `VS|CS -> CS`
+/// (`SRV|UAV -> UAV`) across all rotating scratch arenas in one batched
+/// Enhanced Barrier call so 3 out of every 4 mesh batches elide their
+/// `VS->CS` stall completely.
+pub(crate) fn mesh_scratch_barrier_group(
     list: &HostList,
-    b0: &ID3D12Resource,
-    b1: &ID3D12Resource,
+    buffers: &[ID3D12Resource],
 ) {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
         D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_VERTEX_SHADING,
         D3D12_BARRIER_TYPE_BUFFER, D3D12_BUFFER_BARRIER,
     };
+    if buffers.is_empty() {
+        return;
+    }
     list.note_gpu_barrier_work();
-    let make = |buffer: &ID3D12Resource| D3D12_BUFFER_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_VERTEX_SHADING | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-        AccessBefore: D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-        // SAFETY: borrowed COM pointer live for the duration of `Barrier`.
-        pResource: unsafe { std::mem::transmute_copy(buffer) },
-        Offset: 0,
-        Size: u64::MAX,
-    };
-    let barriers = [make(b0), make(b1)];
+    let mut barriers = smallvec::SmallVec::<[D3D12_BUFFER_BARRIER; 4]>::with_capacity(buffers.len());
+    for buffer in buffers {
+        barriers.push(D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_VERTEX_SHADING | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            // SAFETY: borrowed COM pointer live for the duration of `Barrier`.
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            Offset: 0,
+            Size: u64::MAX,
+        });
+    }
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
-        NumBarriers: 2,
+        NumBarriers: barriers.len() as u32,
         Anonymous: D3D12_BARRIER_GROUP_0 {
             pBufferBarriers: barriers.as_ptr(),
         },
@@ -1984,7 +1989,8 @@ pub(crate) fn title_groups_with_flush(
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
-    let pascal_mesh = !list.compute && crate::host::host().is_some_and(|h| !h.mesh_shaders());
+    let pascal_mesh = !list.compute
+        && crate::host::host().is_some_and(|h| !h.mesh_shaders() || crate::meshemu::patch());
     let smart = smart_barriers_enabled();
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);

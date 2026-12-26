@@ -15,6 +15,8 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+pub mod hybrid16;
+mod hybrid18;
 mod submitzones;
 mod submitahead;
 pub mod framewaits;
@@ -92,6 +94,18 @@ mod formatviews;
 mod halves;
 mod host;
 pub mod portable;
+/// Preloads the neighbouring `d3d12.dll` mesh-shader proxy (or System32 when
+/// `LARP_MESHEMU=0`) before mods and title startup.
+pub fn preload_mesh_proxy() {
+    meshemu::preload();
+}
+
+/// Module handle returned by `apps/larp/src/delayload.rs` for delay-loaded
+/// `d3d12.dll` imports (`0` falls back to default Windows resolution).
+pub fn mesh_proxy_module() -> usize {
+    meshemu::proxy_module()
+}
+
 /// Check the same device and feature gates used for pipeline construction.
 pub fn portable_device_ready() -> bool {
     let Some(device) = host::host() else { return false };
@@ -103,6 +117,7 @@ pub fn portable_device_ready() -> bool {
 }
 mod indirect;
 mod mesh_batch;
+mod meshemu;
 mod mvfg;
 mod hudless;
 pub mod list;
@@ -158,6 +173,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use heaps::on_ram_pressure;
 pub use host::{
     alt_enter, ask_display_mode, closes_game_window, display_mode_status, on_background_thread, on_every_report,
     on_failure, on_frame_thread, set_frame_threads,

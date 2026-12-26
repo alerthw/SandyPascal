@@ -41,12 +41,14 @@ pub fn machine() -> String {
     )
 }
 fn config(p: &Paths) -> Value {
-    let v = json_file(p.local_root.join(machine()));
-    if v.is_object() {
-        v
-    } else {
-        json!({"mode":"auto","gpu":"auto","mesh":"auto","cpu":"auto","game":""})
+    let mut v = json_file(p.local_root.join(machine()));
+    if !v.is_object() { v = json!({}); }
+    for k in ["mode","gpu","mesh","cpu","game"] {
+        if !v[k].is_string() || text(&v[k]).is_empty() {
+            v[k] = json!(if k == "game" { "" } else { "auto" });
+        }
     }
+    v
 }
 pub fn attached(p:&Paths)->bool{
     let cfg=config(p);
@@ -149,9 +151,16 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
         return Err("Для AOT нужны AVX, SSE4.2 и поддержка ОС".into());
     }
     let list = h["gpus"].as_array().ok_or("Нет списка GPU")?;
+    // Portable profiles can outlive a driver or an adapter. Fall back only
+    // if the saved adapter disappeared. Never override an existing choice.
+    let selected = text(&c["gpu"]);
+    let saved_id = selected.split('-').count() == 4
+        && selected.split('-').all(|s| !s.is_empty() && s.len() <= 8 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    let automatic = selected == "auto"
+        || (saved_id && !list.iter().any(|g| text(&g["id"]) == selected));
     let g = list
         .iter()
-        .filter(|g| supported(g) && (c["gpu"] == "auto" || c["gpu"] == g["id"]))
+        .filter(|g| supported(g) && (automatic || c["gpu"] == g["id"]))
         .max_by_key(|g| {
             (
                 g["uma"] == false,
@@ -177,7 +186,7 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
         || vram <= 6144;
     let mode = text(&c["mode"]);
     let scale = match mode {
-        "performance" => "balanced",
+        "performance" => "performance",
         "quality" => "native",
         "balance" => "quality",
         "custom" => "F10",
@@ -247,6 +256,8 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
         "subrender": subrender,
         "thin": thin,
         "async_compute": async_compute,
+        "arc_safe": intel && matches!(arch, "Alchemist" | "Battlemage"),
+        "low_pascal": pascal && (1..=6144).contains(&vram),
         "pascal": pascal,
         "lazy": lazy,
         "preload_no_depth": preload_no_depth,
@@ -271,6 +282,9 @@ pub fn platform(p: &Paths) -> Res<Value> {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("sp-probe.exe · {e}"))?;
+    if !out.status.success() {
+        return Err(format!("sp-probe.exe failed ({}) {}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
+    }
     let mut h: Value =
         serde_json::from_slice(&out.stdout).map_err(|e| format!("Ошибка проверки GPU · {e}"))?;
     let mut seen = HashMap::new();
@@ -349,6 +363,11 @@ pub fn plan(p: &Paths) -> Res<Plan> {
     if !p.vodka_dir.join("shader-replace").is_dir() {
         return Err("В runtime отсутствует shader-replace".into());
     }
+    for file in ["SDL3.dll","D3D12/D3D12Core.dll","bindings.ini"] {
+        if !p.vodka_dir.join(file).is_file() {
+            return Err(format!("Missing runtime/{file}. Extract the complete SandyPascal ZIP."));
+        }
+    }
     let out = Command::new(p.vodka_dir.join("vodka.exe"))
         .current_dir(&p.vodka_dir)
         .arg("sp-version")
@@ -369,7 +388,7 @@ pub fn cache(p: &Paths, plan: &Plan) -> PathBuf {
         text(&v["cpu"]),
         text(&v["mesh"])
     );
-    // Reuse an existing v1.0.3 or v1.0.4 warm shader & dstorage cache on upgrade (0% rebuild).
+    // Preserve the existing cache search order and v105 namespace.
     for prefix in ["v103", "v104"] {
         let prev = p.local_root.join("cache").join(format!("{prefix}-{suffix}"));
         if prev.is_dir() {
@@ -397,6 +416,14 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             cmd.env("LARP_RESOLUTION", r.value);
         }
     } else {
+        if a["arc_safe"] == true {
+            // Async compute off alone still creates two direct queues.
+            cmd.env("LARP_ONE_QUEUE", "1");
+        }
+        if a["low_pascal"] == true {
+            // Bound optional retention, without changing resolution or the saved mip bias.
+            cmd.env("LARP_KEPT_MIPS_MB", "64");
+        }
         if a["lazy"] == true {
             cmd.env("LARP_LAZY_PIPELINES", "1");
         }
@@ -424,7 +451,7 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             .env("LARP_FSR_HUDLESS", "1")
             .env("LARP_FSR_PACER_TIMER", "1")
             .env("LARP_SEND_AS_PREPARED", "0")
-            .env("LARP_SPARSE_NO_HAZARD", "1")
+            .env("LARP_SPARSE_NO_HAZARD", if a["arc_safe"] == true { "0" } else { "1" })
             .env("LARP_SPARSE_UNMAP_BUDGET", "16")
             .env("LARP_OPT_RELEASE_HELD", "1")
             .env("LARP_SUBMIT_AHEAD_COALESCE_RELEASE", "1")
@@ -546,6 +573,7 @@ fn profiles_by_vendor_and_capabilities() {
         assert_eq!(a["gpu"]["id"], "real");
         assert_eq!(a["async_compute"], async_ok);
         assert_eq!(a["pascal"], pascal);
+        assert_eq!(a["low_pascal"], pascal);
         assert_eq!(a["lazy"], true);
         assert_eq!(a["preload_no_depth"], "drawn");
         assert_eq!(a["subrender"], 5);
@@ -573,6 +601,13 @@ fn profiles_by_vendor_and_capabilities() {
         "gpus":[{"id":"arc","name":"Intel(R) Arc(TM) A380 Graphics","vendor":0x8086,"dx12":true,"sm":102,"wave":true,"mesh":true,"vram":6144,"uma":false}]});
     let arc_plan = derive(&arc, &c).unwrap();
     assert_eq!(arc_plan["arch"], "Alchemist");
+    assert_eq!(arc_plan["arc_safe"], true);
+    let mut moved = c.clone();
+    moved["gpu"] = json!("10de-1c03-0-0");
+    moved["mode"] = json!("performance");
+    let recovered = derive(&arc, &moved).unwrap();
+    assert_eq!(recovered["gpu"]["id"], "arc");
+    assert_eq!(recovered["scale_num"], "0.5");
     assert_eq!(arc_plan["lazy"], true);
     assert_eq!(arc_plan["preload_no_depth"], "drawn");
     assert_eq!(arc_plan["workers"], 2);

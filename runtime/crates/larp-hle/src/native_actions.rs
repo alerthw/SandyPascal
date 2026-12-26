@@ -293,10 +293,32 @@ const SLOT_QUICK_THROW: usize = 5;
 const SLOT_SWITCH_SHOULDER: usize = 6;
 const SLOT_DIVE: usize = 7;
 const SLOT_VEHICLE_AIM: usize = 8;
-const SLOT_COUNT: usize = 9;
+// The console frontend owns focus. These are keyboard/mouse device
+// sources accepted by its existing actions, never gamepad button bits.
+const SLOT_UI_ACCEPT: usize = 9;
+const SLOT_UI_UP: usize = 10;
+const SLOT_UI_DOWN: usize = 11;
+const SLOT_UI_RIGHT: usize = 12;
+const SLOT_TAB_PREV: usize = 13;
+const SLOT_TAB_NEXT: usize = 14;
+const SLOT_COUNT: usize = 16;
 
 /// Existing-mapping actions to patch: `(control_hash, slot, label)`.
-const PATCH_TARGETS: [(u32, usize, &str); 9] = [
+const PATCH_TARGETS: [(u32, usize, &str); 18] = [
+    // Separate controls in the map context. Its frontend mappings are
+    // inactive, including ACCEPT. Never activate a physical pad source.
+    // Hybrid 25: UP/DOWN patches (`map up`/`map down`/`INPUT_FRONTEND_UP`/`DOWN`)
+    // removed because `CLASS_STEPS` overwrote D-Pad `entry.1` and broke arrows
+    // everywhere outside the Pause Menu; menu wheel scrolling uses `menumouse::pad`.
+    (joaat("INPUT_MAP_MENU_RIGHT"), SLOT_UI_RIGHT, "INPUT_MAP_MENU_RIGHT"),
+    (joaat("INPUT_MAP_MENU_ACCEPT"), SLOT_UI_ACCEPT, "INPUT_MAP_MENU_ACCEPT"),
+    (0xcbd5b26e, SLOT_TAB_PREV, "pause tab previous"),
+    (0x110ad1d2, SLOT_TAB_NEXT, "pause tab next"),
+    (joaat("INPUT_FRONTEND_LB"), SLOT_TAB_PREV, "INPUT_FRONTEND_LB"),
+    (joaat("INPUT_FRONTEND_RB"), SLOT_TAB_NEXT, "INPUT_FRONTEND_RB"),
+    (joaat("INPUT_FRONTEND_LEFT"), 15, "INPUT_FRONTEND_LEFT"),
+    (joaat("INPUT_FRONTEND_RIGHT"), SLOT_UI_RIGHT, "INPUT_FRONTEND_RIGHT"),
+    (joaat("INPUT_FRONTEND_ACCEPT"), SLOT_UI_ACCEPT, "INPUT_FRONTEND_ACCEPT"),
     (HASH_HUD_QUICK_SELECT_NEXT_ITEM, SLOT_WHEEL_NEXT_HUD, "INPUT_HUD_QUICK_SELECT_NEXT_ITEM"),
     (HASH_HUD_QUICK_SELECT_PREV_ITEM, SLOT_WHEEL_PREV_HUD, "INPUT_HUD_QUICK_SELECT_PREV_ITEM"),
     (HASH_VEH_HEADLIGHT_NEXT, SLOT_HEADLIGHTS, "INPUT_VEH_HEADLIGHT_NEXT"),
@@ -715,6 +737,11 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
         let world = crate::vehicle::in_world();
         let paused = crate::mouselook::menu_or_paused().is_some();
         let in_world = world && !paused;
+        // Before the control lock and sampling KBM actions, on the title
+        // update thread. No render-time tree traversal.
+        if paused && cfg.enabled && our_window_in_front() {
+            crate::mouselook::pointer_tick();
+        }
         let world_seat = if world { crate::vehicle::seat() } else { Seat::None };
         let seat = if in_world { world_seat } else { Seat::None };
         let on_foot = in_world && seat == Seat::None;
@@ -1521,6 +1548,9 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState, count: usize, cptr: u6
                 }
             }
             CLASS_STEPS | CLASS_THRESHOLD => {
+                if matches!(slot, SLOT_UI_UP | SLOT_UI_DOWN) {
+                    continue;
+                }
                 let csrc = combo_src(slot);
                 if entries.iter().any(|e| e.1 == csrc) {
                     st.patched.insert(m, cur_set);
@@ -1816,6 +1846,14 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
         } else {
             vk_down(cfg.vehicle_aim)
         };
+    use crate::modules::gameinput::menumouse as mm;
+    let [accept, up, down, right, tab_prev, tab_next, left] = if !in_world && cfg.enabled && !unlocked
+        && !mnk::menu_open() && !larp_gpu::pipeline::holding_input() && our_window_in_front()
+    {
+        mm::native_input(crate::mouselook::ui_mode())
+    } else {
+        [false; 7]
+    };
     let desired: [bool; SLOT_COUNT] = [
         wheel_dir == Some(WheelDir::Down) && !radial, // SLOT_WHEEL_NEXT_FOOT
         wheel_dir == Some(WheelDir::Up) && !radial,   // SLOT_WHEEL_PREV_FOOT
@@ -1826,6 +1864,7 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
         in_world && vk_down(cfg.switch_shoulder),     // SLOT_SWITCH_SHOULDER
         in_world && vk_down(cfg.dive),                // SLOT_DIVE
         vehicle_aim,                                 // SLOT_VEHICLE_AIM
+        accept, up, down, right, tab_prev, tab_next, left,
     ];
 
     // SAFETY: verified `KBM_SET_SOURCE` prologue and `KBM_DEVICE` address.

@@ -6,6 +6,8 @@
 mod agility;
 mod census;
 mod copyback;
+#[cfg(windows)]
+mod delayload;
 mod heap_events;
 mod hooks;
 mod inspect;
@@ -232,7 +234,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sp-version")) {
-        println!("1.0.5");
+        println!("1.0.6");
         return Ok(());
     }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sp-protocol")) { println!("sp-runtime-1"); return Ok(()); }
@@ -293,9 +295,24 @@ fn main() -> Result<()> {
             paths,
             pipelines,
             jobs,
-        } => translate::prepare_shaders(paths, pipelines, jobs),
+        } => {
+            larp_gpu::preload_mesh_proxy();
+            translate::prepare_shaders(paths, pipelines, jobs)
+        }
         Command::PreparePipelines { jobs, limit, mesh_only } => {
+            larp_gpu::preload_mesh_proxy();
             let cfg = larp_core::Config::load()?;
+            // Load existing settings.ini (if present) so postfx strips (e.g.
+            // depth_of_field = off) match `vodka run` and keep warm-manifest
+            // identity and compiled PSO blobs 100% consistent.
+            if let Ok(entries) = std::fs::read_dir(&cfg.data_dir)
+                && let Some(settings_path) = entries
+                    .flatten()
+                    .map(|e| e.path().join("settings.ini"))
+                    .find(|p| p.is_file())
+            {
+                larp_hle::settings::load(settings_path);
+            }
             larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
             larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
             larp_gpu::pipeline::prepare_pipelines(jobs.map(Into::into), limit.map(Into::into), mesh_only)
@@ -310,8 +327,10 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            // Mods load before the title is mapped and started, as LarpCity's do.
+            // Preload meshemu's d3d12.dll (or System32 when LARP_MESHEMU=0) before
+            // mods and title startup so the delay-load hook pins every D3D12 import.
             if execute {
+                larp_gpu::preload_mesh_proxy();
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }

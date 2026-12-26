@@ -1069,3 +1069,212 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         None => Cow::Owned(format!("{stage} {hash}")),
     }
 }
+
+// MVFG lists are owned by the presenter. Reuse one mapped pair only after its
+// normal graphics fence passes. A busy slot simply skips the next sample.
+pub(crate) struct PresentTimes {
+    pair: Stamps,
+    hz: u64,
+    pub(crate) pending: Option<u64>,
+}
+impl PresentTimes {
+    pub(crate) fn new(host: &crate::host::Host) -> Option<Self> {
+        Some(Self { pair: stamps(2)?, hz: host.graphics_timestamp_frequency()?, pending: None })
+    }
+    pub(crate) fn mark(&self, list: &ID3D12GraphicsCommandList, end: bool) {
+        // SAFETY: the presenting lock owns this slot and list throughout recording.
+        unsafe {
+            list.EndQuery(&self.pair.heap, D3D12_QUERY_TYPE_TIMESTAMP, u32::from(end));
+            if end {
+                list.ResolveQueryData(&self.pair.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &self.pair.back, 0);
+            }
+        }
+    }
+    pub(crate) fn poll(&mut self, finished: u64) {
+        if finished == u64::MAX || !self.pending.is_some_and(|n| n <= finished) { return; }
+        self.pending = None;
+        // SAFETY: the timestamp resolve has completed; buffer mapped until drop.
+        let (a,b) = unsafe { (self.pair.at.read_volatile(), self.pair.at.add(1).read_volatile()) };
+        if b > a && b - a < self.hz {
+            crate::hybrid18::FG_US.fetch_add(((b - a) as f64 * 1e6 / self.hz as f64) as u64,
+                std::sync::atomic::Ordering::Relaxed);
+            crate::hybrid18::FG_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Hybrid 28 (`LARP_GPU_FRAME_MS`, default ON): zero-stall 4-slot async GPU
+/// timestamp ring measuring true GTX 1070 Ti `render` and inter-frame `gap` ms
+/// without forcing synchronous GPU waits.
+pub(crate) fn gpu_frame_ms_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !cfg!(feature = "diagnostics")
+            && !std::env::var("LARP_GPU_FRAME_MS")
+                .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
+    })
+}
+
+const GPU_FRAME_RING: usize = 4;
+
+struct FrameGpuSlot {
+    fence: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Fence, u64)>,
+}
+
+struct FrameGpuTimer {
+    stamps: Stamps,
+    hz: u64,
+    slots: [FrameGpuSlot; GPU_FRAME_RING],
+    next: usize,
+    active: Option<usize>,
+    last_end_ts: Option<u64>,
+}
+
+// SAFETY: D3D12 query heap, readback buffer, and fences are free-threaded;
+// all mutations are serialized by `FRAME_GPU_TIMER`.
+unsafe impl Send for FrameGpuTimer {}
+
+static FRAME_GPU_TIMER: Mutex<Option<Option<FrameGpuTimer>>> = Mutex::new(None);
+static FRAME_GPU_NEED_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+impl FrameGpuTimer {
+    fn new(host: &crate::host::Host) -> Option<Self> {
+        Some(Self {
+            stamps: stamps((GPU_FRAME_RING * 2) as u32)?,
+            hz: host.graphics_timestamp_frequency()?,
+            slots: std::array::from_fn(|_| FrameGpuSlot { fence: None }),
+            next: 0,
+            active: None,
+            last_end_ts: None,
+        })
+    }
+
+    fn poll(&mut self) {
+        // Poll oldest-first in ring order so `last_end_ts` advances monotonically.
+        for step in 0..GPU_FRAME_RING {
+            let i = (self.next + step) % GPU_FRAME_RING;
+            let ready = self.slots[i].fence.as_ref().is_some_and(|(f, val)| {
+                // SAFETY: live D3D12 fence.
+                let done = unsafe { f.GetCompletedValue() };
+                done != u64::MAX && done >= *val
+            });
+            if !ready {
+                continue;
+            }
+            self.slots[i].fence = None;
+            // SAFETY: resolved and fence-complete; readback buffer stays mapped for process life.
+            let (start_ts, end_ts) = unsafe {
+                (
+                    self.stamps.at.add(i * 2).read_volatile(),
+                    self.stamps.at.add(i * 2 + 1).read_volatile(),
+                )
+            };
+            if end_ts > start_ts && end_ts - start_ts < self.hz {
+                let render_us = ((end_ts - start_ts) as f64 * 1e6 / self.hz as f64) as u64;
+                let gap_us = self
+                    .last_end_ts
+                    .and_then(|prev| start_ts.checked_sub(prev))
+                    .filter(|&d| d < self.hz)
+                    .map_or(0, |d| (d as f64 * 1e6 / self.hz as f64) as u64);
+                crate::submitzones::note_gpu_frame(render_us, gap_us);
+                self.last_end_ts = Some(end_ts);
+            }
+        }
+    }
+}
+
+/// Fast lock-free check used on every graphics submission so only the first
+/// graphics submission of a frame touches `FRAME_GPU_TIMER`.
+#[inline]
+pub(crate) fn frame_gpu_needs_start() -> bool {
+    gpu_frame_ms_on() && FRAME_GPU_NEED_START.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Stamps start-of-frame GPU timestamp on the first graphics command list of a frame.
+pub(crate) fn frame_gpu_mark_start(host: &crate::host::Host, list: &ID3D12GraphicsCommandList) {
+    if !frame_gpu_needs_start() {
+        return;
+    }
+    let Ok(mut guard) = FRAME_GPU_TIMER.try_lock() else { return };
+    let timer = guard.get_or_insert_with(|| FrameGpuTimer::new(host));
+    let Some(t) = timer.as_mut() else {
+        FRAME_GPU_NEED_START.store(false, std::sync::atomic::Ordering::Relaxed);
+        return;
+    };
+    t.poll();
+    if t.active.is_some() {
+        FRAME_GPU_NEED_START.store(false, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    let slot = t.next;
+    if t.slots[slot].fence.is_some() {
+        // All 4 ring slots still in flight: skip timing this frame with 0 stall.
+        FRAME_GPU_NEED_START.store(false, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    t.next = (slot + 1) % GPU_FRAME_RING;
+    t.active = Some(slot);
+    FRAME_GPU_NEED_START.store(false, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: live query heap and open graphics command list.
+    unsafe {
+        list.EndQuery(&t.stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, (slot * 2) as u32);
+    }
+}
+
+/// Stamps end-of-frame GPU timestamp and resolves the 2-query pair into the
+/// ring readback buffer. Returns the slot index to commit once the list submits.
+pub(crate) fn frame_gpu_mark_end(list: &ID3D12GraphicsCommandList) -> Option<usize> {
+    if !gpu_frame_ms_on() {
+        return None;
+    }
+    let mut guard = FRAME_GPU_TIMER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(t) = guard.as_mut().and_then(Option::as_mut) else {
+        FRAME_GPU_NEED_START.store(true, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    };
+    t.poll();
+    FRAME_GPU_NEED_START.store(true, std::sync::atomic::Ordering::Relaxed);
+    let slot = t.active.take()?;
+    // SAFETY: live query heap, readback buffer, and open graphics command list.
+    unsafe {
+        let base = (slot * 2) as u32;
+        list.EndQuery(&t.stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, base + 1);
+        list.ResolveQueryData(
+            &t.stamps.heap,
+            D3D12_QUERY_TYPE_TIMESTAMP,
+            base,
+            2,
+            &t.stamps.back,
+            (slot * 16) as u64,
+        );
+    }
+    Some(slot)
+}
+
+/// Associates a resolved timestamp ring slot with the graphics fence signalled behind it.
+pub(crate) fn frame_gpu_commit_end(
+    slot: usize,
+    fence: windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+    value: u64,
+) {
+    let mut guard = FRAME_GPU_TIMER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = guard.as_mut().and_then(Option::as_mut)
+        && slot < GPU_FRAME_RING
+    {
+        t.slots[slot].fence = Some((fence, value));
+    }
+}
+
+/// Resets `FRAME_GPU_NEED_START` when a frame finishes without stamping an end
+/// (e.g. Streamline/XeFG path or failed submit).
+pub(crate) fn frame_gpu_abandon_active() {
+    if !gpu_frame_ms_on() {
+        return;
+    }
+    let mut guard = FRAME_GPU_TIMER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = guard.as_mut().and_then(Option::as_mut) {
+        t.active = None;
+        t.poll();
+    }
+    FRAME_GPU_NEED_START.store(true, std::sync::atomic::Ordering::Relaxed);
+}

@@ -102,6 +102,32 @@ fn probe() -> &'static str {
     }
 }
 
+const RAM_MARGIN: u64 = 512 << 20;
+
+fn cache_bytes(dir: &std::path::Path) -> Option<u64> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(0),
+        Err(_) => return None,
+    };
+    let mut bytes = 0u64;
+    for (i, entry) in entries.enumerate() {
+        if i >= 65_536 {
+            return None;
+        }
+        let metadata = entry.ok()?.metadata().ok()?;
+        if metadata.is_file() {
+            bytes = bytes.checked_add(metadata.len())?;
+        }
+    }
+    Some(bytes)
+}
+
+fn fits_in_ram(available: Option<u64>, cache: Option<u64>) -> bool {
+    let required = cache.and_then(|n| n.checked_add(RAM_MARGIN));
+    matches!((available, required), (Some(avail), Some(needed)) if avail >= needed)
+}
+
 /// Warm-maps NVIDIA's DXCache at startup (ported from VODKA v0.7.6 `a40d8cf`)
 /// so the first uncached in-world pipeline no longer triggers a 4-12 s lazy
 /// DXCache map freeze during gameplay.
@@ -113,9 +139,17 @@ fn warm_at_startup(done: &mut Vec<CacheView>, trim: bool) {
     let mut views = find();
     let forced = needs_probe(&views);
     let status = if forced {
-        let s = probe();
-        views = find();
-        s
+        let dir = std::env::var_os("LOCALAPPDATA")
+            .map(|local| std::path::PathBuf::from(local).join("NVIDIA").join("DXCache"));
+        let cache = dir.as_deref().and_then(cache_bytes);
+        let avail = crate::cardmem::host_memory_mb()[2].map(|mb| mb << 20);
+        if fits_in_ram(avail, cache) {
+            let s = probe();
+            views = find();
+            s
+        } else {
+            "skipped (low RAM)"
+        }
     } else {
         "already mapped"
     };
@@ -660,6 +694,15 @@ mod tests {
             path: String::new(),
         };
         assert_eq!(take_out(&view), 2);
+    }
+
+    #[test]
+    fn probe_ram_guard_requires_cache_plus_margin() {
+        assert!(!fits_in_ram(None, Some(1 << 30)));
+        assert!(!fits_in_ram(Some(2 << 30), None));
+        assert!(!fits_in_ram(Some(1 << 30), Some(1 << 30)));
+        assert!(!fits_in_ram(Some(u64::MAX), Some(u64::MAX)));
+        assert!(fits_in_ram(Some((1 << 30) + RAM_MARGIN), Some(1 << 30)));
     }
 
     #[test]

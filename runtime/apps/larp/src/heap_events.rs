@@ -177,28 +177,53 @@ impl Marks {
     }
 }
 
+/// `LARP_SKIP_TITLE_CLWB` (on unless `0`, `off`, `false` or `no`): while
+/// the heap is fed, `xmem_cache_writeback_range` is not run after its range
+/// is heard ([`written_back`]). Read once, when the hooks go in.
+fn skip_title_clwb() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| skip_title_clwb_asked(std::env::var("LARP_SKIP_TITLE_CLWB").ok().as_deref()))
+}
+
+fn skip_title_clwb_asked(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
+}
+
+/// What `xmem_cache_writeback_range(address, len)` returns: its first
+/// instruction is `lea rax, [rdx + rcx - 1]` and nothing after it writes
+/// `rax` (the loop is `and rcx, -64`, then `clwb [rcx]`, `add rcx, 64`,
+/// `cmp rcx, rax`, `jbe`, and `ret`), so the address of the range's last
+/// byte, wrapping as the `lea` does.
+const fn writeback_result(address: usize, len: usize) -> u64 {
+    address.wrapping_add(len).wrapping_sub(1) as u64
+}
+
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark. Then the function, unless the heap is fed and [`skip_title_clwb`].
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
     if !heapfeed::on() {
         return original(address, len);
     }
-    if let Some((t, image)) = TABLE.get() {
-        if len > 0 {
-            heapfeed::written(address, len, Event::WriteBack);
+    let Some((t, image)) = TABLE.get() else {
+        return original(address, len);
+    };
+    if len > 0 {
+        heapfeed::written(address, len, Event::WriteBack);
+    }
+    let f = &t.frame_heaps;
+    for (i, &heap) in f.written_back.iter().enumerate() {
+        // SAFETY: the title's global, eight bytes per heap.
+        let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
+        if base != 0 && base == address {
+            MARKS.job_wrote(i, base, address + len);
         }
-        let f = &t.frame_heaps;
-        for (i, &heap) in f.written_back.iter().enumerate() {
-            // SAFETY: the title's global, eight bytes per heap.
-            let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
-            if base != 0 && base == address {
-                MARKS.job_wrote(i, base, address + len);
-            }
-        }
+    }
+    if skip_title_clwb() && heapfeed::on() {
+        return writeback_result(address, len);
     }
     original(address, len)
 }
@@ -1607,11 +1632,38 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     }
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+    if skip_title_clwb() {
+        tracing::debug!(
+            "hook: xmem_cache_writeback_range: its clwb loop is not run while the heap is fed (LARP_SKIP_TITLE_CLWB=0 runs it)"
+        );
+    } else {
+        tracing::info!("hook: xmem_cache_writeback_range: its clwb loop runs as the title wrote it (LARP_SKIP_TITLE_CLWB=0)");
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{push_card_range, CARD_RANGES};
+    use super::{push_card_range, skip_title_clwb_asked, writeback_result, CARD_RANGES};
+
+    #[test]
+    fn skipped_writeback_returns_what_the_titles_lea_leaves_in_rax() {
+        assert_eq!(writeback_result(0x2_4000_0000, 0x1000), 0x2_4000_0fff);
+        assert_eq!(writeback_result(0x2_4000_003f, 2), 0x2_4000_0040);
+        assert_eq!(writeback_result(0x2_4000_0000, 0x0AE0_0000), 0x2_4ADF_FFFF);
+        assert_eq!(writeback_result(0x2_4000_0040, 0), 0x2_4000_003f);
+        assert_eq!(writeback_result(0, 0), u64::MAX);
+        assert_eq!(writeback_result(usize::MAX, 2), 0);
+    }
+
+    #[test]
+    fn title_clwb_is_skipped_unless_asked_not_to() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("yes"), Some("anything")] {
+            assert!(skip_title_clwb_asked(on), "{on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!skip_title_clwb_asked(Some(off)), "{off:?}");
+        }
+    }
 
     const INPUTS: [(usize, usize); 5] = [
         (0x1000, 0x100),

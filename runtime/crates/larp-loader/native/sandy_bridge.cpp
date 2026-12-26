@@ -90,6 +90,37 @@ std::atomic<uint64_t> ud_total{0};
 std::atomic<uint64_t> ud_overflow{0};
 std::atomic<ULONGLONG> ud_last_report_ms{0};
 std::atomic<ULONGLONG> ud_start_ms{0};
+// Always-on lightweight VEH trap counter (zero allocation, relaxed atomic on handled #UD only).
+std::atomic<uint64_t> veh_hits{0};
+std::atomic<uint64_t> veh_last_hits{0};
+std::atomic<ULONGLONG> veh_last_log_ms{0};
+
+void note_veh_hit(bool force) noexcept {
+    const uint64_t total = force ? veh_hits.load(std::memory_order_relaxed)
+                                 : veh_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (total == 0) return;
+    if (!force && (total & 0xFFFu) != 0) return;
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG prev_ms = veh_last_log_ms.load(std::memory_order_relaxed);
+    if (prev_ms == 0) {
+        veh_last_log_ms.compare_exchange_strong(prev_ms, now, std::memory_order_relaxed);
+        if (!force) return;
+        prev_ms = now;
+    }
+    if (!force) {
+        if (now - prev_ms < 60000) return;
+        if (!veh_last_log_ms.compare_exchange_strong(prev_ms, now, std::memory_order_acq_rel)) return;
+    }
+    const uint64_t prev_hits = veh_last_hits.exchange(total, std::memory_order_relaxed);
+    const uint64_t delta = total - prev_hits;
+    if (delta == 0 && !force) return;
+    const double secs = (now > prev_ms ? (now - prev_ms) : 1) / 1000.0;
+    std::fprintf(stderr, "[rt] cpu: VEH emulation total=%llu delta=%llu (%.1f/s)\n",
+        static_cast<unsigned long long>(total),
+        static_cast<unsigned long long>(delta),
+        force ? 0.0 : delta / secs);
+    std::fflush(stderr);
+}
 
 bool ud_profile_enabled() noexcept {
     static const bool enabled = []() {
@@ -244,8 +275,11 @@ LONG CALLBACK emulate_guest(EXCEPTION_POINTERS* info) {
     if (result == EXCEPTION_CONTINUE_SEARCH && record->ExceptionCode == STATUS_ILLEGAL_INSTRUCTION) {
         result = rt::bmi_emulation::handler(info);
     }
-    if (result == EXCEPTION_CONTINUE_EXECUTION && ud_profile_enabled()) {
-        record_ud_site(rip, hit_rva, hit_size);
+    if (result == EXCEPTION_CONTINUE_EXECUTION) {
+        note_veh_hit(false);
+        if (ud_profile_enabled()) {
+            record_ud_site(rip, hit_rva, hit_size);
+        }
     }
     return result;
 }
@@ -291,6 +325,7 @@ extern "C" int sandy_install() noexcept {
             sandy_lab::profile.store(true, std::memory_order_relaxed);
             std::atexit([]() { dump_ud_profile(true); });
         }
+        std::atexit([]() { note_veh_hit(true); });
         return AddVectoredExceptionHandler(1, emulate_guest);
     }();
     return cookie != nullptr;
@@ -373,6 +408,10 @@ extern "C" void sandy_register_range(uint8_t* base, uint32_t size) noexcept {
     std::unique_lock lock(mappings_mutex);
     mappings.try_emplace(base, Mapping{1, size});
     publish_guest_range(base, size);
+}
+
+extern "C" uint64_t sandy_veh_hits() noexcept {
+    return veh_hits.load(std::memory_order_relaxed);
 }
 
 extern "C" void sandy_unmap(uint8_t* base) noexcept {

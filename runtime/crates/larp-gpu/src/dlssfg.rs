@@ -1137,6 +1137,9 @@ struct Presenting {
     step_ring: [Duration; 5],
     step_count: u8,
     step_pos: usize,
+    fg_clock: Option<crate::cardzones::PresentTimes>,
+    fg_clock_tried: bool,
+    fg_tick: u32,
     failures: u32,
 }
 
@@ -1172,6 +1175,7 @@ impl Presenting {
             step_ring: [Duration::from_micros(33_333); 5],
             step_count: 0,
             step_pos: 0,
+            fg_clock: None, fg_clock_tried: false, fg_tick: 0,
             failures: 0,
         })
     }
@@ -1315,21 +1319,25 @@ impl Presenting {
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
-        let waiting = std::mem::take(&mut self.waiting);
+        // Drain without discarding the deque allocation every title frame.
+        let mut waiting = std::mem::take(&mut self.waiting);
         if !waiting.is_empty() {
             wake_pacer();
         }
-        for (_, shown) in waiting {
+        for (_, shown) in waiting.drain(..) {
             match shown {
                 Shown::Generated(_) => {
+                    crate::hybrid18::DROPS.fetch_add(1, Relaxed);
                     DROPPED.fetch_add(1, Relaxed);
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
+                    crate::hybrid18::LATE.fetch_add(1, Relaxed);
                     self.show(host, Shown::Kept);
                 }
             }
         }
+        self.waiting = waiting;
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
@@ -1608,7 +1616,7 @@ pub(crate) fn present(
         }
         p.interval = if matches!(generator, Generator::Mvfg | Generator::Fsr) && smooth {
             let med = median_step(&p.step_ring, p.step_count as usize);
-            (p.interval * 3 + med) / 4
+            pace_interval(p.interval, med, step)
         } else {
             (p.interval + step) / 2
         };
@@ -1677,7 +1685,20 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    p.fg_tick = p.fg_tick.wrapping_add(1);
+    if generator == Generator::Mvfg && !p.fg_clock_tried {
+        p.fg_clock_tried = true;
+        p.fg_clock = crate::cardzones::PresentTimes::new(host);
+    }
+    let finished_fg = p.reap();
+    let mut fg_clock = p.fg_clock.take();
+    if let Some(clock) = &mut fg_clock { clock.poll(finished_fg); }
+    let measure = fg_clock.as_ref().filter(|c| c.pending.is_none() && p.fg_tick % 16 == 0
+        && !reset && generator == Generator::Mvfg && feature.is_some());
+    let mut gpu_frame_slot: Option<usize> = None;
     let ran = p.run(host, |list| {
+        gpu_frame_slot = crate::cardzones::frame_gpu_mark_end(list);
+        if let Some(clock) = measure { clock.mark(list, false); }
         if feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
             feature = made.clone().flatten();
@@ -1791,7 +1812,17 @@ pub(crate) fn present(
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
+        if let Some(clock) = measure { clock.mark(list, true); }
     });
+    if ran && measure.is_some() && let Some(clock) = &mut fg_clock { clock.pending = Some(p.sent); }
+    if let Some(slot) = gpu_frame_slot {
+        if ran {
+            crate::cardzones::frame_gpu_commit_end(slot, p.fence.clone(), p.sent);
+        } else {
+            crate::cardzones::frame_gpu_abandon_active();
+        }
+    }
+    p.fg_clock = fg_clock;
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {
@@ -1836,8 +1867,21 @@ pub(crate) fn present(
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
+    // Hybrid 28 (`LARP_DEDICATED_PRESENT`, default ON with `LARP_ASYNC_PRESENT=1`):
+    // hand `Generated(0)` immediately to the dedicated pacer thread instead of
+    // blocking `larp-submit-ahead` inside `SwapChain::Present`.
+    let dedicated_present = crate::submitahead::dedicated_present_on();
+    if dedicated_present {
+        p.waiting.push_back((now, Shown::Generated(0)));
+    } else {
+        p.show(host, Shown::Generated(0));
+    }
     let step = p.interval / (each + 1);
+    // Use the actual first show as the origin, without shifting the final
+    // deadline past the next real frame when generation itself ran late.
+    let now = if !dedicated_present && generator == Generator::Mvfg && crate::hybrid18::on() {
+        now + now.elapsed().min(step / 4)
+    } else { now };
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
     }
@@ -2417,6 +2461,9 @@ fn pacer() {
         if let Some(p) = presenting.as_mut()
             && let Some((_, shown)) = p.waiting.pop_front()
         {
+            if now.saturating_duration_since(at) > Duration::from_millis(3) {
+                crate::hybrid18::TARDY.fetch_add(1, Relaxed);
+            }
             let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
             p.show(host, shown);
         }
@@ -2552,4 +2599,21 @@ mod tests {
         assert_eq!(parse_fg_spin_us(Some(" 1200 ")), 1200);
         assert_eq!(parse_fg_spin_us(Some("9999")), 3000);
     }
+}
+
+// A short real frame can invalidate the old prediction before the median
+// catches up. Never stretch the following interval to repay a single hitch.
+fn pace_interval(previous: Duration, median: Duration, actual: Duration) -> Duration {
+    let estimate = if median > previous { (previous + median) / 2 }
+        else { (previous + median * 3) / 4 };
+    estimate.min((actual * 5 / 4).max(previous * 3 / 4))
+}
+
+#[test]
+fn hybrid18_pacer_ignores_spikes_and_recovers() {
+    let d = Duration::from_millis;
+    assert_eq!(pace_interval(d(60), d(60), d(160)), d(60));
+    assert_eq!(pace_interval(d(60), d(60), d(60)), d(60));
+    assert_eq!(pace_interval(d(80), d(80), d(40)), d(60));
+    assert!(pace_interval(d(80), d(45), d(45)) <= d(55));
 }

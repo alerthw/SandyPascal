@@ -121,10 +121,11 @@ impl Heap {
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
+    #[inline]
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
+        let shift = increment_shift(self.desc.kind)?;
         let at = handle.checked_sub(self.start)?;
-        let index = at / step;
+        let index = at >> shift;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
 
@@ -370,8 +371,14 @@ impl Drop for Heap {
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
 /// depth).
+#[inline]
 fn increment(kind: u32) -> Option<u32> {
     [32, 16, 128, 128].get(kind as usize).copied()
+}
+
+#[inline]
+fn increment_shift(kind: u32) -> Option<u32> {
+    [5, 4, 7, 7].get(kind as usize).copied()
 }
 
 /// Device method.
@@ -1325,10 +1332,29 @@ const STRIPE_PARKED: u64 = 1 << 16;
 const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
 const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 
-/// The stripe of the record at `handle`: by its 32-byte slot.
+const COARSE_STRIPE_SHIFT: u32 = 3;
+
+// A single immutable choice for all producers and consumers. Default ON in
+// v0.9.0-cpu60 (c4a87635) unless LARP_DESCRIPTOR_COARSE_STRIPES=0.
+#[inline(always)]
+fn stripe_shift() -> u32 {
+    static SHIFT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SHIFT.get_or_init(|| {
+        if crate::enabled_by_default("LARP_DESCRIPTOR_COARSE_STRIPES") {
+            COARSE_STRIPE_SHIFT
+        } else {
+            0
+        }
+    })
+}
+
+/// The stripe of the record at `handle`: mix heap offsets after grouping,
+/// so all slots in an 8-slot coarse group share one atomic counter.
+#[inline(always)]
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    let slot = (handle >> 5) as usize;
-    &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES].0
+    const _: () = assert!(STRIPES.is_power_of_two());
+    let slot = (handle >> (5 + stripe_shift())) as usize;
+    &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) & (STRIPES - 1)].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1385,6 +1411,20 @@ fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
 const READ_RECORD_YIELD: u32 = 64;
 const READ_RECORD_SPINS: u32 = 128;
 
+fn read_yield_enabled(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+// Four chances for a preempted writer to run before the wakeable 1 ms
+// wait. Only consult the cached switch on a contested read.
+#[inline]
+fn yield_on_retry(spins: u32) -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        read_yield_enabled(std::env::var("LARP_DESC_READ_YIELD").ok().as_deref())
+    });
+    (READ_RECORD_YIELD..READ_RECORD_SPINS).contains(&spins) && spins.is_multiple_of(16) && *ENABLED
+}
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
@@ -1428,7 +1468,7 @@ fn read_striped<const N: usize>(handle: u64, mut read: impl FnMut() -> [u32; N])
         {
             again = true;
         }
-        if spins == READ_RECORD_YIELD {
+        if yield_on_retry(spins) {
             std::thread::yield_now();
         } else {
             std::hint::spin_loop();
@@ -1773,6 +1813,32 @@ pub(crate) fn read_records_table_batch(table: u64, entries: &[u32], index_mask: 
         out,
         |&entry| table.checked_add(u64::from(entry & index_mask) * 32).unwrap_or(0),
         read_words::<8>,
+        std::convert::identity,
+    );
+}
+
+/// Same contract as `read_records_table_batch`, writing directly into
+/// uninitialized slots so callers avoid redundant zero-fill before the batch read.
+#[inline]
+pub(crate) fn read_records_table_batch_uninit(
+    table: u64,
+    entries: &[u32],
+    index_mask: u32,
+    out: &mut [std::mem::MaybeUninit<[u64; 4]>],
+) {
+    assert_eq!(entries.len(), out.len());
+    if table == 0 {
+        for slot in out {
+            slot.write([0; 4]);
+        }
+        return;
+    }
+    read_records_batch(
+        entries,
+        out,
+        |&entry| table.checked_add(u64::from(entry & index_mask) * 32).unwrap_or(0),
+        read_words::<8>,
+        std::mem::MaybeUninit::new,
     );
 }
 
@@ -1781,36 +1847,51 @@ pub(crate) fn read_records_table_batch(table: u64, entries: &[u32], index_mask: 
 #[inline]
 pub(crate) fn read_records_handles(handles: &[u64], out: &mut [[u64; 4]]) {
     assert_eq!(handles.len(), out.len());
-    read_records_batch(handles, out, |&handle| handle, read_words::<8>);
+    read_records_batch(handles, out, |&handle| handle, read_words::<8>, std::convert::identity);
+}
+
+/// Same contract as `read_records_handles`, writing directly into uninitialized
+/// output slots so callers avoid redundant zero-fill before the batch read.
+#[inline]
+pub(crate) fn read_records_handles_uninit(
+    handles: &[u64],
+    out: &mut [std::mem::MaybeUninit<[u64; 4]>],
+) {
+    assert_eq!(handles.len(), out.len());
+    read_records_batch(handles, out, |&handle| handle, read_words::<8>, std::mem::MaybeUninit::new);
 }
 
 /// Share one acquire fence across up to 32 independent snapshots. As in
 /// `read_striped`, each record is coherent, not necessarily from one instant
 /// across the table. Keep the load injectable for atomic writer-race tests.
 #[inline]
-fn read_records_batch<T>(
+fn read_records_batch<T, O>(
     entries: &[T],
-    out: &mut [[u64; 4]],
+    out: &mut [O],
     handle_of: impl Fn(&T) -> u64,
     mut read: impl FnMut(u64) -> [u32; 8],
+    pack: impl Fn([u64; 4]) -> O,
 ) {
-    use std::sync::atomic::Ordering;
+    use std::mem::MaybeUninit;
+    use std::sync::atomic::{AtomicU64, Ordering};
     const CHUNK: usize = 32;
     debug_assert_eq!(entries.len(), out.len());
-    let mut pending = [(0, &STRIPE[0].0, 0); CHUNK];
+    let mut pending: [MaybeUninit<(u64, *const AtomicU64, u64)>; CHUNK] = [const { MaybeUninit::uninit() }; CHUNK];
     for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
         let batch = &mut pending[..entries.len()];
-        for (slot, entry) in batch.iter_mut().zip(entries) {
+        for ((slot, entry), words) in batch.iter_mut().zip(entries).zip(out.iter_mut()) {
             let handle = handle_of(entry);
-            let counter = stripe(handle);
-            *slot = (handle, counter, counter.load(Ordering::Acquire));
-        }
-        for (&(handle, _, before), words) in batch.iter().zip(out.iter_mut()) {
             if handle == 0 || handle > u64::MAX - 31 {
-                *words = [0; 4];
-            } else if before & STRIPE_WRITERS == 0 {
+                slot.write((0, std::ptr::null(), 0));
+                *words = pack([0; 4]);
+                continue;
+            }
+            let counter = stripe(handle);
+            let before = counter.load(Ordering::Acquire);
+            slot.write((handle, std::ptr::from_ref(counter), before));
+            if before & STRIPE_WRITERS == 0 {
                 // SAFETY: eight u32s and four u64s have identical size and validity.
-                *words = unsafe { std::mem::transmute(read(handle)) };
+                *words = pack(unsafe { std::mem::transmute(read(handle)) });
             }
         }
         // Pair with writing()'s release fence before validating every counter.
@@ -1819,14 +1900,17 @@ fn read_records_batch<T>(
         std::sync::atomic::compiler_fence(Ordering::Acquire);
         #[cfg(not(target_arch = "x86_64"))]
         std::sync::atomic::fence(Ordering::Acquire);
-        for (&(handle, counter, before), words) in batch.iter().zip(out) {
-            if (before & STRIPE_WRITERS != 0 || counter.load(Ordering::Relaxed) != before)
-                && handle != 0
-                && handle <= u64::MAX - 31
-            {
-                // Reuse the single-record reader's spin, yield and park policy.
-                // SAFETY: same array conversion as above.
-                *words = unsafe { std::mem::transmute(read_striped(handle, || read(handle))) };
+        for (slot, words) in batch.iter().zip(out.iter_mut()) {
+            // SAFETY: the loop above initialized every element in `batch`.
+            let (handle, counter, before) = unsafe { slot.assume_init() };
+            if handle != 0 {
+                // SAFETY: non-zero handles always store a `'static` stripe pointer.
+                let counter = unsafe { &*counter };
+                if before & STRIPE_WRITERS != 0 || counter.load(Ordering::Relaxed) != before {
+                    // Reuse the single-record reader's spin, yield and park policy.
+                    // SAFETY: same array conversion as above.
+                    *words = pack(unsafe { std::mem::transmute(read_striped(handle, || read(handle))) });
+                }
             }
         }
     }
@@ -1920,6 +2004,7 @@ pub(crate) extern "system" fn create_placed_srv(
             }
             return;
         }
+        #[cfg(feature = "diagnostics")]
         crate::texevents::left(&view);
         placed_record(handle, &view);
     }
@@ -2035,13 +2120,34 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
     }
 }
 
+/// One writer guard per 256-byte group (8 views or 16 samplers, `COARSE_STRIPE_SHIFT`).
+/// Preserves memmove order within each group.
+#[inline]
+fn copy_stripe_runs<const STEP: u64>(dst: u64, count: u32, back: bool, mut copy: impl FnMut(u32)) {
+    const { assert!(matches!(STEP, 16 | 32)) };
+    let slots = (32 << COARSE_STRIPE_SHIFT) / STEP as u32;
+    debug_assert_eq!(stripe_shift(), COARSE_STRIPE_SHIFT);
+    let mut left = count;
+    while left != 0 {
+        let first = if back { left - 1 } else { count - left };
+        let handle = dst + u64::from(first) * STEP;
+        let within = (handle / STEP) as u32 & (slots - 1);
+        let n = left.min(if back { within + 1 } else { slots - within });
+        let _writing = writing(handle);
+        for k in 0..n {
+            copy(if back { first - k } else { first + k });
+        }
+        left -= n;
+    }
+}
+
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
-        // Slot by slot, each write counted in its stripe ([`writing`]); from
+        // Slot by slot, each write covered by its stripe ([`writing`]); from
         // the last slot back where the destination overlaps the source past
         // its start, as a copy of the whole range would.
         let back = dst > src && dst < src + len;
@@ -2049,11 +2155,24 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         if kind == VIEWS_KIND {
             crate::tablefill::will_write(dst, len);
         }
-        for k in 0..u64::from(count) {
-            let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
-            let _writing = writing(dst + at);
-            // SAFETY: both ranges are descriptor slots the title owns.
-            unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+        if matches!(kind, VIEWS_KIND | SAMPLERS) && count > 1 && stripe_shift() == COARSE_STRIPE_SHIFT {
+            let mut copy = |i: u32| {
+                let at = u64::from(i) * step;
+                // SAFETY: both ranges are descriptor slots the title owns.
+                unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+            };
+            if kind == SAMPLERS {
+                copy_stripe_runs::<16>(dst, count, back, &mut copy);
+            } else {
+                copy_stripe_runs::<32>(dst, count, back, &mut copy);
+            }
+        } else {
+            for k in 0..u64::from(count) {
+                let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
+                let _writing = writing(dst + at);
+                // SAFETY: both ranges are descriptor slots the title owns.
+                unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+            }
         }
         for i in 0..u64::from(count) {
             mirror(dst + i * step, host::By::Write);
@@ -2283,19 +2402,25 @@ mod placed_view_tests {
                 overlap.wait();
             });
             let mut reads = 0;
-            read_records_batch(&entries, &mut out, handle, |h| {
-                let i = ((h - table) / 32) as usize;
-                if i == 43 {
-                    reads += 1;
-                }
-                std::array::from_fn(|j| {
-                    if i == 43 && reads == 1 && j == 4 {
-                        overlap.wait();
-                        overlap.wait();
+            read_records_batch(
+                &entries,
+                &mut out,
+                handle,
+                |h| {
+                    let i = ((h - table) / 32) as usize;
+                    if i == 43 {
+                        reads += 1;
                     }
-                    slots[i][j].load(Relaxed)
-                })
-            });
+                    std::array::from_fn(|j| {
+                        if i == 43 && reads == 1 && j == 4 {
+                            overlap.wait();
+                            overlap.wait();
+                        }
+                        slots[i][j].load(Relaxed)
+                    })
+                },
+                std::convert::identity,
+            );
             assert!(reads >= 2);
             assert_eq!(out[43], [0x0000_0001_0000_0001; 4]);
         });
@@ -2309,10 +2434,16 @@ mod placed_view_tests {
                 });
             }
             for _ in 0..100_000 {
-                read_records_batch(&entries, &mut out, handle, |h| {
-                    let slot = &slots[((h - table) / 32) as usize];
-                    std::array::from_fn(|j| slot[j].load(Relaxed))
-                });
+                read_records_batch(
+                    &entries,
+                    &mut out,
+                    handle,
+                    |h| {
+                        let slot = &slots[((h - table) / 32) as usize];
+                        std::array::from_fn(|j| slot[j].load(Relaxed))
+                    },
+                    std::convert::identity,
+                );
                 for words in &out {
                     let value = words[0] as u32;
                     assert_eq!(*words, [u64::from(value) * 0x1_0000_0001; 4]);
@@ -2324,10 +2455,61 @@ mod placed_view_tests {
     #[test]
     fn heap_offsets_and_old_two_kib_aliases_use_independent_stripes() {
         let base = 0x1234_0000;
-        for step in [32, 2048, 4096, 131072, 1048576] {
+        let coarse = crate::enabled_by_default("LARP_DESCRIPTOR_COARSE_STRIPES");
+        assert_eq!(stripe_shift(), if coarse { COARSE_STRIPE_SHIFT } else { 0 });
+        for i in 1..8 {
+            assert_eq!(std::ptr::eq(stripe(base), stripe(base + i * 32)), coarse);
+        }
+        for step in [256, 2048, 4096, 131072, 1048576] {
             assert!(!std::ptr::eq(stripe(base), stripe(base + step)));
         }
         assert!(std::ptr::eq(stripe(base), stripe(base + 16)));
+    }
+
+    #[test]
+    fn coarse_runs_cover_each_slot_once_in_memmove_order() {
+        if stripe_shift() != COARSE_STRIPE_SHIFT {
+            return;
+        }
+        for back in [false, true] {
+            for offset in 0..8 {
+                let dst = 0x1234_0007 + offset * 32;
+                for count in 0..=33 {
+                    let mut order = Vec::with_capacity(count as usize);
+                    copy_stripe_runs::<32>(dst, count, back, |i| order.push(i));
+                    let mut expected: Vec<_> = (0..count).collect();
+                    if back {
+                        expected.reverse();
+                    }
+                    assert_eq!(order, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coarse_sampler_copies_preserve_overlap_and_publish_once_per_group() {
+        use std::sync::atomic::Ordering::Acquire;
+        if stripe_shift() != COARSE_STRIPE_SHIFT {
+            return;
+        }
+        #[repr(align(256))]
+        struct Slots([u8; 48 * 16]);
+        let mut data = Slots(std::array::from_fn(|i| (i ^ (i >> 8)) as u8));
+        let base = data.0.as_mut_ptr() as u64;
+        for (from, to) in [(13, 14), (14, 13), (15, 15)] {
+            let src = from * 16 + 7;
+            let dst = to * 16 + 7;
+            let mut expected = data.0;
+            expected.copy_within(src..src + 21 * 16, dst);
+            let handle = |i: usize| base + (dst + i * 16) as u64;
+            let before: [u64; 21] = std::array::from_fn(|i| stripe(handle(i)).load(Acquire));
+            copy_simple(std::ptr::null(), 21, handle(0), base + src as u64, SAMPLERS);
+            assert_eq!(data.0, expected);
+            for (i, stamp) in before.into_iter().enumerate() {
+                assert_eq!(stripe(handle(i)).load(Acquire), stamp + STRIPE_DONE);
+            }
+        }
     }
 
     #[test]
@@ -2437,5 +2619,72 @@ mod placed_view_tests {
         assert!(!views.index.contains_key(&a) && !views.index.contains_key(&b));
         assert_eq!(first[0], third[0]);
         assert_ne!(first[1], third[1]);
+    }
+
+    #[test]
+    fn heap_index_shift_matches_division_and_bounds() {
+        for (kind, step) in [(0u32, 32u64), (1, 16), (2, 128), (3, 128)] {
+            assert_eq!(increment(kind), Some(step as u32));
+            assert_eq!(1u64 << increment_shift(kind).unwrap(), step);
+            let mut heap = test_view_heap();
+            heap.desc.kind = kind;
+            heap.desc.count = 16;
+            heap.start = 0x10000;
+            assert_eq!(heap.index(0x0FFF0), None);
+            assert_eq!(heap.index(0x10000), Some(0));
+            assert_eq!(heap.index(0x10000 + step - 1), Some(0));
+            assert_eq!(heap.index(0x10000 + 15 * step), Some(15));
+            assert_eq!(heap.index(0x10000 + 16 * step), None);
+        }
+        assert_eq!(increment_shift(4), None);
+    }
+
+    #[test]
+    fn descriptor_read_yield_defaults_on_and_zero_disables_it() {
+        for value in [None, Some(""), Some("1"), Some("other")] {
+            assert!(read_yield_enabled(value));
+        }
+        assert!(!read_yield_enabled(Some("0")));
+        assert!(!read_yield_enabled(Some(" 0 ")));
+    }
+
+    #[test]
+    fn read_records_uninit_matches_initialized_and_handles_nulls() {
+        let mut raw = [[0u64; 4]; 40];
+        for (i, slot) in raw.iter_mut().enumerate() {
+            let v = (i as u64 + 1) * 0x0101_0101_0101_0101;
+            *slot = [u64::from(VIEW_TAG) | ((i as u64) << 32), v, v ^ 0x55, v ^ 0xAA];
+        }
+        let mut handles = Vec::with_capacity(42);
+        handles.push(0);
+        for slot in &raw {
+            handles.push(slot.as_ptr() as u64);
+        }
+        handles.push(u64::MAX - 10);
+
+        let mut init_out = vec![[0u64; 4]; handles.len()];
+        read_records_handles(&handles, &mut init_out);
+
+        let mut uninit_out = Vec::<[u64; 4]>::with_capacity(handles.len());
+        read_records_handles_uninit(&handles, &mut uninit_out.spare_capacity_mut()[..handles.len()]);
+        // SAFETY: `read_records_handles_uninit` initializes every element.
+        unsafe { uninit_out.set_len(handles.len()) };
+
+        assert_eq!(uninit_out, init_out);
+        assert_eq!(uninit_out[0], [0; 4]);
+        assert_eq!(*uninit_out.last().unwrap(), [0; 4]);
+        assert_eq!(uninit_out[1..41], raw[..]);
+
+        let entries: Vec<u32> = (0..40).collect();
+        let mut tbl_out = Vec::<[u64; 4]>::with_capacity(entries.len());
+        read_records_table_batch_uninit(
+            raw.as_ptr() as u64,
+            &entries,
+            0xFFFF,
+            &mut tbl_out.spare_capacity_mut()[..entries.len()],
+        );
+        // SAFETY: `read_records_table_batch_uninit` initializes every element.
+        unsafe { tbl_out.set_len(entries.len()) };
+        assert_eq!(tbl_out, raw[..]);
     }
 }

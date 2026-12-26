@@ -572,6 +572,8 @@ pub(crate) struct Stage {
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
+    pub(crate) constant_span: Option<(u8, u32, u32, usize)>,
+    pub(crate) constant_prefix: Option<(u8, u32, u32, usize)>,
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
@@ -619,6 +621,51 @@ pub(crate) struct TablePlan {
     /// computed ones. Diagnostics builds.
     #[cfg(feature = "diagnostics")]
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
+}
+
+// Only specialize a complete, contiguous sequence. Mixed and aliased
+// user data must still use the original ordered interpreter.
+// Mixed stages may still start with a contiguous group. Keep the rest
+// in exact source order, including later overwrites of the same destination.
+fn constant_prefix(words: &[larp_shader::emit::UserData]) -> Option<(u8,u32,u32,usize)> {
+    let first = words.first()?;
+    let len = words.iter().enumerate().take_while(|(i,w)| {
+        w.root == larp_shader::RootType::Constants && w.slot == first.slot
+            && first.index.checked_add(*i as u32) == Some(w.index)
+            && first.dword.checked_add(*i as u32) == Some(w.dword)
+    }).count();
+    (len >= 2).then_some((first.slot,first.dword,first.index,len))
+}
+
+#[test]
+fn hybrid17_prefix_stops_before_noncontiguous_or_nonconstant_data() {
+    use larp_shader::{RootType, emit::UserData};
+    let a = UserData { slot: 2, index: 4, root: RootType::Constants, dword: 1 };
+    let b = UserData { index: 5, dword: 2, ..a };
+    assert_eq!(constant_prefix(&[a,b,a]),Some((2,1,4,2)));
+    assert_eq!(constant_prefix(&[a,b,UserData {index:6,dword:3,root:RootType::Table,..a}]),Some((2,1,4,2)));
+    assert_eq!(constant_prefix(&[b,a]),None);
+}
+
+fn constant_span(words: &[larp_shader::emit::UserData]) -> Option<(u8, u32, u32, usize)> {
+    let first = words.first()?;
+    (words.len() >= 2 && words.iter().enumerate().all(|(i, w)| {
+        w.root == larp_shader::RootType::Constants && w.slot == first.slot
+        && first.index.checked_add(i as u32) == Some(w.index)
+        && first.dword.checked_add(i as u32) == Some(w.dword)
+    })).then_some((first.slot, first.dword, first.index, words.len()))
+}
+
+#[test]
+fn hybrid16_constant_span_requires_contiguous_constants() {
+    use larp_shader::{RootType, emit::UserData};
+    let a = UserData { slot: 2, index: 3, root: RootType::Constants, dword: 6 };
+    let b = UserData { index: 4, dword: 7, ..a };
+    assert_eq!(constant_span(&[a,b]), Some((2,6,3,2)));
+    for other in [a, UserData { slot: 1, ..b }, UserData { root: RootType::Table, ..b },
+        UserData { index: 6, ..b }, UserData { dword: 9, ..b }] {
+        assert!(constant_span(&[a, other]).is_none());
+    }
 }
 
 impl Plan {
@@ -699,6 +746,8 @@ impl Plan {
             })
             .collect();
         Plan {
+            constant_span: constant_span(&host.user_data),
+            constant_prefix: constant_prefix(&host.user_data),
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
@@ -769,6 +818,121 @@ pub(crate) struct HostPipeline {
     pub(crate) group_base: Option<(u32, u32)>,
     pub(crate) mesh_draw: Option<Box<MeshDraw>>,
     pub(crate) triangle_inputs: bool,
+    /// Precomputed per-pipeline flags (`v0.9.0-cpu60` `59c056f5`): eliminates
+    /// per-draw stage walks and shader-hash comparisons on hot paths.
+    pub(crate) writes_buffers: bool,
+    /// Whether any stage can store (`t.stores || t.stores_by_address`), used to
+    /// close an open `meshemu` corner batch in O(1) without walking `stages`.
+    pub(crate) stores_buffers: bool,
+    pub(crate) rr_view: bool,
+    pub(crate) rr_hit_distance: bool,
+    /// Hybrid 28 (`LARP_MESH_STAGE_MASK`): conservative bitmasks of title root slots
+    /// (`used_root_mask`) and descriptor table slots (`used_table_mask`) read by this
+    /// pipeline's stages (`u64::MAX` if any slot >= 64). Computed once at PSO creation.
+    pub(crate) used_root_mask: u64,
+    pub(crate) used_table_mask: u64,
+    /// Hybrid 30: cached non-zero vertex count from `meshemu::corner(&self.pso)`
+    /// (`0` = not yet queried or still awaiting `meshemu` late-build). Once non-zero,
+    /// eliminates cross-DLL FFI + internal C++ mutex per indirect mesh draw.
+    pub(crate) corner_vertices: std::sync::atomic::AtomicU32,
+}
+
+pub(super) fn precompute_stage_masks(stages: &[Stage]) -> (u64, u64) {
+    use larp_shader::RootType;
+    use larp_shader::emit::{
+        SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES,
+        USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO, sites,
+    };
+    #[inline]
+    fn mark(mask: &mut u64, slot: u8) {
+        if slot < 64 {
+            *mask |= 1u64 << slot;
+        } else {
+            *mask = u64::MAX;
+        }
+    }
+    let mut root_mask = 0u64;
+    let mut table_mask = 0u64;
+    let set_root = |root_mask: &mut u64, slot: u8| mark(root_mask, slot);
+    let set_table = |root_mask: &mut u64, table_mask: &mut u64, slot: u8| {
+        mark(root_mask, slot);
+        mark(table_mask, slot);
+    };
+    for s in stages {
+        for &(slot, _) in &s.root_cbvs {
+            set_root(&mut root_mask, slot);
+        }
+        for &(slot, _) in &s.root_srvs {
+            if slot == SLOT_MEMORY
+                || slot == SLOT_TABLES
+                || slot == SLOT_STRIDES
+                || slot == SLOT_SHIFTS
+                || sites::is_rtas_slot(slot)
+            {
+                continue;
+            }
+            set_root(&mut root_mask, slot);
+        }
+        for &(slot, _) in &s.root_uavs {
+            if crate::rt::is_positions_slot(slot)
+                || slot == sites::SLOT_RT_COUNTS
+                || slot == SLOT_FAULTS
+            {
+                continue;
+            }
+            set_root(&mut root_mask, slot);
+        }
+        for entry in &s.plan.structure_user {
+            if let Some((slot, _)) = *entry {
+                set_root(&mut root_mask, slot);
+            }
+        }
+        for tp in &s.plan.tables {
+            set_table(&mut root_mask, &mut table_mask, tp.slot);
+            for idx in &tp.indexed {
+                set_root(&mut root_mask, idx.constant_slot);
+            }
+        }
+        for u in &s.plan.table_used {
+            set_table(&mut root_mask, &mut table_mask, u.slot);
+        }
+        let t = s.translated();
+        for u in &t.host.user_data {
+            match u.root {
+                RootType::Table => set_table(&mut root_mask, &mut table_mask, u.slot),
+                RootType::Other(kind)
+                    if kind == USER_GROUP_BASE
+                        || kind == USER_ZERO
+                        || kind == USER_QUAD_MASK
+                        || kind == USER_MEMORY_BASE
+                        || kind.wrapping_sub(sites::USER_RTAS) < u32::from(sites::RTAS_VIEWS) => {}
+                _ => set_root(&mut root_mask, u.slot),
+            }
+        }
+    }
+    (root_mask, table_mask)
+}
+
+pub(super) fn precompute_stage_flags(stages: &[Stage]) -> (bool, bool, bool, bool) {
+    let mut writes_buffers = false;
+    let mut stores_buffers = false;
+    let mut rr_view = false;
+    let mut rr_hit_distance = false;
+    for s in stages {
+        let t = s.translated();
+        if t.stores || t.replaced {
+            writes_buffers = true;
+        }
+        if t.stores || t.stores_by_address {
+            stores_buffers = true;
+        }
+        if s.shader.hash == "71883e40620a567a" {
+            rr_view = true;
+        } else if s.shader.hash == "63381c3250b287fa" {
+            rr_hit_distance = true;
+        }
+    }
+    (writes_buffers, stores_buffers, rr_view, rr_hit_distance)
 }
 
 struct RootBindings {
@@ -1202,6 +1366,8 @@ impl HostPipeline {
             });
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
+            let (writes_buffers, stores_buffers, rr_view, rr_hit_distance) = precompute_stage_flags(&bound);
+            let (used_root_mask, used_table_mask) = precompute_stage_masks(&bound);
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -1223,6 +1389,13 @@ impl HostPipeline {
                 group_base,
                 mesh_draw: None,
                 triangle_inputs: false,
+                writes_buffers,
+                stores_buffers,
+                rr_view,
+                rr_hit_distance,
+                used_root_mask,
+                used_table_mask,
+                corner_vertices: std::sync::atomic::AtomicU32::new(0),
             });
         }
         let Some(g) = g else {
@@ -1285,6 +1458,8 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
+            let (writes_buffers, stores_buffers, rr_view, rr_hit_distance) = precompute_stage_flags(&bound);
+            let (used_root_mask, used_table_mask) = precompute_stage_masks(&bound);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -1306,6 +1481,13 @@ impl HostPipeline {
                 group_base: None,
                 mesh_draw: None,
                 triangle_inputs: false,
+                writes_buffers,
+                stores_buffers,
+                rr_view,
+                rr_hit_distance,
+                used_root_mask,
+                used_table_mask,
+                corner_vertices: std::sync::atomic::AtomicU32::new(0),
             });
         }
 
@@ -1470,6 +1652,8 @@ impl HostPipeline {
         let (inputs, input_ranges) = input_layout(if zero_gs_rect { Vec::new() } else { g.elements() });
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
+        let (writes_buffers, stores_buffers, rr_view, rr_hit_distance) = precompute_stage_flags(&bound);
+        let (used_root_mask, used_table_mask) = precompute_stage_masks(&bound);
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -1496,6 +1680,13 @@ impl HostPipeline {
             group_base: None,
             mesh_draw: None,
             triangle_inputs: triangle_gs.is_some(),
+            writes_buffers,
+            stores_buffers,
+            rr_view,
+            rr_hit_distance,
+            used_root_mask,
+            used_table_mask,
+            corner_vertices: std::sync::atomic::AtomicU32::new(0),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

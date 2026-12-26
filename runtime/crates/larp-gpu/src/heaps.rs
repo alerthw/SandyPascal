@@ -63,8 +63,10 @@ const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
-/// Let buffers made every frame keep reusing the spare under pressure.
+/// Let buffers made every frame keep reusing the spare when calm, and return
+/// empty card heaps quickly (`250 ms`, Redline) when VRAM pressure is active.
 const SPARE_IDLE_MS: u64 = 5_000;
+const SPARE_IDLE_PRESSURE_MS: u64 = 250;
 
 /// A heap's size for [`Kind::CardTilesFixed`]. Port of the standalone
 /// fixed-heap sizing of LarpCity PR #5692 (commit `15e0c686`), without the
@@ -101,23 +103,34 @@ pub(crate) enum Kind {
 /// How many [`Kind`]s there are.
 const KINDS: usize = 5;
 
-/// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
-/// heap goes back only when every piece of it is free, and the buffers a
-/// frame makes come and go a few megabytes at a time: half the size lets a
-/// heap empty sooner, and the spare kept empty is half as large.
-/// (LarpCity PR #5691.)
-const SMALL_CARD_HEAP: u64 = 64 << 20;
+/// Default `Kind::Card` heap size by physical VRAM tier (Redline `45ba9672`):
+/// - `<= 8.5 GiB` (`TIGHT_CARD`, e.g. 6–8 GB cards like GTX 1070 Ti): `16 MiB`
+///   so empty card heaps drain back to Windows sooner and keep VRAM slack low.
+/// - `8.5–10 GiB` (`< SMALL_CARD`): `32 MiB`.
+/// - `>= 10 GiB` or unknown (`0`): `128 MiB` (`HEAP`).
+/// Upload/ReadBack/Shared keep `SMALL_PC_HEAP` (`64 MiB`) on `< 10 GiB` cards.
+const TIGHT_CARD_HEAP: u64 = 16 << 20;
+const SMALL_CARD_HEAP: u64 = 32 << 20;
+const SMALL_PC_HEAP: u64 = 64 << 20;
+const TIGHT_CARD: u64 = 8_704 << 20;
 const SMALL_CARD: u64 = 10 << 30;
 
-/// The heap size for a card of `dedicated` bytes of its own memory (0:
-/// unknown).
-/// (LarpCity PR #5691.)
+/// The `Kind::Card` heap size for a card of `dedicated` bytes (0: unknown).
 fn heap_size_for(dedicated: u64) -> u64 {
-    if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_HEAP } else { HEAP }
+    if dedicated == 0 || dedicated >= SMALL_CARD {
+        HEAP
+    } else if dedicated <= TIGHT_CARD {
+        TIGHT_CARD_HEAP
+    } else {
+        SMALL_CARD_HEAP
+    }
 }
 
-/// The heaps' size for the run, by the adapter's memory at the first heap.
-/// (LarpCity PR #5691.)
+fn pc_heap_size_for(dedicated: u64) -> u64 {
+    if dedicated != 0 && dedicated < SMALL_CARD { SMALL_PC_HEAP } else { HEAP }
+}
+
+/// The `Kind::Card` heap size for the run, by the adapter's memory at the first heap.
 fn heap_size() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     if let Some(&size) = SIZE.get() {
@@ -128,13 +141,37 @@ fn heap_size() -> u64 {
     *SIZE.get_or_init(|| heap_size_for(host.adapter_memory()))
 }
 
+fn pc_heap_size() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&size) = SIZE.get() {
+        return size;
+    }
+    let Some(host) = crate::host::host() else { return HEAP };
+    *SIZE.get_or_init(|| pc_heap_size_for(host.adapter_memory()))
+}
+
 /// The size of a new heap of `kind`: [`FIXED_TILE_HEAP`] for tiles that
-/// never move, else [`heap_size`] (smaller on a card under [`SMALL_CARD`]).
+/// never move, tiered [`heap_size`] for `Kind::Card`, and [`pc_heap_size`]
+/// for system-memory heaps.
 fn heap_size_of(kind: Kind) -> u64 {
     match kind {
         Kind::CardTilesFixed => FIXED_TILE_HEAP,
-        _ => heap_size(),
+        Kind::Card => heap_size(),
+        _ => pc_heap_size(),
     }
+}
+
+#[inline]
+fn max_piece_for_size(kind: Kind, size: u64) -> u64 {
+    match kind {
+        Kind::Card => MOST.min(size / 2),
+        _ => MOST,
+    }
+}
+
+#[inline]
+fn max_piece(kind: Kind) -> u64 {
+    max_piece_for_size(kind, heap_size_of(kind))
 }
 
 impl Kind {
@@ -255,9 +292,40 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, pressure: bool) -> bo
     pressure || (empty > 2 && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS))
 }
 
+static ON_RAM_PRESSURE: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+static LOW_RAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Register a non-blocking callback notified once per second when host RAM
+/// headroom drops below the low-RAM floor (upstream `7d3ebbb6`).
+pub fn on_ram_pressure(report: fn(bool)) {
+    let _ = ON_RAM_PRESSURE.set(report);
+}
+
+fn sample_low_ram(was_low: bool) -> bool {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `dwLength` initialized; Windows fills the struct.
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } == 0 {
+        return false;
+    }
+    // Hysteresis: enter low-RAM below 1.75 GiB available, exit above 2.5 GiB.
+    let enter = 1792u64 << 20;
+    let exit = 2560u64 << 20;
+    let avail = mem.ullAvailPhys;
+    if was_low { avail < exit } else { avail < enter }
+}
+
 /// Trim one cold spare per tick, or all empty uploads under memory pressure.
 /// Freeing a heap can enter the driver, so release after unlocking the table.
 pub(crate) fn second() {
+    let low = sample_low_ram(LOW_RAM.load(Ordering::Relaxed));
+    LOW_RAM.store(low, Ordering::Relaxed);
+    if let Some(report) = ON_RAM_PRESSURE.get() {
+        report(low);
+    }
     if !crate::perf_flags::upload_heap_retain() && !crate::perf_flags::heap_grow_one() {
         return;
     }
@@ -507,22 +575,30 @@ fn release(kind: Kind, released: Option<Heap>) {
     }
 }
 
+fn spare_idle_for(empty_since: Option<u64>, now: u64, idle_ms: u64) -> bool {
+    empty_since.is_some_and(|since| now.saturating_sub(since) >= idle_ms)
+}
+
 fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
-    empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
+    spare_idle_for(empty_since, now, SPARE_IDLE_MS)
 }
 
 /// Releases a cold, fully empty DEFAULT heap under local memory pressure.
-/// The pool lock covers the age check and removal, so a racing allocation
-/// either gets the heap and clears its age or searches for another one.
+/// Uses faster `250 ms` idle threshold when VRAM pressure is active (Redline).
 pub(crate) fn trim_idle_card_spare() {
     if !crate::cardmem::tight_budget() || !crate::cardmem::figures().is_some_and(|f| f.used >= f.target()) {
         return;
     }
+    let idle_ms = if crate::cardmem::pressure_level() > 0 {
+        SPARE_IDLE_PRESSURE_MS
+    } else {
+        SPARE_IDLE_MS
+    };
     let now = crate::host::now_ms();
     let released = {
         let mut pools = pools();
         pools[Kind::Card as usize].heaps.iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
+            .find(|h| h.as_ref().is_some_and(|h| spare_idle_for(h.empty_since, now, idle_ms)))
             .and_then(Option::take)
     };
     release(Kind::Card, released);
@@ -582,8 +658,8 @@ mod tests {
         assert_eq!(Kind::CardTilesFixed as usize, KINDS - 1);
         assert_eq!(heap_size_of(Kind::CardTilesFixed), FIXED_TILE_HEAP);
         assert_eq!(heap_size_of(Kind::Card), heap_size());
-        // (LarpCity PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
-        assert!(heap_size() == HEAP || heap_size() == SMALL_CARD_HEAP);
+        // (LarpCity PR #5691 + Redline 45ba9672: HEAP >=10 GiB, SMALL_CARD_HEAP 8.5-10 GiB, TIGHT_CARD_HEAP <=8.5 GiB.)
+        assert!(heap_size() == HEAP || heap_size() == SMALL_CARD_HEAP || heap_size() == TIGHT_CARD_HEAP);
         // The fixed chunks (a structure's 64 KiB tile, the positions' pool's 1 MiB) fit,
         // several of the largest to a heap.
         assert!(FIXED_TILE_HEAP < HEAP && FIXED_TILE_HEAP.is_multiple_of(STEP));
@@ -599,12 +675,18 @@ mod tests {
 
     #[test]
     fn small_cards_get_smaller_buffer_heaps_that_still_hold_the_largest_buffer() {
-        // (LarpCity PR #5691.)
-        assert_eq!(heap_size_for(6 << 30), SMALL_CARD_HEAP);
+        // (LarpCity PR #5691 + Redline 45ba9672.)
+        assert_eq!(heap_size_for(6 << 30), TIGHT_CARD_HEAP);
+        assert_eq!(heap_size_for(8 << 30), TIGHT_CARD_HEAP);
+        assert_eq!(heap_size_for(9 << 30), SMALL_CARD_HEAP);
         assert_eq!(heap_size_for(12 << 30), HEAP);
         assert_eq!(heap_size_for(0), HEAP);
-        assert!(SMALL_CARD_HEAP >= 2 * MOST);
+        assert_eq!(TIGHT_CARD_HEAP % STEP, 0);
         assert_eq!(SMALL_CARD_HEAP % STEP, 0);
+        assert_eq!(max_piece_for_size(Kind::Card, TIGHT_CARD_HEAP), 8 << 20);
+        assert_eq!(max_piece_for_size(Kind::Card, SMALL_CARD_HEAP), 16 << 20);
+        assert_eq!(max_piece_for_size(Kind::Card, HEAP), MOST);
+        assert_eq!(max_piece_for_size(Kind::Upload, SMALL_PC_HEAP), MOST);
     }
 }
 
@@ -684,7 +766,7 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    if len > max_piece(kind) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -727,17 +809,23 @@ pub(crate) fn buffer(
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(piece.cast()) };
+    // Charge before attachment so a rollback on SetPrivateDataInterface failure
+    // pairs cleanly with Piece::release() calling hostmem::piece_back().
+    crate::hostmem::piece(pool, kind.place(), len);
     // SAFETY: a plain call on a live buffer; the host takes a reference of
     // its own, and releases it when it destroys the buffer.
     if unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) }.is_err() {
-        // The piece is given back when `unknown` goes, right here: keep it
-        // out of the heap instead, so that nothing else is placed in it
-        // while this buffer lives.
-        std::mem::forget(unknown);
-        COUNT[2].fetch_add(1, Ordering::Relaxed);
+        // Drop the unpublished buffer first, then release our reference so the
+        // piece returns to the heap only after the buffer is gone.
+        drop(buffer);
+        drop(unknown);
+        tracing::warn!(
+            size,
+            kind = kind as usize,
+            "a placed buffer refused private data: rolled back to committed buffer"
+        );
+        return None;
     }
-    // Counted while taken; a lost piece stays counted, as it stays taken.
-    crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
     Some(buffer)
 }
@@ -787,7 +875,7 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+    if len == 0 || !len.is_multiple_of(STEP) || len > max_piece(kind) {
         return None;
     }
     let kind = fixed_kind(kind, pool, len);

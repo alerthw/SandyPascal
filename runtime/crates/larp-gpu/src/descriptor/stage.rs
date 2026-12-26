@@ -1022,40 +1022,80 @@ struct Page {
 }
 
 /// Entries by index, in pages made at their first use.
-struct Table([OnceLock<Page>; PAGES]);
+/// `ptrs` provides a lock-free single-load fast path avoiding `OnceLock::get`
+/// (`Once::is_completed`) on every staged descriptor lookup.
+struct Table {
+    ptrs: [AtomicPtr<Page>; PAGES],
+    pages: [OnceLock<Box<Page>>; PAGES],
+}
 
 impl Table {
-    /// Entry `i` and its page, made now if it is not yet; none past the table.
-    fn entry_with_page(&self, i: u32) -> Option<(&Page, &Entry)> {
-        let page = self.0.get(i as usize / PAGE)?.get_or_init(|| Page {
-            live: AtomicU32::new(0),
-            entries: (0..PAGE).map(|_| Entry::default()).collect(),
+    const fn new() -> Self {
+        Self {
+            ptrs: [const { AtomicPtr::new(std::ptr::null_mut()) }; PAGES],
+            pages: [const { OnceLock::new() }; PAGES],
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_page(&self, page_idx: usize) -> &Page {
+        let page = self.pages[page_idx].get_or_init(|| {
+            Box::new(Page {
+                live: AtomicU32::new(0),
+                entries: (0..PAGE).map(|_| Entry::default()).collect(),
+            })
         });
+        let ptr = std::ptr::from_ref(&**page).cast_mut();
+        self.ptrs[page_idx].store(ptr, Release);
+        page
+    }
+
+    /// Entry `i` and its page, made now if it is not yet; none past the table.
+    #[inline]
+    fn entry_with_page(&self, i: u32) -> Option<(&Page, &Entry)> {
+        let page_idx = i as usize / PAGE;
+        let ptr = self.ptrs.get(page_idx)?.load(Acquire);
+        let page = if !ptr.is_null() {
+            // SAFETY: `ptr` points to a heap `Page` owned by `self.pages[page_idx]`
+            // for the lifetime of `self`, published with Release after init.
+            unsafe { &*ptr }
+        } else {
+            self.init_page(page_idx)
+        };
         Some((page, page.entries.get(i as usize % PAGE)?))
     }
 
     /// Entry `i`, its page made now if it is not yet; none past the table.
+    #[inline]
     fn entry(&self, i: u32) -> Option<&Entry> {
         Some(self.entry_with_page(i)?.1)
     }
 
     /// Entry `i` and its page, if its page is made.
+    #[inline]
     fn made_with_page(&self, i: u32) -> Option<(&Page, &Entry)> {
-        let page = self.0.get(i as usize / PAGE)?.get()?;
+        let ptr = self.ptrs.get(i as usize / PAGE)?.load(Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` points to an initialized `Box<Page>` owned by `self.pages`.
+        let page = unsafe { &*ptr };
         Some((page, page.entries.get(i as usize % PAGE)?))
     }
 
     /// Entry `i`, if its page is made.
+    #[inline]
     fn made(&self, i: u32) -> Option<&Entry> {
         Some(self.made_with_page(i)?.1)
     }
 }
 
-static TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
+static TABLE: Table = Table::new();
 /// The entries of the views of placed memory whose end is told (shader
 /// views of placed textures and of mip handles, views of the pieces of
 /// streamed buffers), by the number their records carry ([`named`]).
-static PLACED_TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
+static PLACED_TABLE: Table = Table::new();
 /// The flag of [`Entry::key`] in the generation's kind bits (0 for a
 /// table entry): the view is of a texture.
 const TEXTURE: u32 = 1 << 31;
@@ -1063,6 +1103,24 @@ const TEXTURE: u32 = 1 << 31;
 /// The table's entry `i`, if its page is made.
 fn entry_made(i: u32) -> Option<&'static Entry> {
     TABLE.made(i)
+}
+
+/// Software-prefetch the indexed `Entry` for `r` without allocating a page or
+/// chasing revocable view pointers (v0.9.0-cpu60 `d1bcdd2e`).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn prefetch_entry(r: &Record) {
+    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    let entry = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i),
+        PLACED | MIP => carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)),
+        _ => None,
+    };
+    if let Some(entry) = entry {
+        // SAFETY: made() bounds-checks the index and acquires a published,
+        // permanently owned page. The hint addresses the 64-byte Entry itself.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(entry).cast()) };
+    }
 }
 
 /// Whether the entry key `key` answers for records of `generation`.
@@ -1588,18 +1646,199 @@ impl Taken {
 }
 
 /// What a record's entry of a table's list is.
+/// Cold non-staged `View` payloads (128 bytes) are boxed so the 99.9%
+/// `Staged(Taken)` hot path returns in registers without a 136-byte stack copy.
 pub(crate) enum Got {
     /// A staged view.
     Staged(Taken),
     /// A view to make at a single slot of the list's (no staging slot).
-    Direct(View),
+    Direct(Box<View>),
     /// A view the host refused: a null view of its kind at a single slot.
-    Refused(View),
+    Refused(Box<View>),
     /// No view: the null slot.
     Gone,
     /// A view the list makes itself: a constant buffer view (its memory is
     /// the draw's own), or a sampler.
-    Other(View),
+    Other(Box<View>),
+}
+const _: () = assert!(std::mem::size_of::<Got>() <= 32);
+
+/// Outcome of [`probe_or_take`].
+pub(crate) enum ProbeOrTake<R> {
+    /// Satisfied by `try_quick` (already named and ready on this list);
+    /// neither `Entry::used` nor `Entry::view` was touched.
+    Quick(R),
+    /// Fell through to full `Got` (reusing the same `Entry` and `key` on hit).
+    Take(Got),
+}
+
+/// Outcome of [`probe_or_find`].
+pub(crate) enum ProbeOrFind<R> {
+    Quick(R),
+    Found(Taken),
+    Miss,
+}
+
+#[cold]
+#[inline(never)]
+fn take_kept_slow(i: u32, generation: u32) -> Got {
+    take_kept(i, generation)
+}
+
+#[cold]
+#[inline(never)]
+fn take_entry_slow(r: &Record) -> Got {
+    take_entry(r, true)
+}
+
+/// Fused single-lookup quick probe + take for staged view records.
+/// Performs at most one `Table::made` + `Entry::key` load (or one `carried`
+/// check for per-frame buffer records): if `try_quick` accepts `Quick`,
+/// returns `ProbeOrTake::Quick` without touching `Entry::used` or `Entry::view`;
+/// otherwise immediately resolves `Taken` from the same `Entry`/`key` before
+/// falling back to the cold slow path.
+#[inline]
+pub(crate) fn probe_or_take<R>(
+    r: &Record,
+    live: &Live,
+    try_quick: impl FnOnce(Quick) -> Option<R>,
+) -> ProbeOrTake<R> {
+    debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
+    match r.generation >> KIND_SHIFT {
+        0 => {
+            if let Some(e) = entry_made(r.i) {
+                let key = e.key.load(Acquire);
+                if answers(key, r.generation) {
+                    let flags = (key >> 32) as u32;
+                    let q = Quick {
+                        index: key as u32,
+                        texture: flags & TEXTURE != 0,
+                        carried: false,
+                    };
+                    if let Some(done) = try_quick(q) {
+                        return ProbeOrTake::Quick(done);
+                    }
+                    if let Some(kept) = kept_answering(e, key, r.generation, None) {
+                        return ProbeOrTake::Take(table_answer(e, kept, now()));
+                    }
+                }
+            }
+            ProbeOrTake::Take(take_kept_slow(r.i, r.generation))
+        }
+        PLACED | MIP if r.carried[3] == ENTRY => {
+            if let Some((i, generation)) = carried_entry(r)
+                && let Some(e) = PLACED_TABLE.made(i)
+            {
+                let key = e.key.load(Acquire);
+                if answers(key, generation) {
+                    let flags = (key >> 32) as u32;
+                    let q = Quick {
+                        index: key as u32,
+                        texture: flags & TEXTURE != 0,
+                        carried: false,
+                    };
+                    if let Some(done) = try_quick(q) {
+                        return ProbeOrTake::Quick(done);
+                    }
+                    let words = u64::from(r.generation) << 32 | u64::from(r.i);
+                    if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
+                        return ProbeOrTake::Take(table_answer(e, kept, now()));
+                    }
+                }
+            }
+            ProbeOrTake::Take(take_entry_slow(r))
+        }
+        PLACED => {
+            if let Some(c) = carried(r) {
+                if let Some(done) = try_quick(Quick { index: c.index, texture: false, carried: true }) {
+                    return ProbeOrTake::Quick(done);
+                }
+                if let Some(taken) = take_carried(&c) {
+                    return ProbeOrTake::Take(Got::Staged(taken));
+                }
+            }
+            ProbeOrTake::Take(take_entry_slow(r))
+        }
+        MIP => ProbeOrTake::Take(take_entry_slow(r)),
+        _ => ProbeOrTake::Take(Got::Gone),
+    }
+}
+
+/// Fused single-lookup quick probe + find (never creates a view).
+#[inline]
+pub(crate) fn probe_or_find<R>(
+    r: &Record,
+    live: &Live,
+    try_quick: impl FnOnce(Quick) -> Option<R>,
+) -> ProbeOrFind<R> {
+    debug_assert!(live.serial() != 0, "a staged view found for a list not live");
+    match r.generation >> KIND_SHIFT {
+        0 => {
+            if let Some(e) = entry_made(r.i) {
+                let key = e.key.load(Acquire);
+                if answers(key, r.generation) {
+                    let flags = (key >> 32) as u32;
+                    let q = Quick {
+                        index: key as u32,
+                        texture: flags & TEXTURE != 0,
+                        carried: false,
+                    };
+                    if let Some(done) = try_quick(q) {
+                        return ProbeOrFind::Quick(done);
+                    }
+                    if let Some(kept) = kept_answering(e, key, r.generation, None) {
+                        return ProbeOrFind::Found(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+                    }
+                }
+            }
+            ProbeOrFind::Miss
+        }
+        PLACED | MIP if r.carried[3] == ENTRY => {
+            if let Some((i, generation)) = carried_entry(r)
+                && let Some(e) = PLACED_TABLE.made(i)
+            {
+                let key = e.key.load(Acquire);
+                if answers(key, generation) {
+                    let flags = (key >> 32) as u32;
+                    let q = Quick {
+                        index: key as u32,
+                        texture: flags & TEXTURE != 0,
+                        carried: false,
+                    };
+                    if let Some(done) = try_quick(q) {
+                        return ProbeOrFind::Quick(done);
+                    }
+                    let words = u64::from(r.generation) << 32 | u64::from(r.i);
+                    if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
+                        return ProbeOrFind::Found(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+                    }
+                }
+            }
+            match take_entry(r, false) {
+                Got::Staged(taken) => ProbeOrFind::Found(taken),
+                _ => ProbeOrFind::Miss,
+            }
+        }
+        PLACED => {
+            if let Some(c) = carried(r) {
+                if let Some(done) = try_quick(Quick { index: c.index, texture: false, carried: true }) {
+                    return ProbeOrFind::Quick(done);
+                }
+                if let Some(taken) = take_carried(&c) {
+                    return ProbeOrFind::Found(taken);
+                }
+            }
+            match take_entry(r, false) {
+                Got::Staged(taken) => ProbeOrFind::Found(taken),
+                _ => ProbeOrFind::Miss,
+            }
+        }
+        MIP => match take_entry(r, false) {
+            Got::Staged(taken) => ProbeOrFind::Found(taken),
+            _ => ProbeOrFind::Miss,
+        },
+        _ => ProbeOrFind::Miss,
+    }
 }
 
 /// The entry of a table's list for record `r` (no constant buffer view:
@@ -1725,12 +1964,19 @@ enum EntryTurn<'a> {
 
 /// Only a live list can use an answer read without the entry lock.
 fn entry_turn(e: &Entry, generation: u32, words: Option<u64>) -> EntryTurn<'_> {
-    static DIRECT: OnceLock<bool> = OnceLock::new();
-    if !*DIRECT.get_or_init(|| {
-        std::env::var("LARP_ENTRY_BUSY_DIRECT")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"))
-    }) {
+    static DIRECT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let direct = match DIRECT.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let on = std::env::var("LARP_ENTRY_BUSY_DIRECT")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+            DIRECT.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    };
+    if !direct {
         return EntryTurn::Held(e.kept.lock().unwrap_or_else(|p| p.into_inner()));
     }
     for spin in 0..ENTRY_SPINS {
@@ -1762,8 +2008,8 @@ fn table_answer(e: &Entry, kept: *const Kept, now: u64) -> Got {
 fn busy_entry(view: Option<View>) -> Got {
     count(N::EntryBusy);
     match view {
-        Some(view) if is_other(&view) => Got::Other(view),
-        Some(view) => Got::Direct(view),
+        Some(view) if is_other(&view) => Got::Other(Box::new(view)),
+        Some(view) => Got::Direct(Box::new(view)),
         None => Got::Gone,
     }
 }
@@ -1774,10 +2020,10 @@ fn take_kept(i: u32, generation: u32) -> Got {
     let Some((page, e)) = TABLE.entry_with_page(i) else {
         // Past the table: made at a single slot of the list's.
         return match view_at(i, generation) {
-            Some(view) if is_other(&view) => Got::Other(view),
+            Some(view) if is_other(&view) => Got::Other(Box::new(view)),
             Some(view) => {
                 count(N::Direct);
-                Got::Direct(view)
+                Got::Direct(Box::new(view))
             }
             None => Got::Gone,
         };
@@ -1811,7 +2057,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
         return Got::Gone;
     };
     if is_other(&view) {
-        return Got::Other(view);
+        return Got::Other(Box::new(view));
     }
     let (kept, mip_stamp) = match make_kept(view, u64::from(generation) << 32 | u64::from(i)) {
         Ok(kept) => kept,
@@ -2069,11 +2315,11 @@ fn met_while_made(range: (u64, u64), stamp: u64, mip_stamp: u64) -> bool {
 fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
     let Some(heap) = heap() else {
         count(N::Direct);
-        return Err(Got::Direct(view));
+        return Err(Got::Direct(Box::new(view)));
     };
     let Some(slot) = with_mine(|m| m.slot(heap)) else {
         count(N::Direct);
-        return Err(Got::Direct(view));
+        return Err(Got::Direct(Box::new(view)));
     };
     let at = cpu(heap, slot);
     // Before the making: a change it does not see comes after.
@@ -2113,7 +2359,7 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
         None => {
             with_mine(|m| m.slots.push(slot));
             count(N::Refused + refused_kind(&view));
-            return Err(Got::Refused(view));
+            return Err(Got::Refused(Box::new(view)));
         }
     };
     if null {
@@ -2319,7 +2565,7 @@ impl Mine {
     fn frame(&mut self, heap: &Heap, view: View, range: (u64, u64)) -> Result<(Arc<Framed>, u32), Got> {
         let Some(slot) = self.slot(heap) else {
             count(N::Direct);
-            return Err(Got::Direct(view));
+            return Err(Got::Direct(Box::new(view)));
         };
         // Before the making: a change it does not see comes after.
         let stamp = SEQ.load(SeqCst);
@@ -2331,7 +2577,7 @@ impl Mine {
         let Some((resource, shift, resolved)) = super::host::make_resolved(&view, cpu(heap, slot), Some(range)) else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
-            return Err(Got::Refused(view));
+            return Err(Got::Refused(Box::new(view)));
         };
         super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
         #[cfg(feature = "diagnostics")]
@@ -2473,7 +2719,7 @@ pub(crate) fn sweep() {
     let now = frame + 1;
     let mut ended: Vec<Ended> = Vec::new();
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
-        for (p, page) in table.0.iter().enumerate() {
+        for (p, page) in table.pages.iter().enumerate() {
             let Some(page) = page.get() else { continue };
             if page.live.load(Acquire) == 0 {
                 continue;
@@ -2764,11 +3010,11 @@ pub(crate) fn line(frames: f64) {
     let changes = SEQ.load(Relaxed);
     let changes = changes - SEEN.swap(changes, Relaxed) + c[N::MipChanges as usize];
     let mut kept = 0;
-    for page in TABLE.0.iter().filter_map(OnceLock::get) {
+    for page in TABLE.pages.iter().filter_map(OnceLock::get) {
         kept += page.entries.iter().filter(|e| e.key.load(Relaxed) != 0).count();
     }
     let mut kept_named = 0;
-    for page in PLACED_TABLE.0.iter().filter_map(OnceLock::get) {
+    for page in PLACED_TABLE.pages.iter().filter_map(OnceLock::get) {
         kept_named += page.entries.iter().filter(|e| e.key.load(Relaxed) != 0).count();
     }
     let named = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_record.len());
@@ -3280,9 +3526,10 @@ mod tests {
 
     #[test]
     fn busy_entry_returns_direct_or_other_or_gone_and_takes_poisoned_lock() {
+        assert!(std::mem::size_of::<Got>() <= 32);
         assert!(matches!(busy_entry(None), Got::Gone));
         assert!(matches!(busy_entry(Some(View::Constant(1, 2))), Got::Other(_)));
-        assert!(matches!(busy_entry(Some(View::Shader(77, None))), Got::Direct(View::Shader(77, None))));
+        assert!(matches!(busy_entry(Some(View::Shader(77, None))), Got::Direct(v) if *v == View::Shader(77, None)));
 
         let e = Entry::default();
         assert!(std::panic::catch_unwind(|| {

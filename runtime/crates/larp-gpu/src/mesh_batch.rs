@@ -19,11 +19,32 @@ use windows::core::s;
 use crate::host::{HostList, host};
 
 pub(crate) const JOBS: u32 = 512;
-pub(crate) const TABLE_BYTES: u64 = 16 + 16 * JOBS as u64;
+/// Header (4 dwords) + 512 jobs (4 dwords each) + 512 compute compact meta + 512 raster compact meta.
+pub(crate) const META_C_OFFSET_DW: usize = 4 + 4 * JOBS as usize;
+pub(crate) const META_R_OFFSET_DW: usize = META_C_OFFSET_DW + JOBS as usize;
+pub(crate) const TABLE_BYTES: u64 = (META_R_OFFSET_DW + JOBS as usize) as u64 * 4;
 pub(crate) const SLOT: u32 = 48;
+/// Byte offset inside `dst` where the 512 compute + 512 raster compacted counts begin.
+pub(crate) const COMPACT_COUNTS_OFFSET: u64 = JOBS as u64 * SLOT as u64;
+pub(crate) const COMPACT_RASTER_COUNTS_OFFSET: u64 = COMPACT_COUNTS_OFFSET + JOBS as u64 * 4;
+pub(crate) const DST_BYTES: u64 = COMPACT_RASTER_COUNTS_OFFSET + JOBS as u64 * 4;
 pub(crate) const MESH_DRAW_OFFSET: u64 = 16;
 pub(crate) const MESH_PACKED_DRAW_OFFSET: u64 = 24;
 pub(crate) const SOURCES: usize = 12;
+
+/// Hybrid 28 (`LARP_MESH_COMPACT_ZERO`, default ON): order-preserving GPU stream
+/// compaction of zero-group (`groups == 0`) coalesced PackedIndirect mesh draws
+/// via `ExecuteIndirect(..., pCountBuffer)` (0% visual change, skips culled launches).
+pub(crate) fn compact_zero_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !cfg!(feature = "diagnostics")
+            && !matches!(
+                std::env::var("LARP_MESH_COMPACT_ZERO").ok().as_deref().map(str::trim),
+                Some("0" | "off" | "false" | "no")
+            )
+    })
+}
 
 const SOURCE: &str = r#"
 StructuredBuffer<uint> src0 : register(t0);
@@ -66,7 +87,13 @@ groupshared uint fits[512];
 groupshared uint mesh_need_blocks[512];
 groupshared uint mesh_offset_blocks[512];
 groupshared uint mesh_wave_reset[512];
+groupshared uint alive_pref[512];
+groupshared uint alive_tmp[512];
 groupshared uint wave_peak, wave_ovf;
+static const uint META_C_BASE = 4u + 4u * 512u;
+static const uint META_R_BASE = META_C_BASE + 512u;
+static const uint COUNT_C_BASE_DW = 512u * 12u;
+static const uint COUNT_R_BASE_DW = COUNT_C_BASE_DW + 512u;
 
 uint load_word(uint source, uint word_idx) {
     switch (source) {
@@ -248,7 +275,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (wave_ovf != 0u) InterlockedAdd(stats[1], wave_ovf);
         InterlockedAdd(stats[2], 1u);
     }
-    if (!active) return;
 
 #else
 #ifdef PASCAL_SEGMENTS
@@ -361,10 +387,24 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (wave_ovf != 0u) InterlockedAdd(stats[1], wave_ovf);
         InterlockedAdd(stats[2], 1u);
     }
-    if (!active) return;
 #endif
+    // Order-preserving Hillis-Steele inclusive prefix sum over alive PackedIndirect jobs
+    // so coalesced Compute and Raster runs can independently skip zero-group culled draws
+    // while preserving exact original draw order (safe for alpha-blended/decal passes).
+    uint instances = active ? (rec0 * rec1 * rec2) : 0u;
+    uint alive = (active && kind == 12u && instances != 0u) ? 1u : 0u;
+    alive_pref[gi] = alive;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint step = 1u; step < 512u; step <<= 1u) {
+        uint val = alive_pref[gi];
+        if (gi >= step) val += alive_pref[gi - step];
+        alive_tmp[gi] = val;
+        GroupMemoryBarrierWithGroupSync();
+        alive_pref[gi] = alive_tmp[gi];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (!active) return;
     uint dw = j2 >> 2u;
-    uint instances = rec0 * rec1 * rec2;
     if (kind == 12u) {
         uint ob = offset;
         uint off_lo = ob << 8u;
@@ -372,18 +412,58 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint addr_lo = hdr_lo + off_lo;
         uint carry = (addr_lo < hdr_lo) ? 1u : 0u;
         uint addr_hi = hdr_hi + off_hi + carry;
-        dst_args[dw + 0u] = addr_lo;
-        dst_args[dw + 1u] = addr_hi;
-        dst_args[dw + 2u] = rec0;
-        dst_args[dw + 3u] = rec1;
-        dst_args[dw + 4u] = rec2;
-        dst_args[dw + 5u] = 0u;
-        dst_args[dw + 6u] = addr_lo;
-        dst_args[dw + 7u] = addr_hi;
-        dst_args[dw + 8u] = j3 & 65535u;
-        dst_args[dw + 9u] = instances;
-        dst_args[dw + 10u] = 0u;
-        dst_args[dw + 11u] = 0u;
+
+        uint cm = jobs[META_C_BASE + gi];
+        uint c_len = (cm >> 10u) & 0x3ffu;
+        if (c_len > 1u) {
+            uint c_start = cm & 0x1ffu;
+            uint c_before = (c_start > 0u) ? alive_pref[c_start - 1u] : 0u;
+            if (gi == c_start) {
+                dst_args[COUNT_C_BASE_DW + c_start] = alive_pref[c_start + c_len - 1u] - c_before;
+            }
+            if (alive != 0u) {
+                uint out_dw = (c_start + (alive_pref[gi] - 1u - c_before)) * 12u;
+                dst_args[out_dw + 0u] = addr_lo;
+                dst_args[out_dw + 1u] = addr_hi;
+                dst_args[out_dw + 2u] = rec0;
+                dst_args[out_dw + 3u] = rec1;
+                dst_args[out_dw + 4u] = rec2;
+                dst_args[out_dw + 5u] = 0u;
+            }
+        } else {
+            dst_args[dw + 0u] = addr_lo;
+            dst_args[dw + 1u] = addr_hi;
+            dst_args[dw + 2u] = rec0;
+            dst_args[dw + 3u] = rec1;
+            dst_args[dw + 4u] = rec2;
+            dst_args[dw + 5u] = 0u;
+        }
+
+        uint rm = jobs[META_R_BASE + gi];
+        uint r_len = (rm >> 10u) & 0x3ffu;
+        if (r_len > 1u) {
+            uint r_start = rm & 0x1ffu;
+            uint r_before = (r_start > 0u) ? alive_pref[r_start - 1u] : 0u;
+            if (gi == r_start) {
+                dst_args[COUNT_R_BASE_DW + r_start] = alive_pref[r_start + r_len - 1u] - r_before;
+            }
+            if (alive != 0u) {
+                uint out_dw = (r_start + (alive_pref[gi] - 1u - r_before)) * 12u;
+                dst_args[out_dw + 6u] = addr_lo;
+                dst_args[out_dw + 7u] = addr_hi;
+                dst_args[out_dw + 8u] = j3 & 65535u;
+                dst_args[out_dw + 9u] = instances;
+                dst_args[out_dw + 10u] = 0u;
+                dst_args[out_dw + 11u] = 0u;
+            }
+        } else {
+            dst_args[dw + 6u] = addr_lo;
+            dst_args[dw + 7u] = addr_hi;
+            dst_args[dw + 8u] = j3 & 65535u;
+            dst_args[dw + 9u] = instances;
+            dst_args[dw + 10u] = 0u;
+            dst_args[dw + 11u] = 0u;
+        }
     } else {
         dst_args[dw + 0u] = rec0;
         dst_args[dw + 1u] = rec1;
@@ -410,6 +490,7 @@ pub(crate) fn completed(jobs: u64, tables: u64, large: u64) {
 
 pub(crate) fn report(frames: f64) {
     let [jobs, tables, large] = COMPLETED.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+    crate::hybrid18::MESH.store((jobs as f64 * 1000. / frames.max(1.)) as u64, Ordering::Relaxed);
     let mode = ["inactive", "serial", "segments", "prefix", "short-prefix"][MODE.load(Ordering::Relaxed) as usize];
     tracing::info!(
         "mesh pack GPU completed: mode={mode} jobs={jobs} tables={tables} tables_over_8={large} frames={frames:.0}"
@@ -591,7 +672,7 @@ pub(crate) enum JobKind {
 /// One open GPU batch-pack pass on a command list.
 pub(crate) struct Table {
     /// Mapped upload buffer address (`TABLE_BYTES`).
-    at: usize,
+    pub(crate) at: usize,
     /// Host copies bound as `t0..t7` (by `Shadow::id()`, 0 = unused).
     sources: [u64; SOURCES],
     /// Output scratch buffer & byte offset where slot 0 begins.
@@ -617,13 +698,15 @@ impl Table {
         // Allocate the 4 KiB job table from the list's already-mapped scratch upload chunk
         // (bump pointer, zero CreatePlacedResource / Map / COM refcount churn per batch).
         let (_table_buf, _table_off, fallback_gpu, table_ptr) = list.scratch_view(TABLE_BYTES)?;
-        let (dst, dst_base) = list.indirect_slot(u64::from(JOBS) * u64::from(SLOT))?;
+        let (dst, dst_base) = list.indirect_slot(DST_BYTES)?;
         // SAFETY: `table_ptr` is `TABLE_BYTES` of mapped scratch upload memory held by `list`.
         unsafe {
             let hdr = table_ptr.cast::<u32>();
             for k in 0..4 {
                 hdr.add(k).write_volatile(0);
             }
+            // Zero-init compact metadata so non-compacted jobs write directly to their own slot.
+            std::ptr::write_bytes(hdr.add(META_C_OFFSET_DW), 0, JOBS as usize * 2);
         }
         let mut sources = [0u64; SOURCES];
         let l = &list.list;
@@ -772,6 +855,41 @@ impl Table {
     }
 }
 
+/// Stamps order-preserving compaction metadata into a `Table`'s mapped upload buffer
+/// for a coalesced run `[start .. start + count)` (`count >= 2`) and returns the byte
+/// offset of its GPU count dword inside `dst` for `ExecuteIndirect(..., pCountBuffer)`.
+///
+/// # Safety
+/// `table_ptr` must be a live `Table::at` address belonging to the currently open
+/// command list (before `Close()`), and `start + count <= JOBS`.
+#[inline]
+pub(crate) unsafe fn mark_compact_run(
+    table_ptr: usize,
+    dst_base: u64,
+    start: u32,
+    count: u32,
+    raster: bool,
+) -> Option<u64> {
+    if table_ptr == 0 || count < 2 || start.checked_add(count).is_none_or(|e| e > JOBS) {
+        return None;
+    }
+    let word = (start & 0x1ff) | ((count & 0x3ff) << 10);
+    let base_dw = if raster { META_R_OFFSET_DW } else { META_C_OFFSET_DW };
+    // SAFETY: caller guarantees `table_ptr` is mapped and `start + count <= JOBS`.
+    unsafe {
+        let ptr = (table_ptr as *mut u32).add(base_dw + start as usize);
+        for i in 0..count as usize {
+            ptr.add(i).write_volatile(word);
+        }
+    }
+    let counts_off = if raster {
+        COMPACT_RASTER_COUNTS_OFFSET
+    } else {
+        COMPACT_COUNTS_OFFSET
+    };
+    Some(dst_base + counts_off + u64::from(start) * 4)
+}
+
 #[cfg(test)]
 #[test]
 #[ignore = "requires a D3D12 GPU"]
@@ -875,6 +993,103 @@ fn pascal_packed_mesh_on_gpu() {
             assert_eq!(&rec[2..5], &[groups, 1, 1]);
             assert_eq!(&rec[6..8], &rec[0..2]);
             assert_eq!(&rec[8..12], &[vertices, groups, 0, 0]);
+        }
+        readback.Unmap(0, None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 GPU"]
+fn pascal_compacted_zero_mesh_on_gpu() {
+    use crate::hostmem::Pool;
+    let host = host().unwrap();
+    let list = host.new_list().unwrap();
+    // 8 indirect source records: alternating non-zero (groups 2,0,3,0,5,0,1,0)
+    let input = [
+        2u32, 1, 1,
+        0, 1, 1,
+        3, 1, 1,
+        0, 1, 1,
+        5, 1, 1,
+        0, 1, 1,
+        1, 1, 1,
+        0, 1, 1,
+    ];
+    let (upload, mapped) = host.upload_buffer(Pool::Bind, std::mem::size_of_val(&input) as u64).unwrap();
+    unsafe {
+        std::ptr::copy_nonoverlapping(input.as_ptr().cast::<u8>(), mapped, std::mem::size_of_val(&input));
+    }
+    let scratch = host.uav_buffer(Pool::Bind, 16384).unwrap();
+    let mut table = Table::open(&list, &[(1, &upload)]).unwrap();
+    table.set_mesh_scratch(&scratch, 16384);
+    for i in 0..8u32 {
+        let _ = table
+            .place(
+                &list,
+                1,
+                u64::from(i) * 12,
+                JobKind::Packed {
+                    vertices: (10 + i) as u16,
+                    group_blocks: 1,
+                    wave_reset: i == 0,
+                },
+            )
+            .unwrap();
+    }
+    // Deliberately test DIFFERENT Compute vs Raster segment boundaries:
+    // Compute: [0..4) (2 alive: groups 2, 3) and [4..8) (2 alive: groups 5, 1)
+    // Raster:  [0..8) (all 4 alive in exact order: vertices 10, 12, 14, 16!)
+    unsafe {
+        assert!(mark_compact_run(table.at, table.dst_base, 0, 4, false).is_some());
+        assert!(mark_compact_run(table.at, table.dst_base, 4, 4, false).is_some());
+        assert!(mark_compact_run(table.at, table.dst_base, 0, 8, true).is_some());
+    }
+    let readback = host.read_back_buffer(Pool::Bind, DST_BYTES).unwrap();
+    let records = table.dst;
+    let base_off = table.dst_base;
+    let barrier = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &raw const barrier },
+    };
+    unsafe {
+        list.list7.Barrier(&[group]);
+        list.list.CopyBufferRegion(&readback, 0, &records, base_off, DST_BYTES);
+        list.list.Close().unwrap();
+        let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        host.run_own(&list.list, &fence, 1).unwrap();
+        let started = std::time::Instant::now();
+        while fence.GetCompletedValue() == 0 {
+            assert!(started.elapsed().as_secs() < 10, "compacted mesh pack timed out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        host.device.GetDeviceRemovedReason().unwrap();
+        let mut ptr = std::ptr::null_mut();
+        readback.Map(0, None, Some(&mut ptr)).unwrap();
+        let dwords = std::slice::from_raw_parts(ptr.cast::<u32>(), (DST_BYTES / 4) as usize);
+        let c_cnt_base = (COMPACT_COUNTS_OFFSET / 4) as usize;
+        let r_cnt_base = (COMPACT_RASTER_COUNTS_OFFSET / 4) as usize;
+        // Compute counts: [0..4) -> 2, [4..8) -> 2
+        assert_eq!(dwords[c_cnt_base + 0], 2);
+        assert_eq!(dwords[c_cnt_base + 4], 2);
+        // Compacted Compute slots: 0 -> groups 2, 1 -> groups 3, 4 -> groups 5, 5 -> groups 1
+        assert_eq!(dwords[0 * 12 + 2], 2);
+        assert_eq!(dwords[1 * 12 + 2], 3);
+        assert_eq!(dwords[4 * 12 + 2], 5);
+        assert_eq!(dwords[5 * 12 + 2], 1);
+        // Raster count: [0..8) -> 4
+        assert_eq!(dwords[r_cnt_base + 0], 4);
+        // Compacted Raster slots 0..4 preserve exact order: (verts=10,inst=2), (12,3), (14,5), (16,1)
+        for (slot, (v, inst)) in [(0, (10, 2)), (1, (12, 3)), (2, (14, 5)), (3, (16, 1))] {
+            assert_eq!(dwords[slot * 12 + 8], v, "raster slot {slot} vertices");
+            assert_eq!(dwords[slot * 12 + 9], inst, "raster slot {slot} instances");
         }
         readback.Unmap(0, None);
     }

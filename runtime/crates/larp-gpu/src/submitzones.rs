@@ -59,6 +59,30 @@ pub(crate) fn add_small_sub(slot: usize, started: Instant) {
     SMALL_SUB_US[slot].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
 }
 
+/// Hybrid 28: sub-breakdown of `texture_send` and `heap_scatter_send` + async GPU frame time.
+static DETAIL_SUB_US: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+pub(crate) const SUB_TEX_MIPS: usize = 0;
+pub(crate) const SUB_TEX_DRAIN: usize = 1;
+pub(crate) const SUB_TEX_MIRROR: usize = 2;
+pub(crate) const SUB_HEAP_PREP: usize = 3;
+pub(crate) const SUB_HEAP_REC: usize = 4;
+
+#[inline]
+pub(crate) fn add_detail_sub(slot: usize, started: Instant) {
+    DETAIL_SUB_US[slot].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+}
+
+static GPU_FRAME_RENDER_US: AtomicU64 = AtomicU64::new(0);
+static GPU_FRAME_GAP_US: AtomicU64 = AtomicU64::new(0);
+static GPU_FRAME_SAMPLES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn note_gpu_frame(render_us: u64, gap_us: u64) {
+    GPU_FRAME_RENDER_US.fetch_add(render_us, Relaxed);
+    GPU_FRAME_GAP_US.fetch_add(gap_us, Relaxed);
+    GPU_FRAME_SAMPLES.fetch_add(1, Relaxed);
+}
+
 /// Logs average per-frame milliseconds for every stage of `Host::submit`
 /// alongside the periodic `submitahead` summary line.
 pub(crate) fn line(frames: f64) {
@@ -67,22 +91,38 @@ pub(crate) fn line(frames: f64) {
     }
     let s: [u64; STAGE_COUNT] = std::array::from_fn(|i| STAGE_US[i].swap(0, Relaxed));
     let sub: [u64; 4] = std::array::from_fn(|i| SMALL_SUB_US[i].swap(0, Relaxed));
+    let det: [u64; 5] = std::array::from_fn(|i| DETAIL_SUB_US[i].swap(0, Relaxed));
+    let gpu_n = GPU_FRAME_SAMPLES.swap(0, Relaxed);
+    let gpu_render = GPU_FRAME_RENDER_US.swap(0, Relaxed);
+    let gpu_gap = GPU_FRAME_GAP_US.swap(0, Relaxed);
     let total: u64 = s.iter().sum();
     if total == 0 {
         return;
     }
     let ms = |i: usize| s[i] as f64 / 1e3 / frames;
     let sms = |i: usize| sub[i] as f64 / 1e3 / frames;
+    let dms = |i: usize| det[i] as f64 / 1e3 / frames;
     tracing::info!(
         "submit phases/frame (ms, total {:.2}): lock={:.2} plan={:.2} blocked={:.2} sweep={:.2} begin={:.2} \
-         ask={:.2} steps={:.2} preludes={:.2} flush={:.2} snap={:.2} pieces={:.2} tex={:.2} small={:.2} \
-         (heap={:.2} owned={:.2} epieces={:.2} tiles={:.2}) card={:.2} exec={:.2} after={:.2}",
+         ask={:.2} steps={:.2} preludes={:.2} flush={:.2} snap={:.2} pieces={:.2} tex={:.2} (mips={:.2} drain={:.2} \
+         mirror={:.2}) small={:.2} (heap={:.2} [prep={:.2} rec={:.2}] owned={:.2} epieces={:.2} tiles={:.2}) \
+         card={:.2} exec={:.2} after={:.2}",
         total as f64 / 1e3 / frames,
         ms(0), ms(1), ms(2), ms(3), ms(4),
-        ms(5), ms(6), ms(7), ms(8), ms(9), ms(10), ms(11), ms(12),
-        sms(0), sms(1), sms(2), sms(3),
+        ms(5), ms(6), ms(7), ms(8), ms(9), ms(10), ms(11),
+        dms(0), dms(1), dms(2),
+        ms(12),
+        sms(0), dms(3), dms(4), sms(1), sms(2), sms(3),
         ms(13), ms(14), ms(15),
     );
+    if gpu_n > 0 {
+        let r = gpu_render as f64 / 1e3 / gpu_n as f64;
+        let g = gpu_gap as f64 / 1e3 / gpu_n as f64;
+        tracing::info!(
+            "gpu_frame (GTX1070Ti async, n={gpu_n}): render={r:.2} ms gap={g:.2} ms span={:.2} ms",
+            r + g,
+        );
+    }
 }
 
 /// A place or stage that has a zone.

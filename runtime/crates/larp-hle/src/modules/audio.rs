@@ -1006,6 +1006,9 @@ impl Xma {
                     let before = taken.ready.len();
                     let wrote = taken.refill(context, 31, Writer::Mixer);
                     let deferred = wrote == 0 && before >= SAMPLES_PER_BLOCK;
+                    if deferred {
+                        larp_gpu::hybrid16::XMA_BUSY.fetch_add(1, Ordering::Relaxed);
+                    }
                     if deferred && xma_live_stats_on() {
                         XMA_LIVE_HEAP_BUSY.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1037,6 +1040,12 @@ impl Xma {
         let w0 = context.get(0);
         let ring_sz = (w0 >> 22) & 31;
         let writable = context.field(1, 31, 1) != 0;
+        if blocks > 0 {
+            larp_gpu::hybrid16::XMA_READS.fetch_add(1, Ordering::Relaxed);
+            if ring_sz > 0 && (w0 >> 20) & 3 != 0 && writable && (w0 >> 27) % ring_sz == read {
+                larp_gpu::hybrid16::XMA_DRAINED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if xma_live_stats_on() && blocks > 0 {
             XMA_LIVE_READS.fetch_add(1, Ordering::Relaxed);
             let valid_mask = (w0 >> 20) & 3;
@@ -1082,15 +1091,27 @@ impl Xma {
         // Partition urgent / empty-ring voices to the front so they are decoded
         // and refilled BEFORE any full voice spends time on decode-ahead.
         let mut urgent_count = 0usize;
+        let mut empty_count = 0usize;
+        let prefer_empty = larp_gpu::hybrid16::active() && split_pcm_enabled();
         for i in 0..busy.len() {
             let idx = busy[i] as usize;
             let flagged = self.urgent[idx].load(Ordering::Acquire)
                 && self.urgent[idx].swap(false, Ordering::AcqRel);
-            let writable = self
-                .context(busy[i])
-                .is_some_and(|ctx| ctx.field(0, 22, 5) != 0 && ctx.field(1, 31, 1) != 0);
+            let mut empty = false;
+            let writable = self.context(busy[i]).is_some_and(|ctx| {
+                let size = ctx.field(0, 22, 5);
+                if size == 0 || ctx.field(1, 31, 1) == 0 { return false; }
+                empty = prefer_empty && available_blocks(size, ctx.field(9, 0, 5), ctx.get(0) >> 27, true) == 0;
+                true
+            });
             if flagged || writable {
+                // Only reorder disjoint voices within the urgent prefix. Keep the
+                // same partition, two-pass budget, wake policy and PCM lead.
                 busy.swap(i, urgent_count);
+                if empty {
+                    busy.swap(urgent_count, empty_count);
+                    empty_count += 1;
+                }
                 urgent_count += 1;
             }
         }
@@ -1100,8 +1121,12 @@ impl Xma {
         let split = split_pcm_enabled();
         // Pass 1: service urgent voices immediately (up to 2 rounds if still writable)
         // so newly-started or drained voices get PCM before speculative work begins.
-        if split && urgent_count > 0 && urgent_count < busy.len() {
-            for &index in &busy[..urgent_count] {
+        // When every voice is urgent, pass 2 used to give empty rings only
+        // a single decode before the 1.5 ms cutoff and subsequent park.
+        // Rescue only actually empty rings in that case, within this pass.
+        let rescue = if urgent_count < busy.len() { urgent_count } else { empty_count };
+        if split && rescue != 0 {
+            for &index in &busy[..rescue] {
                 let Some(context) = self.context(index) else { continue };
                 let slot = &self.slots[index as usize];
                 let mut voice = lock(&slot.voice);
@@ -1272,7 +1297,9 @@ fn step_ready(
     let min_urgent = (SAMPLES_PER_BLOCK * (size as usize + 2)).min(target);
     let (ready_len, writable, wrote_first) = {
         let mut out = lock(ring);
-        let wrote = out.refill(context, 8, Writer::Decoder);
+        // Drain ready PCM before doing any speculative decoding. During a
+        // burst the mixer may have freed more than eight blocks at once.
+        let wrote = out.refill(context, if urgent_only { 31 } else { 8 }, Writer::Decoder);
         (out.ready.len(), context.field(1, 31, 1) != 0, wrote != 0)
     };
     if urgent_only {
@@ -1284,7 +1311,7 @@ fn step_ready(
     }
     // Decode at least one frame; for urgent/hungry voices (`urgent_only`), build up
     // to 4 blocks (~5.3 ms) of PCM cushion in Pass 1 before yielding to decode-ahead.
-    let urgent_goal = if urgent_only { SAMPLES_PER_BLOCK * 4 } else { SAMPLES_PER_BLOCK };
+    let urgent_goal = if urgent_only { (SAMPLES_PER_BLOCK * 4).min(min_urgent) } else { SAMPLES_PER_BLOCK };
     let mut progress = false;
     let mut empty_steps = 0u32;
     loop {
@@ -1313,7 +1340,7 @@ fn step_ready(
         out.ready.extend(b);
         voice.pcm.clear();
     }
-    let wrote_after = out.refill(context, 8, Writer::Decoder) != 0;
+    let wrote_after = out.refill(context, if urgent_only { 31 } else { 8 }, Writer::Decoder) != 0;
     wrote_first || wrote_after || progress
 }
 

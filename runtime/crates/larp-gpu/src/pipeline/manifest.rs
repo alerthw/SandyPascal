@@ -21,7 +21,7 @@
 //! checked on disk (`super::blobs::on_disk`), so a missing or deleted blob is
 //! made as before.
 //!
-//! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
+//! The file, `warm-manifest-v1-hybrid18-106.bin` beside the blobs: [`MAGIC`], the
 //! identity (32 bytes), then records of 32 bytes: the title pipeline's key
 //! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
 //! record is ignored; of two records of one key the later wins. It is written
@@ -43,7 +43,7 @@ use std::sync::{Mutex, OnceLock};
 
 use larp_shader::emit::Strips;
 
-const FILE: &str = "warm-manifest-v1.bin";
+const FILE: &str = "warm-manifest-v1-hybrid18-106.bin";
 const MAGIC: &[u8; 8] = b"VICMAN01";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
@@ -129,6 +129,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_THIN_URGENT_LPT",
     "LARP_THIN_AHEAD_VALUE_ORDER",
     "LARP_THIN_TABLE_MASK",
+    "LARP_CARRIERS",
+    "LARP_CARRIER_HOLD",
+    "LARP_CARRIER_MAX_SEGMENTS",
+    "LARP_CARRIER_MAX_WORDS",
+    "LARP_BIND_UNIFIED",
+    "LARP_PRELUDE_UPLOADS",
     "LARP_QUEUE_COALESCE",
     "LARP_UNIFIED_PRELUDE",
     "LARP_FSR_HUDLESS",
@@ -154,6 +160,38 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MMCSS_RELAY",
     "LARP_ALIAS_TILED",
     "LARP_LATEWARP_PATH",
+    // Hybrid 14 CPU60 runtime-only switches: zero shader or pipeline identity impact.
+    "LARP_VIEW_CACHE_HOST_KEY",
+    "LARP_DESC_READ_YIELD",
+    "LARP_SKIP_TITLE_CLWB",
+    "LARP_UNLOCK_COPY_OFFLOCK",
+    "LARP_UNLOCK_SKIP_UNCHANGED",
+    "LARP_PIECES_READ_IN_PLACE",
+    // Hybrid 26 Overdrive runtime-only switches: zero shader or pipeline identity impact.
+    "LARP_TRANSIENT_KEEP_ON_STREAM",
+    "LARP_STAND_PREFETCH",
+    "LARP_DESCRIPTOR_COARSE_STRIPES",
+    "LARP_MESH_ARENAS",
+    "LARP_SLAB_1070",
+    "LARP_DSTORAGE_ZLIB_RECLAIM",
+    "LARP_ALIAS_OVERLAP_LIMIT",
+    "LARP_SKIP_SHADOW_MESH",
+    "LARP_SKIP_UNBUILT_RT",
+    "LARP_SKIP_RT_SHADOW_PREP",
+    "LARP_SKIP_DEAD_RT",
+    // Hybrid 27 Pipelined Overdrive runtime-only switches.
+    "LARP_ASYNC_PRESENT",
+    // Hybrid 28 Master Overdrive runtime-only switches (0% shader cache impact).
+    "LARP_GPU_FRAME_MS",
+    "LARP_DEDICATED_PRESENT",
+    "LARP_MESH_STAGE_MASK",
+    "LARP_TRANSIENT_ADAPTIVE",
+    "LARP_MESH_COMPACT_ZERO",
+    "LARP_SUBMIT_COALESCE_SIGNALS",
+    "LARP_SHADOW_TEMPORAL",
+    "LARP_MESHEMU",
+    "LARP_MESH_CORNER",
+    "LARP_PASCAL_HANGS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -428,7 +466,7 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(format!("warm-manifest-v1-hybrid18-106.{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -875,6 +913,54 @@ mod tests {
         }
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
+        }
+    }
+
+    #[test]
+    fn hybrid14_switches_preserve_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in [
+            "LARP_VIEW_CACHE_HOST_KEY",
+            "LARP_DESC_READ_YIELD",
+            "LARP_SKIP_TITLE_CLWB",
+            "LARP_UNLOCK_COPY_OFFLOCK",
+            "LARP_UNLOCK_SKIP_UNCHANGED",
+            "LARP_PIECES_READ_IN_PLACE",
+            "LARP_TRANSIENT_KEEP_ON_STREAM",
+            "LARP_STAND_PREFETCH",
+            "LARP_DESCRIPTOR_COARSE_STRIPES",
+            "LARP_MESH_ARENAS",
+            "LARP_SLAB_1070",
+            "LARP_DSTORAGE_ZLIB_RECLAIM",
+            "LARP_ALIAS_OVERLAP_LIMIT",
+            "LARP_SKIP_SHADOW_MESH",
+            "LARP_SKIP_UNBUILT_RT",
+            "LARP_SKIP_RT_SHADOW_PREP",
+            "LARP_SKIP_DEAD_RT",
+            "LARP_ASYNC_PRESENT",
+            "LARP_GPU_FRAME_MS",
+            "LARP_DEDICATED_PRESENT",
+            "LARP_MESH_STAGE_MASK",
+            "LARP_TRANSIENT_ADAPTIVE",
+            "LARP_MESH_COMPACT_ZERO",
+            "LARP_SUBMIT_COALESCE_SIGNALS",
+            "LARP_SHADOW_TEMPORAL",
+            "LARP_MESHEMU",
+            "LARP_MESH_CORNER",
+            "LARP_PASCAL_HANGS",
+        ] {
+            assert!(RUNTIME_ONLY.contains(&key), "{key}");
+            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))), "{key}");
+            for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
+                assert!(!affects_blobs(OsStr::new(&spelling)), "{spelling}");
+                for value in ["0", "1", "off", "on", ""] {
+                    let mut changed = base.clone();
+                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
+                    assert_eq!(base.identity(), changed.identity(), "{spelling}={value}");
+                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+                }
+            }
         }
     }
 }

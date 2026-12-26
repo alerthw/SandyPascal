@@ -270,7 +270,11 @@ bool near_edge(bool inA_, int2 q, float zP)
     }
     const float2 sc = float2(osz) / float2(rsz);
     const float2 scA = float2(osz) / float2(rszA);
-    const int2 r = clamp(int2(float2(p) / sc), int2(0, 0), int2(rsz) - 1);
+    // Sample motion and depth at the same pixel centre as the colour warp.
+    // At non-integer upscale ratios the corner can select the neighbouring texel.
+    const float2 c = float2(p) + 0.5;
+    const float2 pr = c / sc;
+    const int2 r = clamp(int2(pr), int2(0, 0), int2(rsz) - 1);
     float4 v = lvl[0][r];
     // no motion found at any pyramid level (a band wider than the coarsest cell where the scene enters the frame while
     // turning): B's own motion here
@@ -283,7 +287,7 @@ bool near_edge(bool inA_, int2 q, float zP)
     if (hole && (flags & F_NOCORE) == 0u)
     {
         float2 M = v.xy;
-        const float2 pr = (float2(p) + 0.5) / sc, rlim = float2(rsz);
+        const float2 rlim = float2(rsz);
         for (int it = 0; it < 4 && !offB; ++it)
         {
             const float2 d = (1.0 - t) * M;
@@ -323,7 +327,7 @@ bool near_edge(bool inA_, int2 q, float zP)
         float best_z = -1.0, near_r = 1e30;
         for (int it = 0; it < 5; ++it)
         {
-            const float2 q = ((float2(p) + 0.5) / sc + t * cm) * (sc / scA);
+            const float2 q = (pr + t * cm) * (sc / scA);
             const bool in_ = all(q >= float2(0.0, 0.0)) && all(q < float2(rszA));
             const int2 iq = clamp(int2(q), int2(0, 0), int2(rszA) - 1);
             const float2 am = mA(iq);
@@ -344,7 +348,6 @@ bool near_edge(bool inA_, int2 q, float zP)
         v.xyz = best_z >= 0.0 ? best : near_;
     }
     const float2 m = v.xy * sc;
-    const float2 c = float2(p) + 0.5;
     const float2 qA = c + t * m;
     const float2 qB = c - (1.0 - t) * m;
     const float4 cA = bilinear(frameA, qA);
@@ -372,7 +375,7 @@ bool near_edge(bool inA_, int2 q, float zP)
             softA = 1.0 - saturate((length(mA_land - v.xy) - lim_m) / (0.5 * lim_m));
         }
     }
-    const float dA0 = rzA(int2(float2(p) / scA));
+    const float dA0 = rzA(int2(c / scA));
     bool visB = visB0;
     // the character's outline as a hairline in the sky on both sides on camera turns: one sample lands right beside
     // the character in its frame and carries the soft edge; the other frame has a clean sample: use that one alone

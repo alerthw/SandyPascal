@@ -19,7 +19,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -74,6 +74,7 @@ struct DspJob {
     gains: [f32; 2],
     ticket: u32,
     submitted_at: Instant,
+    lock_us: u64,
 }
 
 #[derive(Default)]
@@ -139,8 +140,11 @@ fn run_worker(q: &DspQueue, worker: usize) {
         "DSP",
         super::placement::audio_mmcss(),
     );
+    let mut next_job = None;
     loop {
-        let job = {
+        let job = if let Some(next) = next_job.take() {
+            next
+        } else {
             let mut guard = q.backlog.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if let Some(job) = guard.claim(worker) {
@@ -150,6 +154,8 @@ fn run_worker(q: &DspQueue, worker: usize) {
             }
         };
         let started = Instant::now();
+        let active = larp_gpu::hybrid16::active();
+        let published;
         // SAFETY: deactivation waits for completion. The title keeps both buffers
         // valid through completion and only one worker owns this stream.
         unsafe {
@@ -168,28 +174,46 @@ fn run_worker(q: &DspQueue, worker: usize) {
             let mut guard = q.backlog.lock().unwrap_or_else(|e| e.into_inner());
             guard.running[worker] = None;
             stream.status.publish(job.ticket);
-            q.done.notify_all();
-            if !guard.jobs.is_empty() {
-                q.ready.notify_one();
+            published = Instant::now();
+            // Reuse the lock we already own. claim() still serializes each stream
+            // and skips jobs owned by the other worker. Never spin or add threads.
+            if active && !guard.jobs.is_empty() {
+                next_job = guard.claim(worker);
             }
+            let wake = !guard.jobs.is_empty();
+            drop(guard);
+            q.done.notify_all();
+            if wake { q.ready.notify_one(); }
         }
         let queue_us = started.duration_since(job.submitted_at).as_micros() as u64;
-        let total_us = job.submitted_at.elapsed().as_micros() as u64;
-        if total_us > 4000 {
-            static LATE_WARNS: AtomicUsize = AtomicUsize::new(0);
-            let n = LATE_WARNS.fetch_add(1, Ordering::Relaxed);
+        let total_us = published.duration_since(job.submitted_at).as_micros() as u64;
+        let run_us = total_us.saturating_sub(queue_us);
+        // Surface real 5.33 ms deadline overruns (rate-limited) instead of going silent.
+        if total_us >= 5334 {
+            static OVER_WARNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = OVER_WARNS.fetch_add(1, Ordering::Relaxed);
             if n < 8 || n % 64 == 0 {
                 tracing::warn!(
                     worker,
                     latency_us = total_us,
                     queue_us,
+                    run_us,
                     count = n + 1,
-                    "dsp: async convolution approached 5.33 ms title deadline"
+                    "dsp: async convolution exceeded 5.33 ms title deadline"
                 );
             }
         }
+        // Report on the frame thread. The 256/48k interval is a proxy, not
+        // evidence that the output device ran out of samples.
+        for (counter, value) in larp_gpu::hybrid16::DSP.iter().zip([
+            1, u64::from(total_us > 4000), u64::from(total_us >= 5334),
+            queue_us, job.lock_us, run_us, u64::from(next_job.is_some()),
+            u64::from(queue_us >= 5334),
+        ]) {
+            if value != 0 { counter.fetch_add(value, Ordering::Relaxed); }
+        }
         if dsp_stats_on() {
-            dsp_stats_record(started.elapsed().as_micros() as u64, queue_us, total_us > 4000, true);
+            dsp_stats_record(run_us, queue_us, total_us > 4000, true);
         }
     }
 }
@@ -533,6 +557,7 @@ pub extern "system" fn XDspSubmitCommand(
                 gains: command.gains,
                 ticket: next,
                 submitted_at,
+                lock_us: submitted_at.elapsed().as_micros() as u64,
             });
         }
         q.ready.notify_one();
@@ -624,6 +649,7 @@ mod tests {
         for (stream, ticket) in [(1, 1), (1, 2), (3, 1), (3, 2)] {
             pending.jobs.push_back(DspJob {
                 stream, input: 0, output: 0, gains: [1.0; 2], ticket, submitted_at: Instant::now(),
+                lock_us: 0,
             });
         }
         let first = pending.claim(0).unwrap();

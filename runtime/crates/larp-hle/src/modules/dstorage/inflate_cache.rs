@@ -95,6 +95,15 @@ fn budget() -> usize {
 }
 
 static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
+static UNDER_PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn under_pressure() -> bool {
+    UNDER_PRESSURE.load(Relaxed)
+}
+
+pub(super) fn set_pressure(low: bool) {
+    UNDER_PRESSURE.store(low, Relaxed);
+}
 
 /// Give back disposable decoded blocks under resource pressure. In-flight
 /// copies own their Arcs. Drop each shard outside its lock, before the next.
@@ -180,7 +189,7 @@ impl Entry<'_> {
 /// handle. A new open always receives a fresh generation, even at the same
 /// path and object address. Memory sources can be overwritten between reads.
 pub(super) fn serve(request: &Request) -> Option<Result<Entry<'_>, HRESULT>> {
-    serve_with_limit(request, budget())
+    serve_with_limit(request, if under_pressure() { 0 } else { budget() })
 }
 
 fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>, HRESULT>> {
@@ -244,10 +253,12 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>,
         data.truncate(n);
 
         let decoded = Arc::new(data);
-        bucket
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, decoded.clone(), limit);
+        if !under_pressure() {
+            bucket
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, decoded.clone(), limit);
+        }
         Ok(Entry::Decoded(decoded))
     })())
 }

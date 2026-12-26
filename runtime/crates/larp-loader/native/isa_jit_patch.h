@@ -975,10 +975,39 @@ inline bool try_avx2_inplace(uint8_t* site, const avx2_emulation::Decoded& d, co
     while (p < d.length && site[p] != 0xC4 && site[p] != 0xC5) ++p;
     if (p >= d.length) return false;
 
-    // 1. 256-bit vpand(DB)/vpandn(DF)/vpor(EB)/vpxor(EF) -> vandps(54)/vandnps(55)/vorps(56)/vxorps(57)
+    // 0. R8 always-zero same-source 256-bit idioms (!mem, L=1, vvvv==rm):
+    //    vpcmpgt{b,w,d,q}, vpsub{b,w,d,q,sb,sw,usb,usw}, vpandn, vpxor ->
+    //    in-place VEX.128 `vpxor xmm(reg), xmm(rm), xmm(rm)` (0-cycle idiom
+    //    zeroing all 256 bits of ymm(reg); keeps R/X/B/vvvv/ModRM identical!).
+    if (!d.mem && d.vex_l == 1 && d.pp == 1 && d.vvvv == d.rm &&
+        ((d.vmap == 1 && (d.op == 0x64 || d.op == 0x65 || d.op == 0x66 ||
+                          d.op == 0xD8 || d.op == 0xD9 || d.op == 0xDF ||
+                          d.op == 0xE8 || d.op == 0xE9 || d.op == 0xEF ||
+                          d.op == 0xF8 || d.op == 0xF9 || d.op == 0xFA || d.op == 0xFB)) ||
+         (d.vmap == 2 && d.op == 0x37 && site[p] == 0xC4))) {
+        if (apply_change) {
+            if (site[p] == 0xC5) {
+                site[p + 1] = uint8_t((site[p + 1] & ~0x07u) | 0x01u);  // L=0, pp=1
+                site[p + 2] = 0xEF;                                      // vpxor
+            } else {
+                site[p + 1] = uint8_t((site[p + 1] & 0xE0u) | 0x01u);   // preserve RXB, mmmmm=1 (0F)
+                site[p + 2] = uint8_t((site[p + 2] & ~0x87u) | 0x01u);  // W=0, L=0, pp=1
+                site[p + 3] = 0xEF;                                      // vpxor
+            }
+        }
+        return true;
+    }
+
+    // 1. 256-bit vpand(DB)/vpandn(DF)/vpor(EB)/vpxor(EF) -> vandps(54)/vandnps(55)/vorps(56)/vxorps(57),
+    //    plus R8 vpunpckldq(62)/vpunpckhdq(6A) -> vunpcklps(14)/vunpckhps(15) (exact lane bit patterns).
     if (d.vmap == 1 && d.pp == 1 && d.vex_l == 1 &&
-        (d.op == 0xDB || d.op == 0xDF || d.op == 0xEB || d.op == 0xEF)) {
-        const uint8_t new_op = d.op == 0xDB ? 0x54 : d.op == 0xDF ? 0x55 : d.op == 0xEB ? 0x56 : 0x57;
+        (d.op == 0xDB || d.op == 0xDF || d.op == 0xEB || d.op == 0xEF || d.op == 0x62 || d.op == 0x6A)) {
+        const uint8_t new_op = d.op == 0xDB ? 0x54
+                             : d.op == 0xDF ? 0x55
+                             : d.op == 0xEB ? 0x56
+                             : d.op == 0xEF ? 0x57
+                             : d.op == 0x62 ? 0x14
+                                            : 0x15;
         if (apply_change) {
             if (site[p] == 0xC5) {
                 site[p + 1] = uint8_t(site[p + 1] & ~3u);  // pp = 0
@@ -987,6 +1016,42 @@ inline bool try_avx2_inplace(uint8_t* site, const avx2_emulation::Decoded& d, co
                 site[p + 2] = uint8_t(site[p + 2] & ~0x83u);  // vex_w = 0, pp = 0
                 site[p + 3] = new_op;
             }
+        }
+        return true;
+    }
+
+    // 1b. R8 256-bit vpunpcklqdq(6C)/vpunpckhqdq(6D) -> vunpcklpd(14)/vunpckhpd(15) (pp=1 stays 1).
+    if (d.vmap == 1 && d.pp == 1 && d.vex_l == 1 && (d.op == 0x6C || d.op == 0x6D)) {
+        const uint8_t new_op = (d.op == 0x6C) ? 0x14 : 0x15;
+        if (apply_change) {
+            if (site[p] == 0xC5) {
+                site[p + 2] = new_op;
+            } else {
+                site[p + 2] = uint8_t(site[p + 2] & ~0x80u);  // clear VEX.W
+                site[p + 3] = new_op;
+            }
+        }
+        return true;
+    }
+
+    // 1c. R8 3-byte VEX vpshufd ymm, ymm/m256, imm8 (0xC4, vmap=1, pp=1, L=1, op=0x70) ->
+    //     vpermilps ymm, ymm/m256, imm8 (0xC4, vmap=3, W=0, pp=1, L=1, op=0x04).
+    if (site[p] == 0xC4 && d.vmap == 1 && d.pp == 1 && d.vex_l == 1 && d.op == 0x70 && d.vvvv == 0) {
+        if (apply_change) {
+            site[p + 1] = uint8_t((site[p + 1] & 0xE0u) | 0x03u);  // preserve RXB, mmmmm=3 (0F3A)
+            site[p + 2] = uint8_t(site[p + 2] & ~0x80u);           // W=0, keep vvvv=1111, L=1, pp=1
+            site[p + 3] = 0x04;                                    // vpermilps
+        }
+        return true;
+    }
+
+    // 1d. R8 vpbroadcastq xmm, xmm/m64 (0xC4, vmap=2, W=0, pp=1, L=0, op=0x59) ->
+    //     vmovddup xmm, xmm/m64 (0xC4, vmap=1, W=0, pp=3, L=0, op=0x12).
+    if (site[p] == 0xC4 && d.vmap == 2 && d.vex_w == 0 && d.pp == 1 && d.vex_l == 0 && d.op == 0x59 && d.vvvv == 0) {
+        if (apply_change) {
+            site[p + 1] = uint8_t((site[p + 1] & 0xE0u) | 0x01u);  // preserve RXB, mmmmm=1 (0F)
+            site[p + 2] = uint8_t((site[p + 2] & ~0x03u) | 0x03u); // pp=3 (F2)
+            site[p + 3] = 0x12;                                    // vmovddup
         }
         return true;
     }
@@ -1036,6 +1101,8 @@ inline bool can_avx2_zero_scratch(const uint8_t* p, const avx2_emulation::Decode
     if (d.vmap == 2 && !d.mem && (d.op == 0x18 || d.op == 0x58 || d.op == 0x19 || d.op == 0x59 || d.op == 0x79))
         return true;
     if (d.vmap == 2 && d.mem && d.op == 0x59 && d.vex_l == 0) return true;
+    // R8: 2-byte VEX vpshufd ymm -> single-instruction vpermilps ymm (zero scratch).
+    if (d.vmap == 1 && d.pp == 1 && d.vex_l == 1 && d.op == 0x70 && d.vvvv == 0) return true;
     if (!d.mem && d.vex_l == 1 && d.vvvv == d.rm &&
         ((d.vmap == 1 && d.pp == 1 && (d.op == 0x74 || d.op == 0x75 || d.op == 0x76)) ||
          (d.vmap == 2 && d.pp == 1 && d.op == 0x29)))
@@ -1459,6 +1526,20 @@ inline bool emit_avx2_fma_body(std::vector<uint8_t>& o, const avx2_emulation::De
         emit_vex_rri(o, 1, 0, 0, 3, 0x70, d.reg, 0, d.rm, 0x00);
         emit_vex_rri(o, 1, 0, 0, 1, 0x70, d.reg, 0, d.reg, 0x00);
         if (d.vex_l == 1) emit_vinsertf128_hi(o, d.reg, d.reg, d.reg);
+        return true;
+    }
+    // R8: 2-byte VEX vpshufd ymm, ymm/m256, imm8 -> single AVX1 vpermilps ymm, ymm/m256, imm8 (0 scratch!).
+    if (d.vmap == 1 && d.pp == 1 && d.vex_l == 1 && d.op == 0x70 && d.vvvv == 0) {
+        if (!d.mem) {
+            emit_vex_rri(o, 3, 0, 1, 1, 0x04, d.reg, 0, d.rm, d.imm);
+            return true;
+        }
+        const uint8_t idx_r = d.index >= 0 ? uint8_t(d.index) : 0u;
+        const uint8_t base_r = d.base >= 0 ? uint8_t(d.base) : 0u;
+        emit_vex3(o, 3, d.reg, idx_r, base_r, 0, 0, 1, 1, 0x04);
+        if (!emit_mem_modrm(o, d.reg & 7, d.base, d.index, d.scale, d.disp, 0, orig_next_va, stub_base_va, 1))
+            return false;
+        emit_u8(o, d.imm);
         return true;
     }
 

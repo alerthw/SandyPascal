@@ -5,6 +5,7 @@
 use larp_game::settings::{Page, SETTINGS, Setting, When};
 
 pub(super) struct File {
+    bom: bool,
     lines: Vec<String>,
 }
 
@@ -38,7 +39,8 @@ pub(super) fn section(page: Page) -> &'static str {
 impl File {
     pub(super) fn parse(text: &str) -> File {
         File {
-            lines: text.lines().map(str::to_owned).collect(),
+            bom: text.starts_with('\u{feff}'),
+            lines: text.strip_prefix('\u{feff}').unwrap_or(text).lines().map(str::to_owned).collect(),
         }
     }
 
@@ -100,6 +102,9 @@ impl File {
 
     pub(super) fn text(&self) -> String {
         let mut text = self.lines.join("\n");
+        if self.bom {
+            text.insert(0, '\u{feff}');
+        }
         text.push('\n');
         text
     }
@@ -177,4 +182,17 @@ pub(super) fn default_text() -> String {
         }
     }
     out
+}
+
+#[test]
+fn utf8_bom_round_trips_through_menu_edits() {
+    for prefix in ["", "\u{feff}"] {
+        for header in ["; user\n[picture]\n", "[picture]\n", ""] {
+            let mut file = File::parse(&format!("{prefix}{header}draw_scale = 30%\n"));
+            assert_eq!(file.strays().count(), 0);
+            assert_eq!(file.entries().next().unwrap().key, "draw_scale");
+            file.set("draw_scale", "40%", Page::Picture);
+            assert_eq!(file.text(), format!("{prefix}{header}draw_scale = 40%\n"));
+        }
+    }
 }
