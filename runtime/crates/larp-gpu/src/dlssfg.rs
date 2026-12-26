@@ -1653,6 +1653,28 @@ pub(crate) fn present(
     format: DXGI_FORMAT,
     plain: bool,
 ) -> bool {
+    let presented = present_inner(host, swap_chain, shown, over, size, window, format, plain);
+    if !presented {
+        // Hybrid 34.2: `pacer()` releases `PRESENTING` before `SwapChain::Present`,
+        // holding only `SWAPCHAIN_PRESENT_LOCK`. Wait for any in-flight `pacer()`
+        // `Present()` to finish before handing `swap_chain` back to `host.rs`
+        // (which immediately calls `GetCurrentBackBufferIndex` + `Present`).
+        let _sc_lock = held(&SWAPCHAIN_PRESENT_LOCK);
+    }
+    presented
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_inner(
+    host: &Host,
+    swap_chain: &IDXGISwapChain3,
+    shown: &crate::resource::HostTexture,
+    over: &[Over],
+    size: [u32; 2],
+    window: [u32; 2],
+    format: DXGI_FORMAT,
+    plain: bool,
+) -> bool {
     if crate::xefg::presents() {
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
         return false;
@@ -1673,6 +1695,8 @@ pub(crate) fn present(
                 drop_finished(&mut presenting);
             }
         }
+        let _sc_lock = held(&SWAPCHAIN_PRESENT_LOCK);
+        drop(_sc_lock);
         return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
     }
     // FSR, shown by the layer; Streamline's goes off first.
@@ -2460,6 +2484,9 @@ pub(crate) fn before_resize() {
             p.wait();
         }
     }
+    // Hybrid 34.2: serialize against any in-flight `pacer()` `SwapChain::Present`
+    // in strict `SWAPCHAIN_PRESENT_LOCK -> PRESENTING` order before `ResizeBuffers`.
+    let _sc_lock = held(&SWAPCHAIN_PRESENT_LOCK);
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
@@ -2833,4 +2860,21 @@ fn mvfg_gpu_offset_eliminates_sawtooth_and_bounds_deadline() {
     // Before first timestamp sample arrives, sensible per-multiplier defaults apply.
     assert_eq!(mvfg_gpu_offset(0, 2, step), Duration::from_millis(12));
     assert_eq!(mvfg_gpu_offset(0, 1, Duration::from_millis(30)), Duration::from_millis(7));
+}
+
+#[test]
+fn swapchain_present_lock_drains_inflight_pacer_before_handback() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let done = Arc::new(AtomicBool::new(false));
+    let guard = held(&SWAPCHAIN_PRESENT_LOCK);
+    let done_bg = done.clone();
+    let t = std::thread::spawn(move || {
+        let _sc = held(&SWAPCHAIN_PRESENT_LOCK);
+        done_bg.store(true, Ordering::Release);
+    });
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(!done.load(Ordering::Acquire));
+    drop(guard);
+    t.join().unwrap();
+    assert!(done.load(Ordering::Acquire));
 }
