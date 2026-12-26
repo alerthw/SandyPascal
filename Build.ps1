@@ -30,7 +30,7 @@ foreach($dir in 'launcher','runtime'){
  if($LASTEXITCODE){throw 'Launcher tests failed'}
  cargo build @options
  }else{
- $env:VODKA_BUILD_ID = 'SandyPascal-1.0.7-Hybrid32-Universal'
+ $env:VODKA_BUILD_ID = 'SandyPascal-1.0.7-Hybrid32.1-Universal'
  $env:RUSTFLAGS = '-C target-cpu=sandybridge'
  cargo build @options -p larp --bin vodka
  }

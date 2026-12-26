@@ -920,12 +920,7 @@ impl Recording {
                 // Allocate the backing D3D12 list outside `self.inner` so the title
                 // thread never stalls pushing chunks while a new host list is created.
                 let b = back_list(self.kind) as usize;
-                let mut inner = held(&self.inner);
-                if inner.back == 0 {
-                    inner.back = b;
-                    self.back_ptr.store(b, Release);
-                }
-                back = inner.back as This;
+                back = self.install_back(b);
             }
             if wake_done {
                 self.moved.notify_all();
@@ -1097,18 +1092,27 @@ impl Drop for Recording {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
-            const BACKS_MOST: usize = 256;
-            let keep = {
-                let mut backs = held(&BACKS);
-                (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
-            };
-            if !keep {
-                // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
-                unsafe { drop(Box::from_raw(inner.back as *mut List)) };
-            }
+            recycle_back_list(inner.back);
         }
         let refs = inner.refs.drain(..);
         release_refs(refs);
+    }
+}
+
+/// Returns an unused or completed backing `List` to `BACKS`, or drops it when
+/// the pool is full. Never leaks the `Box::into_raw` allocation.
+fn recycle_back_list(back: usize) {
+    if back == 0 {
+        return;
+    }
+    const BACKS_MOST: usize = 256;
+    let keep = {
+        let mut backs = held(&BACKS);
+        (backs.len() < BACKS_MOST).then(|| backs.push(back)).is_some()
+    };
+    if !keep {
+        // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
+        unsafe { drop(Box::from_raw(back as *mut List)) };
     }
 }
 
@@ -1755,6 +1759,27 @@ fn ahead_frame() {
 }
 
 impl Recording {
+    /// Installs a freshly obtained backing `List` if none is installed yet;
+    /// otherwise returns/drops the redundant allocation so concurrent callers
+    /// (e.g. a translator racing `reserve_back`) can never leak a `Box<List>`.
+    fn install_back(&self, candidate: usize) -> This {
+        let mut discarded = 0usize;
+        let active = {
+            let mut inner = held(&self.inner);
+            if inner.back == 0 {
+                inner.back = candidate;
+                self.back_ptr.store(candidate, Release);
+            } else {
+                discarded = candidate;
+            }
+            inner.back as This
+        };
+        if discarded != 0 {
+            recycle_back_list(discarded);
+        }
+        active
+    }
+
     /// A pipeline recorded outside the stream has its input indexed by this
     /// object's address. Reserve that identity before notifying framegen on
     /// the title thread. Only the translator may read its contents until done.
@@ -2015,24 +2040,31 @@ pub(crate) fn defer_submission(lists: &[This]) -> Option<AheadRecordings> {
             }
         }
     }
+    // With `LARP_ASYNC_PRESENT=1`, `dlssfg::submitted` runs strictly in FIFO order
+    // on `larp-submit-ahead` inside `Ahead::run()` after `batch.detach()` has
+    // already finished translation, so the title thread skips `reserve_back()`
+    // completely. When `LARP_ASYNC_PRESENT=0`, reserve backs BEFORE waking workers
+    // so translators reuse the reserved `inner.back` instead of racing on it.
+    let async_present = crate::submitahead::async_present_on();
+    let backs = if !async_present {
+        batch
+            .0
+            .iter()
+            .filter(|r| !r.carried.load(Acquire))
+            .map(|r| r.reserve_back())
+            .collect()
+    } else {
+        Vec::new()
+    };
     if woke {
         WORK.notify_all();
     }
-    let backs: Vec<_> = batch
-        .0
-        .iter()
-        .filter(|r| !r.carried.load(Acquire))
-        .map(|r| r.reserve_back())
-        .collect();
     for &l in lists {
         // Reset/Release may drop the front immediately after Execute returns.
         // Mark it submitted so leave() cannot abandon its sealed stream.
         front(l).submitted = true;
     }
-    // With `LARP_ASYNC_PRESENT=1`, `dlssfg::submitted` runs strictly in FIFO order
-    // on `larp-submit-ahead` inside `Ahead::run()` so frame N+1 never overwrites
-    // frame N's `SUBMITTED` upscaler inputs before frame N's `Work::Present` reads them.
-    if !crate::submitahead::async_present_on() {
+    if !async_present {
         crate::dlssfg::submitted(&backs);
     }
     AHEAD_CALLS.fetch_add(1, Relaxed);
@@ -3546,4 +3578,44 @@ fn hybrid18_overwrite_has_no_intervening_observer() {
     }
     assert!(!scalar_overwritten(op, &w, &n[..3]));
     assert!(!scalar_overwritten(Plain::COMPUTE_CONSTANT as u64, &w, &n));
+}
+
+#[test]
+fn install_back_recycles_duplicate_instead_of_leaking() {
+    let rec = Recording::new(0);
+    let first = back_list(0) as usize;
+    let duplicate = back_list(0) as usize;
+    assert_ne!(first, duplicate);
+
+    // First installation wins.
+    assert_eq!(rec.install_back(first) as usize, first);
+    assert_eq!(rec.back() as usize, first);
+
+    // Concurrent/duplicate installation returns the winning pointer and returns
+    // `duplicate` to `BACKS` (or drops it when `BACKS` is full) instead of leaking.
+    let backs_before = held(&BACKS).len();
+    assert_eq!(rec.install_back(duplicate) as usize, first);
+    {
+        let mut backs = held(&BACKS);
+        if backs_before < 256 {
+            assert_eq!(backs.len(), backs_before + 1);
+            assert_eq!(backs.pop(), Some(duplicate));
+            // Drop the popped dummy `List` cleanly so test leaves `BACKS` untouched.
+            drop(backs);
+            // SAFETY: `duplicate` was created by `back_list(0)` and is exclusively owned here.
+            unsafe { drop(Box::from_raw(duplicate as *mut List)) };
+        }
+    }
+    // Mark closed so `Recording::drop` returns `first` without touching host D3D12.
+    held(&rec.inner).closed = true;
+    drop(rec);
+    // Clean up `first` if `Recording::drop` pushed it into `BACKS`.
+    let maybe_first = {
+        let mut backs = held(&BACKS);
+        backs.iter().position(|&p| p == first).map(|i| backs.swap_remove(i))
+    };
+    if let Some(p) = maybe_first {
+        // SAFETY: `first` was created by `back_list(0)` and removed exclusively from `BACKS`.
+        unsafe { drop(Box::from_raw(p as *mut List)) };
+    }
 }
