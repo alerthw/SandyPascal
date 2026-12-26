@@ -66,10 +66,12 @@ fn exercise(
     };
     // A request may have arrived during setup. Close even an empty list.
     if eligible(pending) {
-        let start = Instant::now();
-        // SAFETY: an open direct list and a live PSO of its device.
-        unsafe { scratch.list.SetPipelineState(&p.pso) };
-        *elapsed = Some(start.elapsed());
+        *elapsed = Some(p.first_bind.run(p.pso.as_raw() as usize, &p.name, || {
+            let start = Instant::now();
+            // SAFETY: an open direct list and a live PSO of its device.
+            unsafe { scratch.list.SetPipelineState(&p.pso) };
+            start.elapsed()
+        }));
     }
     // SAFETY: exactly one close per open. SetPipelineState returns void,
     // so count a successful warm only if Close also succeeded.

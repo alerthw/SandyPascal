@@ -152,6 +152,22 @@ fn headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
     }
 }
 
+/// Known world pipelines (`TIER_DRAWN`, from `drawn-pipelines.txt`, bake, or
+/// cull) must not abort startup preloading on transient physical RAM dips when
+/// Windows still has plenty of virtual commit headroom; otherwise `unless_on_disk`
+/// skips thousands of cached PSOs and forces 60–360 ms in-world stalls (especially
+/// under MeshEmu) on every launch.
+fn headroom_allows_preload_tier(headroom: Option<(u64, u64)>, tier: u8, floor: u64) -> bool {
+    if tier == TIER_DRAWN {
+        match headroom {
+            Some((commit, _phys)) => commit >= floor,
+            None => true,
+        }
+    } else {
+        headroom_allows_preload(headroom, floor)
+    }
+}
+
 // Tequila's optional broader retention, with the same physical and commit
 // safeguards as normal preloading. Quad variants are substantially more
 // expensive, so only the explicit "all" mode includes them.
@@ -205,7 +221,7 @@ fn preload_allowed_for(tier: u8) -> bool {
     const SAMPLE_STRIDE: u64 = 32;
     if PRELOAD_RAM_CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
         let headroom = avail_memory_headroom();
-        if !headroom_allows_preload(headroom, floor) {
+        if !headroom_allows_preload_tier(headroom, tier, floor) {
             if !exhausted.swap(true, Ordering::Relaxed) {
                 let (commit_mb, phys_mb) = headroom.map_or((0, 0), |(c, p)| (c >> 20, p >> 20));
                 tracing::info!(
@@ -1972,9 +1988,10 @@ const COMMIT_LOW_BYTES: u64 = 2 << 30;
 /// compiler.
 const CRITICAL_COMMIT_BYTES: u64 = 1 << 30;
 /// Critical physical RAM headroom under which even extra workers pause, leaving
-/// only 1 single compiler active (prevents 16 GB RAM pagefile thrashing without
-/// throttling startup to 1 thread when > 768 MiB RAM & healthy commit remain).
-const CRITICAL_PHYS_BYTES: u64 = 768 << 20;
+/// only 1 single compiler active (prevents severe pagefile thrashing without
+/// stalling startup preload on 16 GB PCs when background apps occupy RAM while
+/// virtual commit headroom is healthy).
+const CRITICAL_PHYS_BYTES: u64 = 256 << 20;
 /// The workers that keep compiling while memory headroom is low.
 const THROTTLED_WORKERS: usize = 3;
 
@@ -2013,7 +2030,7 @@ pub(crate) fn effective_compile_slots(max_threads: usize, commit_headroom: Optio
 /// deadlocking popped jobs.
 pub(super) fn wait_for_commit_headroom(worker: usize, active: impl Fn() -> bool) {
     const RESUME_BYTES: u64 = 2560 << 20;
-    const CRITICAL_RESUME_PHYS_BYTES: u64 = 1280 << 20;
+    const CRITICAL_RESUME_PHYS_BYTES: u64 = 512 << 20;
 
     static CHECKS: AtomicU64 = AtomicU64::new(0);
     static THROTTLED: AtomicBool = AtomicBool::new(false);
@@ -2503,11 +2520,27 @@ mod tests {
         assert!(preload_floor_for(PreloadNoDepthMode::Drawn, TIER_DRAWN).is_some());
         assert_eq!(preload_floor_for(PreloadNoDepthMode::Off, TIER_DRAWN), None);
 
-        // RAM headroom check enforces both commit and physical free RAM floors.
+        // RAM headroom check enforces both commit and physical free RAM floors for unseen tiers,
+        // while TIER_DRAWN checks commit headroom alone so transient physical dips never abort preload.
         assert!(headroom_allows_preload(Some((8 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+        assert!(headroom_allows_preload_tier(
+            Some((15 * GIB, 512 << 20)),
+            TIER_DRAWN,
+            PRELOAD_DRAWN_FLOOR_BYTES
+        ));
+        assert!(!headroom_allows_preload_tier(
+            Some((512 << 20, 8 * GIB)),
+            TIER_DRAWN,
+            PRELOAD_DRAWN_FLOOR_BYTES
+        ));
+        assert!(!headroom_allows_preload_tier(
+            Some((15 * GIB, 512 << 20)),
+            TIER_NO_DEPTH_SHADOW,
+            PRELOAD_UNSEEN_FLOOR_BYTES
+        ));
     }
 
     #[test]

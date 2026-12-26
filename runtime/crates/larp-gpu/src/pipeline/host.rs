@@ -786,6 +786,113 @@ impl Stage {
     }
 }
 
+/// Serializes the first `SetPipelineState` call per PSO (or per shared shader
+/// on NVIDIA to prevent `nvwgf2umx.dll` RTX 5060/50xx races without a global
+/// 100ms stall). Every subsequent bind takes a single acquire load with no lock.
+/// `LARP_PSO_FIRST_BIND_LOCK=0` disables it, `pso` locks per PSO, `all` takes
+/// one global turn.
+#[derive(Default)]
+pub(crate) struct FirstBind(std::sync::atomic::AtomicBool);
+
+const FIRST_BIND_STRIPES: usize = 256;
+static FIRST_BIND_LOCKS: [std::sync::Mutex<()>; FIRST_BIND_STRIPES] =
+    [const { std::sync::Mutex::new(()) }; FIRST_BIND_STRIPES];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstBindLock {
+    Off,
+    PerPso,
+    Shaders,
+    OneTurn,
+}
+
+impl FirstBindLock {
+    fn stripes(self, key: usize, shaders: &str) -> Vec<usize> {
+        match self {
+            Self::Off => Vec::new(),
+            Self::PerPso => vec![first_bind_stripe(key)],
+            Self::OneTurn => vec![0],
+            Self::Shaders => {
+                let mut stripes: Vec<usize> = shaders
+                    .split(|c: char| !c.is_ascii_hexdigit())
+                    .filter(|hash| hash.len() == 16)
+                    .filter_map(|hash| u64::from_str_radix(hash, 16).ok())
+                    .map(|hash| first_bind_stripe(hash as usize))
+                    .collect();
+                if stripes.is_empty() {
+                    stripes.push(first_bind_stripe(key));
+                }
+                stripes.sort_unstable();
+                stripes.dedup();
+                stripes
+            }
+        }
+    }
+}
+
+fn first_bind_lock() -> FirstBindLock {
+    static LOCK: OnceLock<FirstBindLock> = OnceLock::new();
+    *LOCK.get_or_init(|| {
+        parse_first_bind_lock(
+            std::env::var("LARP_PSO_FIRST_BIND_LOCK").ok().as_deref(),
+            crate::host::is_nvidia(),
+        )
+    })
+}
+
+fn parse_first_bind_lock(raw: Option<&str>, nvidia: bool) -> FirstBindLock {
+    let raw = raw.map_or("", str::trim);
+    if ["0", "off", "false", "no"].iter().any(|off| raw.eq_ignore_ascii_case(off)) {
+        FirstBindLock::Off
+    } else if raw.eq_ignore_ascii_case("all") {
+        FirstBindLock::OneTurn
+    } else if nvidia && !raw.eq_ignore_ascii_case("pso") {
+        FirstBindLock::Shaders
+    } else {
+        FirstBindLock::PerPso
+    }
+}
+
+fn first_bind_stripe(key: usize) -> usize {
+    let mixed = (key as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> 56) as usize & (FIRST_BIND_STRIPES - 1)
+}
+
+impl FirstBind {
+    pub(crate) fn run<R>(&self, key: usize, shaders: &str, bind: impl FnOnce() -> R) -> R {
+        self.run_with(first_bind_lock, key, shaders, bind)
+    }
+
+    #[inline]
+    fn run_with<R>(
+        &self,
+        lock: impl FnOnce() -> FirstBindLock,
+        key: usize,
+        shaders: &str,
+        bind: impl FnOnce() -> R,
+    ) -> R {
+        if self.0.load(std::sync::atomic::Ordering::Acquire) {
+            return bind();
+        }
+        match lock() {
+            FirstBindLock::Off => bind(),
+            lock => self.run_locked(&lock.stripes(key, shaders), bind),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_locked<R>(&self, stripes: &[usize], bind: impl FnOnce() -> R) -> R {
+        let _held: Vec<_> = stripes
+            .iter()
+            .map(|&s| FIRST_BIND_LOCKS[s].lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        let result = bind();
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+        result
+    }
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -844,6 +951,7 @@ pub(crate) struct HostPipeline {
     /// (`0` = not yet queried or still awaiting `meshemu` late-build). Once non-zero,
     /// eliminates cross-DLL FFI + internal C++ mutex per indirect mesh draw.
     pub(crate) corner_vertices: std::sync::atomic::AtomicU32,
+    pub(crate) first_bind: FirstBind,
 }
 
 pub(super) fn precompute_stage_masks(stages: &[Stage]) -> (u64, u64) {
@@ -1405,6 +1513,7 @@ impl HostPipeline {
                 used_root_mask,
                 used_table_mask,
                 corner_vertices: std::sync::atomic::AtomicU32::new(0),
+                first_bind: FirstBind::default(),
             });
         }
         let Some(g) = g else {
@@ -1497,6 +1606,7 @@ impl HostPipeline {
                 used_root_mask,
                 used_table_mask,
                 corner_vertices: std::sync::atomic::AtomicU32::new(0),
+                first_bind: FirstBind::default(),
             });
         }
 
@@ -1696,6 +1806,7 @@ impl HostPipeline {
             used_root_mask,
             used_table_mask,
             corner_vertices: std::sync::atomic::AtomicU32::new(0),
+            first_bind: FirstBind::default(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -2484,5 +2595,25 @@ mod tests {
         let after_null_layout = state.describe().to_owned();
         assert_ne!(after_null_layout, after_unknown);
         assert_eq!(after_null_layout, state.describe_legacy());
+    }
+
+    #[test]
+    fn first_bind_lock_policy_and_shared_shader_stripes() {
+        use FirstBindLock::*;
+        for raw in [None, Some(""), Some("1"), Some("on"), Some(" yes ")] {
+            assert_eq!(parse_first_bind_lock(raw, true), Shaders);
+            assert_eq!(parse_first_bind_lock(raw, false), PerPso);
+        }
+        assert_eq!(parse_first_bind_lock(Some(" PSO "), true), PerPso);
+        assert_eq!(parse_first_bind_lock(Some("All"), true), OneTurn);
+        for raw in [Some("0"), Some("off"), Some("FALSE"), Some("No")] {
+            assert_eq!(parse_first_bind_lock(raw, true), Off);
+            assert_eq!(parse_first_bind_lock(raw, false), Off);
+        }
+        let both = Shaders.stripes(0x7ff0_1234_5670, "[vertex 7affbd5bbaa830f3, pixel 7c649c422f6208e4]");
+        assert_eq!(both.len(), 2);
+        assert!(both.is_sorted());
+        assert!(Shaders.stripes(0x7ff0_1234_5670, "[vertex 9d0d11bffca13720, pixel 7c649c422f6208e4]").iter().any(|s| both.contains(s)));
+        assert_eq!(Shaders.stripes(0x7ff0_1234_5670, "no hash"), [first_bind_stripe(0x7ff0_1234_5670)]);
     }
 }

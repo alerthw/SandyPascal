@@ -1994,6 +1994,7 @@ fn create() -> windows::core::Result<Host> {
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x10de);
+        HOST_IS_NVIDIA.store(nvidia, Ordering::Relaxed);
         larp_shader::emit::set_host_nvidia(nvidia);
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
@@ -6396,9 +6397,39 @@ pub(crate) fn settle_now(why: usize) {
     host.settle(&mut submitted, why);
 }
 
+static HOST_IS_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn is_nvidia() -> bool {
+    HOST_IS_NVIDIA.load(Ordering::Relaxed)
+}
+
 /// [`settle_now`] for a fence the title blocks on.
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
+}
+
+/// [`settle_now`] for a synchronous host operation (present, resize, pause).
+pub(crate) fn settle_for_sync() {
+    settle_now(WHY_SYNC);
+}
+
+/// RAII guard balancing a successful read-back `Map` so `Unmap` still runs if
+/// copying out of the mapped buffer unwinds.
+#[must_use = "the mapping must stay live until the copy has finished"]
+struct ReadbackMapping<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> ReadbackMapping<F> {
+    fn new(unmap: F) -> Self {
+        Self(Some(unmap))
+    }
+}
+
+impl<F: FnOnce()> Drop for ReadbackMapping<F> {
+    fn drop(&mut self) {
+        if let Some(unmap) = self.0.take() {
+            unmap();
+        }
+    }
 }
 
 /// Since the last frame-rate line, with [`late`]: the most host lists
@@ -7209,9 +7240,8 @@ struct PreludeSends {
     /// once right before `ExecuteCommandLists` or before any externally-closed
     /// list is pushed.
     active: Option<(Small, u64, Vec<std::sync::Arc<crate::shadow::Shadow>>)>,
-    /// Loaded mip handles whose upload was deferred in `lists`; notified via
-    /// `crate::mips::sent` immediately after `ExecuteCommandLists`.
-    mips_sent: Vec<u64>,
+    /// At least one mip `Shows` awaits publication after `ExecuteCommandLists`.
+    mips_pending: bool,
     heap_scatter: Option<&'static HeapScatter>,
 }
 
@@ -7350,8 +7380,7 @@ impl PreludeSends {
         if let Some(scatter) = self.heap_scatter.take() {
             scatter.signal(host);
         }
-        crate::mips::sent(&self.mips_sent);
-        self.mips_sent.clear();
+        crate::mips::sent(std::mem::take(&mut self.mips_pending));
     }
 
     fn prepend_into(&mut self, target: &mut Vec<Option<ID3D12CommandList>>, ends: &mut [usize]) {
@@ -8968,12 +8997,13 @@ impl Host {
         }
         crate::texevents::handles_sent(&shows);
         let handles: Vec<u64> = shows.iter().map(|(handle, _)| *handle).collect();
+        let has_shows = !handles.is_empty();
         // Publish the card reads only after ExecuteCommandLists, including
         // when this prelude is coalesced with a later graphics submission.
         if let Some(batch) = coalesce.as_deref_mut() {
-            batch.mips_sent.extend_from_slice(&handles);
+            batch.mips_pending |= has_shows;
         } else {
-            crate::mips::sent(&handles);
+            crate::mips::sent(has_shows);
         }
         if !use_unified {
             let (lease, list) = owned_small.expect("standalone small list");
@@ -9843,16 +9873,22 @@ impl Host {
         }
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: 0, End: total as usize };
-        let written = D3D12_RANGE::default();
-        // SAFETY: a read-back buffer of `total` bytes the card has written
-        // and finished with; mapped for reading, copied, unmapped with
-        // nothing written.
-        unsafe {
-            buffer.Map(0, Some(&raw const read), Some(&mut data)).ok()?;
-            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), total as usize).to_vec();
-            buffer.Unmap(0, Some(&raw const written));
-            Some(bytes)
-        }
+        // SAFETY: `buffer` is a completed read-back buffer of `total` bytes
+        // mapped for reading only.
+        unsafe { buffer.Map(0, Some(&raw const read), Some(&mut data)) }.ok()?;
+        let mapping = ReadbackMapping::new(|| {
+            let written = D3D12_RANGE::default();
+            // SAFETY: this guard is created only after Map succeeds and drops
+            // before the borrowed `buffer`, balancing that Map.
+            unsafe {
+                buffer.Unmap(0, Some(&raw const written));
+            }
+        });
+        // SAFETY: `buffer` stays mapped until `mapping` drops below and holds
+        // `total` bytes written by the completed GPU copy.
+        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), total as usize) }.to_vec();
+        drop(mapping);
+        Some(bytes)
     }
 
     /// [`late`], on the thread that lands flights: for the plans of the

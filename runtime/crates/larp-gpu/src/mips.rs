@@ -662,6 +662,8 @@ struct Slot {
 
 #[derive(Default)]
 pub(crate) struct Mips {
+    /// Reusable buffer between unlocking OPS and updating records.
+    submitted: Vec<u64>,
     slots: Vec<Slot>,
     free: VecDeque<u32>,
     /// By the address of their bytes.
@@ -3137,18 +3139,25 @@ fn drain_sent(m: &mut Mips) {
     if start == end {
         return;
     }
-    let ready = {
+    {
         let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
         let n = q.loaded.partition_point(|&(serial, _)| serial <= end);
-        q.loaded.drain(..n).collect::<Vec<_>>()
-    };
-    for (_, handle) in ready {
+        m.submitted.extend(q.loaded.drain(..n).map(|(_, handle)| handle));
+    }
+    let mut i = 0;
+    while i < m.submitted.len() {
+        let handle = m.submitted[i];
+        i += 1;
         if let Ok(r) = record(m, handle)
             && let Some(l) = r.loaded.as_mut()
         {
             l.unsent = None;
             l.sent = true;
         }
+    }
+    m.submitted.clear();
+    if m.submitted.capacity() > 1024 {
+        m.submitted.shrink_to(256);
     }
     APPLIED.store(end, Relaxed);
 }
@@ -3165,8 +3174,8 @@ fn try_drain_sent() -> bool {
 
 /// Publish only after ExecuteCommandLists without blocking `Host::submit`
 /// behind background mip loads holding `MIPS` (VODKA `c4a948a8`).
-pub(crate) fn sent(handles: &[u64]) {
-    if handles.is_empty() {
+pub(crate) fn sent(has_shows: bool) {
+    if !has_shows {
         return;
     }
     let end = TAKEN.load(Relaxed);

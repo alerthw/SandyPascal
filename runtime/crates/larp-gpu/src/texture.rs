@@ -637,6 +637,16 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
 /// answer is none without a look at the pages between (two queries).
 /// (Every build: `LARP_FILLED_LEVELS`, `crate::texevents`.)
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
+    sample_blocks(at, len, false)
+}
+
+/// Whether all the texture's 64 KiB blocks sampled as present. As with
+/// mapped_bytes, this is a streaming estimate, never permission to read.
+pub(crate) fn blocks_present(at: *const u8, len: usize) -> bool {
+    sample_blocks(at, len, true) == len as u64
+}
+
+fn sample_blocks(at: *const u8, len: usize, stop_at_gap: bool) -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if len == 0 {
@@ -686,9 +696,43 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
             let mut byte = [0u8];
             if valid || crate::host::read_into(probe, &mut byte) {
                 there += (hi - lo) as u64;
+            } else if stop_at_gap {
+                // One hole rules out this mip. Avoid probing every missing
+                // block through the kernel just to reject the same level.
+                return there;
             }
         }
         block += n;
     }
     there
+}
+
+#[test]
+fn a_missing_texture_block_stops_the_presence_check_but_not_the_byte_count() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    const BLOCK: usize = 64 << 10;
+    struct Reservation(*mut u8);
+    impl Drop for Reservation {
+        fn drop(&mut self) {
+            // SAFETY: release our whole reservation once, after sampling.
+            unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    // SAFETY: reserve three blocks at a system-chosen address.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * BLOCK, MEM_RESERVE, PAGE_READWRITE) }.cast::<u8>();
+    assert!(!base.is_null());
+    let _reservation = Reservation(base);
+    for offset in [0, 2 * BLOCK] {
+        let at = base.wrapping_add(offset).cast::<std::ffi::c_void>();
+        // SAFETY: both outer blocks lie within our live reservation.
+        assert_eq!(unsafe { VirtualAlloc(at, BLOCK, MEM_COMMIT, PAGE_READWRITE) }, at);
+    }
+    assert!(blocks_present(base, BLOCK));
+    assert!(!blocks_present(base, 3 * BLOCK));
+    assert_eq!(sample_blocks(base, 3 * BLOCK, true), BLOCK as u64);
+    assert_eq!(mapped_bytes(base, 3 * BLOCK), 2 * BLOCK as u64);
 }

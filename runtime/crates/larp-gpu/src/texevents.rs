@@ -1930,8 +1930,10 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             let from = address + at as u64;
             if !crate::host::read_title(from as *const u8, piece) {
                 add(UNREADABLE + reader as usize, 1);
-                if cfg!(feature = "diagnostics") || filled_on() {
+                if cfg!(feature = "diagnostics") {
                     missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
+                } else if missing == 0 && filled_on() {
+                    missing = u64::from(!crate::texture::blocks_present(from as *const u8, len));
                 }
                 // The piecewise copy skips what is not there: zeros first,
                 // not the bytes of an earlier read of this thread's.
@@ -1980,7 +1982,7 @@ fn not_there(r: &Registry, entry: (u64, u64), shape: &Shape, missing: u64, at_dr
 /// `NONE_THERE`: not even the smallest level.
 fn complete_from(address: u64, shape: &Shape) -> u32 {
     let there = |pieces: &[(u64, u64)]| {
-        pieces.iter().all(|&(at, len)| crate::texture::mapped_bytes((address + at) as *const u8, len as usize) >= len)
+        pieces.iter().all(|&(at, len)| crate::texture::blocks_present((address + at) as *const u8, len as usize))
     };
     (shape.held..shape.layout.desc.mips.max(shape.held + 1))
         .find(|&level| match runs(&shape.layout, level) {

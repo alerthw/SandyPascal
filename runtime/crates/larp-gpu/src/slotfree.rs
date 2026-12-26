@@ -114,6 +114,22 @@ impl Queue {
         let mut ready = Vec::new();
         let mut early = 0u64;
         let mut waited_frames = 0u64;
+        let over_count = self.entries.len().saturating_sub(LIMIT);
+        let ready_prefix = {
+            let (first, second) = self.entries.as_slices();
+            let stamped_first = &first[..first.len().min(self.stamped)];
+            let stamped_second = &second[..self.stamped - stamped_first.len()];
+            let n = stamped_first.iter().take_while(|w| w.stamp != 0 && finished >= w.stamp).count();
+            let m = if n == stamped_first.len() {
+                stamped_second.iter().take_while(|w| w.stamp != 0 && finished >= w.stamp).count()
+            } else {
+                0
+            };
+            (n + m).max(over_count)
+        };
+        if ready_prefix > 0 {
+            ready.reserve(ready_prefix);
+        }
         while let Some(w) = self.entries.front() {
             let over = self.entries.len() > LIMIT;
             if !over && (w.stamp == 0 || finished < w.stamp) {

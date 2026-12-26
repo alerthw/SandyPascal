@@ -266,6 +266,7 @@ fn expanded_mesh_pipeline_with(
         used_root_mask: cs_root_mask,
         used_table_mask: cs_table_mask,
         corner_vertices: std::sync::atomic::AtomicU32::new(0),
+        first_bind: super::FirstBind::default(),
         mesh_draw: None,
         name: format!("expand {mesh:?}").into(),
         state: String::new(),
@@ -299,6 +300,7 @@ fn expanded_mesh_pipeline_with(
         used_root_mask: ps_root_mask,
         used_table_mask: ps_table_mask,
         corner_vertices: std::sync::atomic::AtomicU32::new(0),
+        first_bind: super::FirstBind::default(),
         mesh_draw: Some(Box::new(MeshDraw {
             indirect_dispatch,
             indirect_draw,

@@ -503,20 +503,45 @@ pub(crate) fn on_disk(name: &str) -> bool {
     std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
 }
 
+enum Blob {
+    Queued(Arc<[u8]>),
+    /// The complete validated file, including its header.
+    Disk(Vec<u8>),
+}
+
+impl Blob {
+    fn payload(&self) -> &[u8] {
+        match self {
+            Self::Queued(bytes) => bytes,
+            Self::Disk(bytes) => &bytes[HEADER..],
+        }
+    }
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>),
+    Blob(Blob),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
     Damaged,
 }
 
+impl Found {
+    fn from_disk(bytes: Vec<u8>) -> Self {
+        if validated_payload(&bytes).is_some() {
+            Self::Blob(Blob::Disk(bytes))
+        } else {
+            Self::Damaged
+        }
+    }
+}
+
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(blob.clone());
+        return Found::Blob(Blob::Queued(blob.clone()));
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -525,8 +550,7 @@ fn read(name: &str) -> Found {
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => validated_payload(&bytes)
-            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload))),
+        Ok(bytes) => Found::from_disk(bytes),
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -639,11 +663,12 @@ pub(crate) fn pipeline(
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {
-        Found::Blob(blob) => {
+        Found::Blob(source) => {
+            let blob = source.payload();
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Some(&blob))
+                create(Some(blob))
             };
             match made {
                 Ok(pso) => {
@@ -1408,5 +1433,20 @@ mod tests {
         assert!(stopped, "the writer stops once its senders are gone");
         assert_eq!(gate.queued(), 0);
         assert!(peak.load(Relaxed) <= 8 * 1024, "never more queued than the cap");
+    }
+
+    #[test]
+    fn disk_load_borrows_the_validated_payload_in_place() {
+        let payload = b"cached state";
+        let bytes = [header(payload).as_slice(), payload].concat();
+        let start = bytes[HEADER..].as_ptr();
+        let Found::Blob(blob) = Found::from_disk(bytes) else { panic!("valid blob rejected") };
+        assert_eq!(blob.payload(), payload);
+        assert_eq!(blob.payload().as_ptr(), start);
+
+        let mut damaged = [header(payload).as_slice(), payload].concat();
+        damaged[HEADER] ^= 1;
+        assert!(matches!(Found::from_disk(damaged), Found::Damaged));
+        assert!(matches!(Found::from_disk(vec![0; HEADER]), Found::Damaged));
     }
 }

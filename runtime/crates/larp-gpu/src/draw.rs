@@ -740,6 +740,47 @@ const MEMO_RANGES: usize = 16;
 /// in the frame it was given in. Emptied when the count moves or the frame
 /// changes (at the next ask), and when the list's tables are done or its state
 /// cleared.
+/// Exact matches only. A list served by spans alone needs no slots.
+struct MemoSlots<T> {
+    slots: Vec<Option<T>>,
+    occupied: u64,
+}
+
+const _: () = assert!(MEMO_SLOTS <= u64::BITS as usize);
+
+impl<T> Default for MemoSlots<T> {
+    fn default() -> Self {
+        Self { slots: Vec::new(), occupied: 0 }
+    }
+}
+
+impl<T> MemoSlots<T> {
+    #[inline]
+    fn get(&self, i: usize) -> Option<&T> {
+        self.slots.get(i)?.as_ref()
+    }
+
+    fn put(&mut self, i: usize, entry: T) -> &T {
+        if self.slots.is_empty() {
+            self.slots.resize_with(MEMO_SLOTS, || None);
+        }
+        self.occupied |= 1u64 << i;
+        self.slots[i].insert(entry)
+    }
+
+    fn clear(&mut self) {
+        let mut bits = std::mem::take(&mut self.occupied);
+        if bits.count_ones() >= 16 {
+            self.slots.iter_mut().for_each(|slot| *slot = None);
+            return;
+        }
+        while bits != 0 {
+            self.slots[bits.trailing_zeros() as usize] = None;
+            bits &= bits - 1;
+        }
+    }
+}
+
 #[derive(Default)]
 struct Memo {
     /// Hot flat Structure-of-Arrays `(from, until, entry_end)` bounds scanned
@@ -747,9 +788,7 @@ struct Memo {
     range_bounds: [(u64, u64, u64); MEMO_RANGES],
     range_shadows: [Option<std::sync::Arc<crate::shadow::Shadow>>; MEMO_RANGES],
     range_count: usize,
-    slots: Vec<Option<(u64, u64, std::sync::Arc<crate::shadow::Shadow>)>>,
-    /// Slots that hold an answer.
-    filled: usize,
+    slots: MemoSlots<(u64, u64, std::sync::Arc<crate::shadow::Shadow>)>,
     /// The count of changes and the frame the answers were given at.
     seq: u64,
     frame: u64,
@@ -763,10 +802,7 @@ impl Memo {
             }
             self.range_count = 0;
         }
-        if self.filled > 0 {
-            self.slots.iter_mut().for_each(|s| *s = None);
-            self.filled = 0;
-        }
+        self.slots.clear();
     }
 
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
@@ -843,12 +879,9 @@ impl Memo {
             shadow.used_again();
             return self.range_shadows[0].as_ref();
         }
-        if self.slots.is_empty() {
-            self.slots.resize_with(MEMO_SLOTS, || None);
-        }
         let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let i = (h >> 58) as usize % MEMO_SLOTS;
-        if let Some((a, l, shadow)) = &self.slots[i]
+        if let Some((a, l, shadow)) = self.slots.get(i)
             && *a == address
             && *l == len
         {
@@ -868,7 +901,7 @@ impl Memo {
                 );
             }
             shadow.used_again();
-            return self.slots[i].as_ref().map(|(_, _, s)| s);
+            return self.slots.get(i).map(|(_, _, s)| s);
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(
@@ -894,11 +927,8 @@ impl Memo {
             self.range_shadows[0] = Some(found);
             return self.range_shadows[0].as_ref();
         }
-        if self.slots[i].is_none() {
-            self.filled += 1;
-        }
-        self.slots[i] = Some((address, len, found));
-        self.slots[i].as_ref().map(|(_, _, s)| s)
+        let entry = self.slots.put(i, (address, len, found));
+        Some(&entry.2)
     }
 
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
@@ -5259,8 +5289,11 @@ impl State {
                 self.noted_pipelines.clear();
                 self.kept_unk.clear();
             }
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            // SAFETY: an open list and a live pipeline. A PSO's first bind is
+            // serialized per shared shader on NVIDIA to prevent driver races.
+            p.first_bind.run(p.pso.as_raw() as usize, &p.name, || unsafe {
+                l.SetPipelineState(&p.pso)
+            });
             self.host_pipeline = p.pso.as_raw() as usize;
             if self.noted_pipelines.insert(self.host_pipeline) {
                 list.used_pipeline(&p.name);
@@ -7390,25 +7423,36 @@ impl State {
         out
     }
 
-    /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
-    /// programs are one-dimensional).
-    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+    /// Runs a 3D mesh dispatch of `(x, y, z)` thread groups on the host
+    /// (`ID3D12GraphicsCommandList6::DispatchMesh`).
+    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         self.rect_indirect_cache = None;
         if self.skip_shadow_draw(list) || self.masked_out() {
             return;
         }
         self.corner_close_if_stores();
-        // More than 65,535 groups in a dimension is undefined on the host
-        // (D3D12's limit); cut to that, said once.
-        let x = if x > 65_535 {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::warn!(groups = x, "a mesh dispatch over 65,535 groups is cut to 65,535"));
-            65_535
-        } else {
-            x
+        let requested = (x, y, z);
+        let Some(([x, y, z], clamped)) = sanitize_mesh_groups(x, y, z) else {
+            return;
         };
+        if clamped {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    x = requested.0,
+                    y = requested.1,
+                    z = requested.2,
+                    limit = MAX_MESH_GROUPS,
+                    "a mesh dispatch over 65,535 groups in a dimension is cut to 65,535"
+                );
+            });
+        }
         #[cfg(feature = "diagnostics")]
-        self.trace("mesh", x, 0);
+        if y == 1 && z == 1 {
+            self.trace("mesh", x, 0);
+        } else if tracing::enabled!(tracing::Level::DEBUG) {
+            self.trace(&format!("mesh {x}x{y}x{z}"), x.saturating_mul(y).saturating_mul(z), 0);
+        }
         if !crate::host::host().is_some_and(|host| host.mesh_shaders()) {
             let ran = self.dispatch_pascal_mesh(list, x);
             self.queried(list, ran);
@@ -7420,7 +7464,7 @@ impl State {
         let ran = self.prepare_for(list, false, true);
         if ran {
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| self.op_text(format!("mesh {x}"), false));
+            list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
             #[cfg(not(feature = "diagnostics"))]
             list.note_program(|| self.program_text("mesh"));
             #[cfg(feature = "diagnostics")]
@@ -7428,7 +7472,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
-            let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            let recorded = self.record_before(list, false, || format!("mesh {x}x{y}x{z}"));
             list.note_gpu_work();
             if crate::pipeline::host_pipeline(self.pipeline as This)
                 .is_none_or(Self::pipeline_writes_buffers)
@@ -7436,7 +7480,7 @@ impl State {
                 list.bump_indirect_epoch();
             }
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
-            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            unsafe { list.list7.DispatchMesh(x, y, z) };
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -11555,4 +11599,41 @@ fn hybrid28_transient_adaptive_skips_cold_layout_and_keeps_hot_layout() {
     for _ in 0..16 {
         assert!(c.should_probe(hot_layout));
     }
+}
+
+/// D3D12 `DispatchMesh` maximum thread groups per dimension (`D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION`).
+const MAX_MESH_GROUPS: u32 = 65_535;
+
+/// Sanitizes 3D `DispatchMesh` group counts per D3D12 spec: returns `None`
+/// when any dimension is zero (no-op dispatch) and clamps each dimension to
+/// `MAX_MESH_GROUPS` (`65_535`), reporting whether clamping occurred.
+#[inline]
+fn sanitize_mesh_groups(x: u32, y: u32, z: u32) -> Option<([u32; 3], bool)> {
+    if x == 0 || y == 0 || z == 0 {
+        return None;
+    }
+    let clamped = x > MAX_MESH_GROUPS || y > MAX_MESH_GROUPS || z > MAX_MESH_GROUPS;
+    Some(([x.min(MAX_MESH_GROUPS), y.min(MAX_MESH_GROUPS), z.min(MAX_MESH_GROUPS)], clamped))
+}
+
+#[test]
+fn hybrid34_sanitize_mesh_groups_and_memo_slots() {
+    assert_eq!(sanitize_mesh_groups(16, 4, 2), Some(([16, 4, 2], false)));
+    assert_eq!(sanitize_mesh_groups(0, 1, 1), None);
+    assert_eq!(sanitize_mesh_groups(1, 0, 1), None);
+    assert_eq!(sanitize_mesh_groups(1, 1, 0), None);
+    assert_eq!(sanitize_mesh_groups(70_000, 2, 1), Some(([MAX_MESH_GROUPS, 2, 1], true)));
+    assert_eq!(sanitize_mesh_groups(2, 70_000, 99_999), Some(([2, MAX_MESH_GROUPS, MAX_MESH_GROUPS], true)));
+
+    let mut slots = MemoSlots::<usize>::default();
+    assert!(slots.get(0).is_none());
+    slots.clear();
+    assert_eq!(slots.slots.capacity(), 0);
+    for i in [63, 0, 19, 63] {
+        slots.put(i, i);
+    }
+    assert_eq!(slots.get(19), Some(&19));
+    slots.clear();
+    assert!((0..MEMO_SLOTS).all(|i| slots.get(i).is_none()));
+    assert_eq!(slots.occupied, 0);
 }

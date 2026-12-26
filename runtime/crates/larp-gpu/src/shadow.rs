@@ -933,16 +933,18 @@ fn pooled(n: usize) -> Vec<u8> {
         .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
         .min_by_key(|(_, v)| v.capacity())
         .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
+    let Some(i) = fit else {
+        drop(pool);
+        return Vec::with_capacity(n);
     };
+    let mut v = pool.swap_remove(i);
     v.clear();
     v
 }
 
 /// Maximum total capacity (64 MiB) and single-buffer ceiling retained in [`POOL`].
 const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
+const SNAPSHOT_POOL_COUNT: usize = 8;
 
 /// Returns a snapshot buffer to the pool: refuses zero-capacity buffers and
 /// single buffers larger than [`SNAPSHOT_POOL_KEPT`], keeps at most 8 buffers
@@ -952,15 +954,21 @@ fn give_back(v: Vec<u8>) {
     if v.capacity() == 0 || v.capacity() > SNAPSHOT_POOL_KEPT {
         return;
     }
-    let dropped = {
+    // The incoming buffer fits by itself, so at most eight can leave.
+    // Keep their owners here until after the guard drops.
+    let mut dropped = smallvec::SmallVec::<[Vec<u8>; SNAPSHOT_POOL_COUNT]>::new();
+    {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() == SNAPSHOT_POOL_COUNT {
+            // Only a return can fill the pool, so a full pool is sorted.
+            // Stable sorting would discard the newcomer on a tie.
+            if v.capacity() <= pool[SNAPSHOT_POOL_COUNT - 1].capacity() {
+                return;
+            }
+            dropped.push(pool.pop().unwrap());
+        }
         pool.push(v);
         pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-        let mut dropped = if pool.len() > 8 {
-            pool.drain(8..).collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
         let mut total = 0usize;
         let mut i = 0;
         while i < pool.len() {
@@ -972,9 +980,7 @@ fn give_back(v: Vec<u8>) {
                 dropped.push(pool.remove(i));
             }
         }
-        dropped
-    };
-    drop(dropped);
+    }
 }
 
 const NOT_WATCHED: u8 = 2;

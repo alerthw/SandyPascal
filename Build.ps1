@@ -30,7 +30,7 @@ foreach($dir in 'launcher','runtime'){
  if($LASTEXITCODE){throw 'Launcher tests failed'}
  cargo build @options
  }else{
- $env:VODKA_BUILD_ID = 'SandyPascal-1.0.7-Hybrid33-Universal'
+ $env:VODKA_BUILD_ID = 'SandyPascal-1.0.7-Hybrid34-Universal'
  $flags = @('-C', 'target-cpu=sandybridge')
  if($PgoGenerate){$flags += '-C'; $flags += "profile-generate=$PWD/target/pgo-data"}
  elseif($PgoUse){$flags += '-C'; $flags += "profile-use=$PgoUse"; $flags += '-C'; $flags += 'llvm-args=-pgo-warn-missing-function=false'}

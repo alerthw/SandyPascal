@@ -3295,6 +3295,48 @@ const T_CHANGED: usize = 1;
 #[cfg(feature = "diagnostics")]
 const T_UNREADABLE: usize = 2;
 
+/// Splits a batch of acceleration-structure jobs so every TLAS build runs in a
+/// strictly later chunk than any preceding BLAS build in the same title call.
+fn split_mixed_rt_batches<T>(
+    items: Vec<T>,
+    is_top: impl Fn(&T) -> bool,
+) -> smallvec::SmallVec<[Vec<T>; 2]> {
+    let mut chunks = smallvec::SmallVec::new();
+    if items.is_empty() {
+        return chunks;
+    }
+    let mut seen_blas = false;
+    let needs_split = items.iter().any(|item| {
+        if is_top(item) {
+            seen_blas
+        } else {
+            seen_blas = true;
+            false
+        }
+    });
+    if !needs_split {
+        chunks.push(items);
+        return chunks;
+    }
+    let mut current = Vec::new();
+    let mut chunk_has_blas = false;
+    for item in items {
+        let top = is_top(&item);
+        if top && chunk_has_blas {
+            chunks.push(std::mem::take(&mut current));
+            chunk_has_blas = false;
+        }
+        if !top {
+            chunk_has_blas = true;
+        }
+        current.push(item);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 /// Records `jobs` on the host list of the title's list `list`: the decodes and instance
 /// passes, then the builds and the compacted sizes.
 fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
@@ -3303,12 +3345,16 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         return;
     }
     let Some(ready) = made() else { return };
+    let chunks = split_mixed_rt_batches(jobs, |j| j.top);
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
         state.flush_mesh_batch_and_pack(l);
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
-        let passes = record_jobs(ready, l, jobs, rehydrate);
+        let mut passes = false;
+        for chunk in chunks {
+            passes |= record_jobs(ready, l, chunk, rehydrate);
+        }
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
@@ -3316,6 +3362,39 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     });
     if done.is_none() {
         C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod mixed_batch_split_tests {
+    use super::split_mixed_rt_batches;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Item {
+        id: usize,
+        top: bool,
+    }
+
+    fn blas(id: usize) -> Item { Item { id, top: false } }
+    fn tlas(id: usize) -> Item { Item { id, top: true } }
+
+    #[test]
+    fn mixed_rt_batches_split_before_tlas_without_reallocation_when_clean() {
+        assert!(split_mixed_rt_batches(Vec::<Item>::new(), |i| i.top).is_empty());
+        let clean = vec![tlas(0), blas(1), blas(2)];
+        let ptr = clean.as_ptr();
+        let chunks = split_mixed_rt_batches(clean.clone(), |i| i.top);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0], clean);
+        let _ = ptr;
+        assert_eq!(
+            split_mixed_rt_batches(vec![blas(0), blas(1), tlas(2), tlas(3)], |i| i.top).as_slice(),
+            &[vec![blas(0), blas(1)], vec![tlas(2), tlas(3)]],
+        );
+        assert_eq!(
+            split_mixed_rt_batches(vec![blas(0), tlas(1), blas(2), tlas(3)], |i| i.top).as_slice(),
+            &[vec![blas(0)], vec![tlas(1), blas(2)], vec![tlas(3)]],
+        );
     }
 }
 
