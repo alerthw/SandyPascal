@@ -548,7 +548,7 @@ impl Context {
         unsafe {
             // PREP writes only dilated vectors. CLEAR writes keys and level 0.
             // Their common consumer KEYS still waits for both, via CLEAR's UAV barrier.
-            let pair_first = crate::hybrid18::on();
+            let pair_first = true;
             let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
                 list.SetPipelineState(&shared.pipelines[pass]);
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
@@ -623,6 +623,7 @@ pub(crate) fn interface(
     outputs: &[ID3D12Resource],
     size: [u32; 2],
     format: DXGI_FORMAT,
+    leading_barrier: bool,
 ) -> Result<(), String> {
     let host = crate::host::host().ok_or("no host device")?;
     let device = &host.device;
@@ -680,8 +681,11 @@ pub(crate) fn interface(
     // SAFETY: an open list; our heap, root signature and pipeline, live for the run; tables written above; the
     // caller's resources live until the list has run.
     unsafe {
-        // (the generator's writes to the frames finished before they are read here)
-        list.ResourceBarrier(std::slice::from_ref(&all_uav));
+        // (the generator's writes to the frames finished before they are read here;
+        // MVFG's RESOLVE already ends with an all-UAV barrier so it passes false)
+        if leading_barrier {
+            list.ResourceBarrier(std::slice::from_ref(&all_uav));
+        }
         list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
         list.SetComputeRootSignature(&shared.root);
         list.SetPipelineState(&shared.pipelines[INTERFACE]);

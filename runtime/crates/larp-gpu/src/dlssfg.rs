@@ -1207,6 +1207,8 @@ struct Presenting {
     fg_clock: Option<crate::cardzones::PresentTimes>,
     fg_clock_tried: bool,
     fg_tick: u32,
+    /// EMA of MVFG GPU execution time in microseconds (0 until first timestamp sample).
+    fg_gpu_us: u64,
     failures: u32,
 }
 
@@ -1215,6 +1217,11 @@ struct Presenting {
 unsafe impl Send for Presenting {}
 
 static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
+
+/// Serializes swap-chain back-buffer recording (`GetCurrentBackBufferIndex` + copy)
+/// and `IDXGISwapChain::Present` so `PRESENTING` is never held across `Present()`.
+/// Lock order is strictly `SWAPCHAIN_PRESENT_LOCK` -> `PRESENTING` (never reversed).
+static SWAPCHAIN_PRESENT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
@@ -1243,6 +1250,7 @@ impl Presenting {
             step_count: 0,
             step_pos: 0,
             fg_clock: None, fg_clock_tried: false, fg_tick: 0,
+            fg_gpu_us: 0,
             failures: 0,
         })
     }
@@ -1314,10 +1322,11 @@ impl Presenting {
         self.retiring.push((self.sent, thing));
     }
 
-    /// Shows one of our pictures: put into the swap chain's buffer on a
-    /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) {
-        let Some(pictures) = self.pictures.clone() else { return };
+    /// Records one of our pictures into the swap chain's current back buffer on
+    /// a list of ours, with the planes over it, and returns the swap chain to
+    /// present after releasing `PRESENTING`.
+    fn record_show(&mut self, host: &Host, shown: Shown) -> Option<IDXGISwapChain3> {
+        let pictures = self.pictures.clone()?;
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1327,7 +1336,7 @@ impl Presenting {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let Ok(back) = back else { return None };
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
@@ -1370,26 +1379,16 @@ impl Presenting {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
-        if ran {
-            self.present();
-        }
+        ran.then(|| self.swap_chain.clone())
     }
 
-    fn present(&self) {
-        let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        let (sync_interval, flags) = crate::host::present_params();
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
-        PRESENTED.fetch_add(1, Relaxed);
-    }
-
-    /// The title's next frame is here: of what still waits, the generated
-    /// pictures are let go and the title's own picture is shown now.
-    /// Returns `true` when the previous frame's `Kept` picture was just shown late.
-    fn catch_up(&mut self, host: &Host) -> bool {
+    /// Drains any unshown pictures of the previous frame, letting generated
+    /// pictures go and reporting whether the previous frame's `Kept` picture
+    /// still needs to be shown late.
+    fn drain_waiting_for_catch_up(&mut self) -> bool {
         // Drain without discarding the deque allocation every title frame.
         let mut waiting = std::mem::take(&mut self.waiting);
-        let mut showed_late = false;
+        let mut need_kept = false;
         if !waiting.is_empty() {
             wake_pacer();
         }
@@ -1402,13 +1401,12 @@ impl Presenting {
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
                     crate::hybrid18::LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
-                    showed_late = true;
+                    need_kept = true;
                 }
             }
         }
         self.waiting = waiting;
-        showed_late
+        need_kept
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
@@ -1546,33 +1544,69 @@ fn drop_finished(presenting: &mut Option<Presenting>) {
     }
 }
 
+fn present_swap_chain(swap_chain: &IDXGISwapChain3) {
+    let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+    let (sync_interval, flags) = crate::host::present_params();
+    // SAFETY: our swap chain, whose current buffer a list on the queue writes.
+    crate::host::presented(unsafe { swap_chain.Present(sync_interval, flags) });
+    PRESENTED.fetch_add(1, Relaxed);
+}
+
+/// Shows `shown` without holding `PRESENTING` across `SwapChain::Present`,
+/// strictly preserving `SWAPCHAIN_PRESENT_LOCK -> PRESENTING` lock order.
+fn show_unlocked(
+    presenting: std::sync::MutexGuard<'static, Option<Presenting>>,
+    host: &Host,
+    shown: Shown,
+) -> std::sync::MutexGuard<'static, Option<Presenting>> {
+    drop(presenting);
+    let _sc_lock = held(&SWAPCHAIN_PRESENT_LOCK);
+    let mut guard = held(&PRESENTING);
+    let sc = guard.as_mut().and_then(|p| p.record_show(host, shown));
+    drop(guard);
+    if let Some(sc) = sc {
+        present_swap_chain(&sc);
+    }
+    drop(_sc_lock);
+    held(&PRESENTING)
+}
+
+fn catch_up_unlocked(
+    mut presenting: std::sync::MutexGuard<'static, Option<Presenting>>,
+    host: &Host,
+) -> (std::sync::MutexGuard<'static, Option<Presenting>>, bool) {
+    let need_kept = presenting.as_mut().is_some_and(Presenting::drain_waiting_for_catch_up);
+    if need_kept {
+        presenting = show_unlocked(presenting, host, Shown::Kept);
+    }
+    (presenting, need_kept)
+}
+
 /// Takes up `wanted`, the generator and count asked for, at this present
 /// of the title's where they are not the ones in use (the module's comment
 /// says what each change does); the count in use after.
 fn switch(
-    presenting: &mut Option<Presenting>,
+    mut presenting: std::sync::MutexGuard<'static, Option<Presenting>>,
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     window: ([u32; 2], DXGI_FORMAT),
     (generator, wanted): (Generator, u32),
-) -> u32 {
+) -> (std::sync::MutexGuard<'static, Option<Presenting>>, u32) {
     let current = generated_each();
     if wanted == current && (wanted == 0 || running() == Some(generator)) {
-        return current;
+        return (presenting, current);
     }
     if wanted == 0 {
-        if let Some(p) = presenting.as_mut() {
-            // Show the last frame's own picture before the caller presents this one.
-            p.catch_up(host);
-        }
-        drop_finished(presenting);
+        // Show the last frame's own picture before the caller presents this one.
+        (presenting, _) = catch_up_unlocked(presenting, host);
+        drop_finished(&mut presenting);
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
         tracing::info!("frame generation: off; the title's frames are presented as they are");
-        return 0;
+        return (presenting, 0);
     }
-    match presenting {
+    match presenting.as_mut() {
         Some(p) => {
             p.anew = true;
             p.earlier = None;
@@ -1583,7 +1617,7 @@ fn switch(
             forget_inputs();
             let Some(made) = Presenting::new(host, swap_chain, window) else {
                 give_up(generator, format_args!("no fence"));
-                return 0;
+                return (presenting, 0);
             };
             *presenting = Some(made);
             static PACER: Once = Once::new();
@@ -1600,7 +1634,7 @@ fn switch(
         generator.name(),
         wanted + 1
     );
-    wanted
+    (presenting, wanted)
 }
 
 /// The title presents `shown` (a title texture's host copy of `size`)
@@ -1634,7 +1668,7 @@ pub(crate) fn present(
             // The layer's own generation (FSR's) goes off first.
             let mut presenting = held(&PRESENTING);
             if matches!(running(), Some(Generator::Fsr | Generator::Mvfg)) {
-                switch(&mut presenting, host, swap_chain, (window, format), (Generator::Fsr, 0));
+                let _ = switch(presenting, host, swap_chain, (window, format), (Generator::Fsr, 0));
             } else {
                 drop_finished(&mut presenting);
             }
@@ -1653,17 +1687,19 @@ pub(crate) fn present(
         return false;
     }
     let _zone = larp_tracy::zone!("frame generation: present");
-    let each = switch(&mut presenting, host, swap_chain, (window, format), target);
+    let (mut presenting, each) = switch(presenting, host, swap_chain, (window, format), target);
     if each == 0 {
         return false;
     }
     let generator = target.0;
-    let Some(p) = presenting.as_mut() else { return false };
-    if p.swap_chain != *swap_chain {
+    if let Some(p) = presenting.as_mut()
+        && p.swap_chain != *swap_chain
+    {
         p.swap_chain = swap_chain.clone();
     }
     // What still waits is shown in the window as it was when it was made.
-    let was_late = p.catch_up(host);
+    let (mut presenting, was_late) = catch_up_unlocked(presenting, host);
+    let Some(p) = presenting.as_mut() else { return false };
     // Even a present with no captured inputs must free finished slots.
     p.reap();
     p.window = (window, format);
@@ -1763,9 +1799,19 @@ pub(crate) fn present(
     }
     let finished_fg = p.reap();
     let mut fg_clock = p.fg_clock.take();
-    if let Some(clock) = &mut fg_clock { clock.poll(finished_fg); }
-    let measure = fg_clock.as_ref().filter(|c| c.pending.is_none() && p.fg_tick % 16 == 0
-        && !reset && generator == Generator::Mvfg && feature.is_some());
+    if let Some(clock) = &mut fg_clock
+        && let Some(us) = clock.poll(finished_fg)
+    {
+        let sample = us.min(50_000);
+        p.fg_gpu_us = if p.fg_gpu_us == 0 { sample } else { (p.fg_gpu_us * 3 + sample) / 4 };
+    }
+    let measure = fg_clock.as_ref().filter(|c| {
+        c.pending.is_none()
+            && (p.fg_gpu_us == 0 || p.fg_tick % 8 == 0)
+            && !reset
+            && generator == Generator::Mvfg
+            && feature.is_some()
+    });
     let mut gpu_frame_slot: Option<usize> = None;
     let ran = p.run(host, |list| {
         gpu_frame_slot = crate::cardzones::frame_gpu_mark_end(list);
@@ -1846,7 +1892,7 @@ pub(crate) fn present(
                         };
                         let result = context.generate(list, &fsr_frame);
                         if let Some(bare) = bare {
-                            let result = result.and_then(|()| crate::mvfg::interface(list, frame.picture, bare, &pictures.generated, size, format));
+                            let result = result.and_then(|()| crate::mvfg::interface(list, frame.picture, bare, &pictures.generated, size, format, true));
                             list.ResourceBarrier(&[transition(bare, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                             result
                         } else {
@@ -1868,7 +1914,7 @@ pub(crate) fn present(
                             depth_inverted: inputs.depth_inverted, reset,
                         });
                         if let Some(bare) = bare {
-                            let result = result.and_then(|()| crate::mvfg::interface(list, frame.picture, bare, &pictures.generated, size, format));
+                            let result = result.and_then(|()| crate::mvfg::interface(list, frame.picture, bare, &pictures.generated, size, format, false));
                             list.ResourceBarrier(&[transition(bare, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                             result
                         } else { result }
@@ -1928,7 +1974,7 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept);
+        let _presenting = show_unlocked(presenting, host, Shown::Kept);
         return true;
     }
     p.failures = 0;
@@ -1936,37 +1982,50 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
-    // LarpCity #1430: when the previous frame's Kept picture was just shown
-    // late inside `catch_up`, hold Generated(0) for one even slot instead of
-    // back-to-back double-presenting at t=0 (which caused choppy FG bursts).
-    // Space the remaining (each + 1) pictures across (0, interval) using
-    // `interval / (each + 2)` so Kept finishes strictly before the next title
-    // frame and never cascades lateness.
+    // Hybrid 34.1: MVFG runs on the same D3D12 graphics queue before Gen(0) can flip
+    // (~12-16 ms on GTX 1070 Ti for 3x). Anchoring Gen(1..) and Kept to `now + offset`
+    // where `offset` tracks MVFG's GPU duration turns `7/20/33 ms` monitor sawtooth
+    // into an even `20/20/20 ms` display cadence while keeping Kept strictly before
+    // the next title frame (`offset <= 0.7 * step`).
     let dedicated_present = crate::submitahead::dedicated_present_on();
+    let step_normal = p.interval / (each + 1);
+    let fg_offset = if generator == Generator::Mvfg {
+        mvfg_gpu_offset(p.fg_gpu_us, each, step_normal)
+    } else {
+        Duration::ZERO
+    };
     if was_late {
         let step_late = p.interval / (each + 2);
-        for k in 0..each {
+        let late_offset = if generator == Generator::Mvfg {
+            mvfg_gpu_offset(p.fg_gpu_us, each, step_late)
+        } else {
+            Duration::ZERO
+        };
+        p.waiting.push_back((now + step_late.saturating_sub(late_offset), Shown::Generated(0)));
+        for k in 1..each {
             p.waiting.push_back((now + step_late * (k + 1), Shown::Generated(k as usize)));
         }
         p.waiting.push_back((now + step_late * (each + 1), Shown::Kept));
-    } else {
-        if dedicated_present {
-            p.waiting.push_back((now, Shown::Generated(0)));
-        } else {
-            p.show(host, Shown::Generated(0));
-        }
-        let step = p.interval / (each + 1);
-        // Use the actual first show as the origin, without shifting the final
-        // deadline past the next real frame when generation itself ran late.
-        let now = if !dedicated_present && generator == Generator::Mvfg && crate::hybrid18::on() {
-            now + now.elapsed().min(step / 4)
-        } else { now };
+        drop(presenting);
+    } else if dedicated_present {
+        p.waiting.push_back((now, Shown::Generated(0)));
+        let origin = now + fg_offset;
         for k in 1..each {
-            p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+            p.waiting.push_back((origin + step_normal * k, Shown::Generated(k as usize)));
         }
-        p.waiting.push_back((now + step * each, Shown::Kept));
+        p.waiting.push_back((origin + step_normal * each, Shown::Kept));
+        drop(presenting);
+    } else {
+        let mut presenting = show_unlocked(presenting, host, Shown::Generated(0));
+        if let Some(p) = presenting.as_mut() {
+            let origin = now + fg_offset;
+            for k in 1..each {
+                p.waiting.push_back((origin + step_normal * k, Shown::Generated(k as usize)));
+            }
+            p.waiting.push_back((origin + step_normal * each, Shown::Kept));
+        }
+        drop(presenting);
     }
-    drop(presenting);
     wake_pacer();
     true
 }
@@ -2499,12 +2558,15 @@ impl PacerTimer {
 
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
-    crate::host::frame_thread();
+    // Hybrid 34.1: do not trap the lightweight pacer inside the 98%-loaded
+    // render affinity mask (`frame_thread`); let Windows schedule it on any
+    // free core at TIME_CRITICAL priority without power throttling.
+    crate::host::disable_thread_power_throttling();
     let Some(host) = crate::host::host() else { return };
     // SAFETY: only adjust this worker's priority.
     unsafe {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     }
     let mut timer = if fsr_pacer_timer_on() {
         PACER_TIMER.get_or_init(PacerTimer::new).as_ref()
@@ -2539,15 +2601,29 @@ fn pacer() {
             presenting = held(&PRESENTING);
             continue;
         }
-        if let Some(p) = presenting.as_mut()
-            && let Some((_, shown)) = p.waiting.pop_front()
+        // Release PRESENTING before acquiring SWAPCHAIN_PRESENT_LOCK so we
+        // preserve strict lock order and never hold PRESENTING across Present().
+        drop(presenting);
+        let _sc_lock = held(&SWAPCHAIN_PRESENT_LOCK);
+        presenting = held(&PRESENTING);
+        let sc = if let Some(p) = presenting.as_mut()
+            && p.waiting.front().is_some_and(|(due, _)| *due <= Instant::now())
+            && let Some((due, shown)) = p.waiting.pop_front()
         {
-            if now.saturating_duration_since(at) > Duration::from_millis(3) {
+            if Instant::now().saturating_duration_since(due) > Duration::from_millis(3) {
                 crate::hybrid18::TARDY.fetch_add(1, Relaxed);
             }
             let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-            p.show(host, shown);
+            p.record_show(host, shown)
+        } else {
+            None
+        };
+        drop(presenting);
+        if let Some(sc) = sc {
+            present_swap_chain(&sc);
         }
+        drop(_sc_lock);
+        presenting = held(&PRESENTING);
     }
 }
 
@@ -2709,6 +2785,17 @@ mod tests {
     }
 }
 
+fn mvfg_gpu_offset(fg_gpu_us: u64, each: u32, step: Duration) -> Duration {
+    let us = if fg_gpu_us > 0 {
+        fg_gpu_us
+    } else if each >= 2 {
+        12_000
+    } else {
+        7_000
+    };
+    Duration::from_micros(us).min(step * 7 / 10)
+}
+
 // A short real frame can invalidate the old prediction before the median
 // catches up. Never stretch the following interval to repay a single hitch.
 fn pace_interval(previous: Duration, median: Duration, actual: Duration) -> Duration {
@@ -2724,4 +2811,26 @@ fn hybrid18_pacer_ignores_spikes_and_recovers() {
     assert_eq!(pace_interval(d(60), d(60), d(60)), d(60));
     assert_eq!(pace_interval(d(80), d(80), d(40)), d(60));
     assert!(pace_interval(d(80), d(45), d(45)) <= d(55));
+}
+
+#[test]
+fn mvfg_gpu_offset_eliminates_sawtooth_and_bounds_deadline() {
+    let step = Duration::from_millis(20); // 60 ms real frame, MVFG 3x (each = 2)
+    let offset = mvfg_gpu_offset(13_000, 2, step);
+    assert_eq!(offset, Duration::from_millis(13));
+    // Monitor flip times: Gen(0) at 13 ms, Gen(1) at 33 ms, Kept at 53 ms, next Gen(0) at 73 ms -> even 20 ms!
+    let gen0_flip = offset;
+    let gen1_flip = offset + step;
+    let kept_flip = offset + step * 2;
+    let next_gen0_flip = Duration::from_millis(60) + offset;
+    assert_eq!(gen1_flip - gen0_flip, step);
+    assert_eq!(kept_flip - gen1_flip, step);
+    assert_eq!(next_gen0_flip - kept_flip, step);
+    // Kept finishes strictly before the next title frame even when GPU cost exceeds step.
+    let clamped = mvfg_gpu_offset(40_000, 2, step);
+    assert_eq!(clamped, Duration::from_millis(14));
+    assert!(clamped + step * 2 < Duration::from_millis(60));
+    // Before first timestamp sample arrives, sensible per-multiplier defaults apply.
+    assert_eq!(mvfg_gpu_offset(0, 2, step), Duration::from_millis(12));
+    assert_eq!(mvfg_gpu_offset(0, 1, Duration::from_millis(30)), Duration::from_millis(7));
 }

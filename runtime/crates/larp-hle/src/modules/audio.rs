@@ -1676,7 +1676,7 @@ fn wake_decoder_slot(index: u32) {
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         // Even an enable between the scan and park leaves a
                         // token: the bit is published before the owner's unpark.
-                        let rest_ms = if active == 0 { 20 } else { 2 };
+                        let rest_ms = if active == 0 { 20 } else { 1 };
                         std::thread::park_timeout(Duration::from_millis(rest_ms));
                         #[cfg(feature = "diagnostics")]
                         if active > 0 {

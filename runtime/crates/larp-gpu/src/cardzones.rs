@@ -1090,16 +1090,18 @@ impl PresentTimes {
             }
         }
     }
-    pub(crate) fn poll(&mut self, finished: u64) {
-        if finished == u64::MAX || !self.pending.is_some_and(|n| n <= finished) { return; }
+    pub(crate) fn poll(&mut self, finished: u64) -> Option<u64> {
+        if finished == u64::MAX || !self.pending.is_some_and(|n| n <= finished) { return None; }
         self.pending = None;
         // SAFETY: the timestamp resolve has completed; buffer mapped until drop.
         let (a,b) = unsafe { (self.pair.at.read_volatile(), self.pair.at.add(1).read_volatile()) };
         if b > a && b - a < self.hz {
-            crate::hybrid18::FG_US.fetch_add(((b - a) as f64 * 1e6 / self.hz as f64) as u64,
-                std::sync::atomic::Ordering::Relaxed);
+            let us = ((b - a) as f64 * 1e6 / self.hz as f64) as u64;
+            crate::hybrid18::FG_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
             crate::hybrid18::FG_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(us);
         }
+        None
     }
 }
 
