@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Dependencies,[string]$ViceHook="package/hook",[switch]$DebugBuild)
+param([Parameter(Mandatory)][string]$Dependencies,[string]$ViceHook="package/hook",[switch]$DebugBuild,[switch]$FatLto,[switch]$PgoGenerate,[string]$PgoUse="")
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $source=(Resolve-Path -LiteralPath $Dependencies).Path
@@ -30,8 +30,12 @@ foreach($dir in 'launcher','runtime'){
  if($LASTEXITCODE){throw 'Launcher tests failed'}
  cargo build @options
  }else{
- $env:VODKA_BUILD_ID = 'SandyPascal-1.0.7-Hybrid32.1-Universal'
- $env:RUSTFLAGS = '-C target-cpu=sandybridge'
+ $env:VODKA_BUILD_ID = 'SandyPascal-1.0.7-Hybrid33-Universal'
+ $flags = @('-C', 'target-cpu=sandybridge')
+ if($PgoGenerate){$flags += '-C'; $flags += "profile-generate=$PWD/target/pgo-data"}
+ elseif($PgoUse){$flags += '-C'; $flags += "profile-use=$PgoUse"; $flags += '-C'; $flags += 'llvm-args=-pgo-warn-missing-function=false'}
+ $env:RUSTFLAGS = $flags -join ' '
+ if(!$DebugBuild -and !$FatLto){$env:CARGO_PROFILE_RELEASE_LTO='thin';$env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS='8'}
  cargo build @options -p larp --bin vodka
  }
  if($LASTEXITCODE){throw "Build failed in $dir"}

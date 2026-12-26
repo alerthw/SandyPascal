@@ -2201,32 +2201,25 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
-    };
-    if dst_starts.is_null() || src_starts.is_null() {
+    if dst_starts.is_null() || src_starts.is_null() || dst_ranges == 0 || src_ranges == 0 {
         return;
     }
-    let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
-    let (mut to, mut room) = dst.next().unwrap_or((0, 0));
-    for (mut from, mut left) in src {
+    let range_at = |i: usize, starts: *const u64, sizes: *const u32| -> (u64, u32) {
+        // SAFETY: the title passes `n` starts and sizes (or null sizes meaning 1 each).
+        unsafe { (*starts.add(i), if sizes.is_null() { 1 } else { *sizes.add(i) }) }
+    };
+    let mut dst_i = 0usize;
+    let dst_n = dst_ranges as usize;
+    let (mut to, mut room) = (0u64, 0u32);
+    for src_i in 0..src_ranges as usize {
+        let (mut from, mut left) = range_at(src_i, src_starts, src_sizes);
         while left > 0 {
             while room == 0 {
-                let Some(next) = dst.next() else { return };
-                (to, room) = next;
+                if dst_i >= dst_n {
+                    return;
+                }
+                (to, room) = range_at(dst_i, dst_starts, dst_sizes);
+                dst_i += 1;
             }
             let n = left.min(room);
             copy_simple(std::ptr::null(), n, to, from, kind);

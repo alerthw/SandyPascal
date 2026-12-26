@@ -6504,17 +6504,18 @@ fn boost_mmcss_games() -> MmcssGuard {
 fn lander() {
     frame_thread();
     let _mmcss = boost_mmcss_games();
+    let mut landed = Vec::new();
     loop {
-        let landed = {
+        {
             let mut line = line();
             while line.landed.is_empty() {
                 let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
             }
-            std::mem::take(&mut line.landed)
-        };
+            std::mem::swap(&mut landed, &mut line.landed);
+        }
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
-        for (at, lists, order) in landed {
+        for (at, lists, order) in landed.drain(..) {
             crate::list::recycle(lists, &order);
             LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
@@ -16847,6 +16848,9 @@ impl Host {
                 return None;
             }
         };
+        if pool == Pool::FedHeap {
+            crate::residency::keep_title_heap(&self.device, &heap);
+        }
         crate::hostmem::heap(pool, &heap);
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
@@ -16887,6 +16891,9 @@ impl Host {
             tracing::warn!(size, "host buffers: no heap in card memory the CPU maps for an unordered-access buffer");
             return None;
         };
+        if pool == Pool::FedHeap {
+            crate::residency::keep_title_heap(&self.device, &heap);
+        }
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
         let read = D3D12_RANGE::default();
         let mut data: *mut std::ffi::c_void = std::ptr::null_mut();

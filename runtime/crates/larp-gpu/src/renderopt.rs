@@ -289,27 +289,33 @@ pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
     }) {
         return;
     }
-    let items: Vec<_> = resources
+    let mut items: Vec<_> = resources
         .map(|resource| Reaped {
             bytes: last_bytes(&resource),
             resource,
         })
         .collect();
-    let mut overflow = Vec::new();
+    let mut overflow_len = 0usize;
     let mut backlog = lock(&BACKLOG);
-    for item in items {
-        if backlog.objects == MOST_OBJECTS || item.bytes > MOST_BYTES - backlog.bytes {
-            overflow.push(item);
+    for idx in 0..items.len() {
+        let bytes = items[idx].bytes;
+        if backlog.objects == MOST_OBJECTS || bytes > MOST_BYTES - backlog.bytes {
+            items.swap(overflow_len, idx);
+            overflow_len += 1;
             continue;
         }
+        // Place accepted item into backlog; swap_remove keeps zero extra Vec allocs.
+        // We collect overflow in `items[..overflow_len]` and push accepted ones below.
         backlog.objects += 1;
-        backlog.bytes += item.bytes;
-        backlog.pending.push_back(item);
+        backlog.bytes += bytes;
+    }
+    if overflow_len < items.len() {
+        backlog.pending.extend(items.drain(overflow_len..));
     }
     let wake = !backlog.pending.is_empty();
     drop(backlog);
     if wake {
         WAKE.notify_one();
     }
-    drop(overflow);
+    drop(items);
 }

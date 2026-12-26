@@ -52,6 +52,82 @@ fn paging() -> std::sync::MutexGuard<'static, Paging> {
     PAGING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn title_heap_high_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_RESIDENCY_TITLE_HEAP").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+fn target_high_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_RESIDENCY_ALIAS_POOL").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+fn set_high_priority(
+    device: &ID3D12Device,
+    allocation: &ID3D12Pageable,
+    class: &'static str,
+    enabled: bool,
+    once: &std::sync::Once,
+) {
+    let result = if enabled {
+        device.cast::<ID3D12Device1>().and_then(|d| {
+            let objects = [Some(allocation.clone())];
+            let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+            // SAFETY: single whole heap or committed resource (never a placed
+            // resource); both arrays live through the call.
+            unsafe { d.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) }
+        })
+    } else {
+        Ok(())
+    };
+    once.call_once(|| {
+        tracing::info!(
+            class,
+            requested = if enabled { "high" } else { "default" },
+            applied = enabled && result.is_ok(),
+            "residency priority"
+        );
+    });
+}
+
+/// Keep the title's 174 MiB fed graphics heap (`Pool::FedHeap`) in VRAM on
+/// tight 8 GB cards (`Darner PR #1180` / `Vodka Continued d4c75bad`), avoiding
+/// PCIe eviction stalls when render targets and alias-pool heaps request HIGH.
+pub(crate) fn keep_title_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
+        set_high_priority(device, &pageable, "title_heap", title_heap_high_enabled(), &ONCE);
+    }
+}
+
+/// Keep card-local buffer heaps (`heaps::Kind::Card`) at HIGH residency so
+/// indirect-arg and scratch buffers stay in VRAM on 8 GB GPUs.
+pub(crate) fn keep_card_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
+        set_high_priority(device, &pageable, "card_buffer_heap", title_heap_high_enabled(), &ONCE);
+    }
+}
+
+/// Keep committed render-target / depth-stencil textures at HIGH residency.
+/// Never call on placed resources (D3D12 spec forbids it).
+pub(crate) fn keep_target(device: &ID3D12Device, resource: &ID3D12Resource) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
+        set_high_priority(device, &pageable, "committed_target", target_high_enabled(), &ONCE);
+    }
+}
+
 /// A resource created with CREATE_NOT_RESIDENT must be enqueued before
 /// publication. Older drivers keep the resident creation path.
 pub(crate) fn texture_heap_flag(device: &ID3D12Device) -> D3D12_HEAP_FLAGS {

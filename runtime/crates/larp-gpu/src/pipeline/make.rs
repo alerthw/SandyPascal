@@ -1968,20 +1968,26 @@ fn avail_memory_headroom() -> Option<(u64, u64)> {
 /// [`THROTTLED_WORKERS`] ([`wait_for_commit_headroom`], and offline
 /// [`effective_compile_slots`]).
 const COMMIT_LOW_BYTES: u64 = 2 << 30;
-/// Critical physical RAM headroom under which even worker 1 pauses, leaving
-/// only 1 single compiler active (prevents Intel Arc / 16 GB RAM pagefile thrashing).
-const CRITICAL_PHYS_BYTES: u64 = 1536 << 20;
+/// Critical commit headroom under which compilation drops to a single active
+/// compiler.
+const CRITICAL_COMMIT_BYTES: u64 = 1 << 30;
+/// Critical physical RAM headroom under which even extra workers pause, leaving
+/// only 1 single compiler active (prevents 16 GB RAM pagefile thrashing without
+/// throttling startup to 1 thread when > 768 MiB RAM & healthy commit remain).
+const CRITICAL_PHYS_BYTES: u64 = 768 << 20;
 /// The workers that keep compiling while memory headroom is low.
-const THROTTLED_WORKERS: usize = 2;
+const THROTTLED_WORKERS: usize = 3;
 
 /// Minimum worker index paused at the given `(commit, phys)` headroom.
-/// Returns `usize::MAX` when headroom is healthy, `THROTTLED_WORKERS` (2) when
-/// under 2 GiB, and `1` (single active compiler) when physical free RAM drops
-/// below 1.5 GiB.
+/// Returns `usize::MAX` when headroom is healthy, `THROTTLED_WORKERS` (3) when
+/// under 2 GiB (with healthy commit), `2` when commit is under 2 GiB, and `1`
+/// when physical RAM drops below 768 MiB or commit drops below 1 GiB.
 fn headroom_worker_limit(commit: u64, phys: u64) -> usize {
-    if phys < CRITICAL_PHYS_BYTES {
+    if phys < CRITICAL_PHYS_BYTES || commit < CRITICAL_COMMIT_BYTES {
         1
-    } else if commit < COMMIT_LOW_BYTES || phys < COMMIT_LOW_BYTES {
+    } else if commit < COMMIT_LOW_BYTES {
+        2
+    } else if phys < COMMIT_LOW_BYTES {
         THROTTLED_WORKERS
     } else {
         usize::MAX
@@ -2006,8 +2012,8 @@ pub(crate) fn effective_compile_slots(max_threads: usize, commit_headroom: Optio
 /// until headroom recovers, preventing OOM / pagefile thrashing without
 /// deadlocking popped jobs.
 pub(super) fn wait_for_commit_headroom(worker: usize, active: impl Fn() -> bool) {
-    const RESUME_BYTES: u64 = 3 << 30;
-    const CRITICAL_RESUME_PHYS_BYTES: u64 = 2560 << 20;
+    const RESUME_BYTES: u64 = 2560 << 20;
+    const CRITICAL_RESUME_PHYS_BYTES: u64 = 1280 << 20;
 
     static CHECKS: AtomicU64 = AtomicU64::new(0);
     static THROTTLED: AtomicBool = AtomicBool::new(false);
@@ -2507,9 +2513,10 @@ mod tests {
     #[test]
     fn headroom_worker_limit_drops_to_one_under_critical_physical_ram() {
         assert_eq!(headroom_worker_limit(4 * GIB, 4 * GIB), usize::MAX);
-        assert_eq!(headroom_worker_limit(COMMIT_LOW_BYTES - 1, 4 * GIB), THROTTLED_WORKERS);
+        assert_eq!(headroom_worker_limit(COMMIT_LOW_BYTES - 1, 4 * GIB), 2);
         assert_eq!(headroom_worker_limit(4 * GIB, COMMIT_LOW_BYTES - 1), THROTTLED_WORKERS);
         assert_eq!(headroom_worker_limit(4 * GIB, CRITICAL_PHYS_BYTES - 1), 1);
+        assert_eq!(headroom_worker_limit(CRITICAL_COMMIT_BYTES - 1, 4 * GIB), 1);
         assert_eq!(headroom_worker_limit(0, 0), 1);
     }
 }

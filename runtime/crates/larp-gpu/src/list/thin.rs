@@ -2726,6 +2726,7 @@ extern "system" fn copy_texture_region_x(
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
+#[inline(never)]
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool, frame_id: Option<u64>) -> (u64, bool) {
     translate_seg(list, stream, abandoned, false, false, frame_id)
 }
@@ -2781,6 +2782,7 @@ const fn thin_prof_bucket(op: u64) -> usize {
     }
 }
 
+#[inline(never)]
 fn translate_seg(
     list: This,
     stream: &[u64],

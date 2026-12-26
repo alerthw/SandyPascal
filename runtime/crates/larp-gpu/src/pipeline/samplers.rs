@@ -80,6 +80,9 @@ unsafe impl Send for Made {}
 
 /// Set by [`prime`] where the order matters (NVIDIA, native Windows).
 static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
+/// True once [`prime`] succeeded for every entry in [`TITLE`], enabling lock-free
+/// reads in [`places`] and [`identity`] (`Vodka Continued fe98ac28`).
+static PRIMED_TITLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
@@ -99,7 +102,9 @@ pub(crate) fn prime(device: &ID3D12Device) {
         }
     }
     tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+    if MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots })).is_ok() {
+        PRIMED_TITLE.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// What the name of a blob takes besides its root signature: the places of
@@ -111,6 +116,11 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
     let Some(made) = MADE.get().filter(|_| !samplers.is_empty()) else {
         return Vec::new();
     };
+    if PRIMED_TITLE.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(fast) = primed_places(samplers)
+    {
+        return fast;
+    }
     let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
     let Made { samplers: list, _roots: roots } = &mut *made;
     places_in(
@@ -145,6 +155,9 @@ pub(crate) fn take_run_own() -> bool {
 /// not matter, the places of [`TITLE`] when [`prime`] made it whole, or this
 /// run's own places when it refused one.
 pub(crate) fn identity() -> &'static [u8] {
+    if PRIMED_TITLE.load(std::sync::atomic::Ordering::Acquire) {
+        return b"title places";
+    }
     let Some(made) = MADE.get() else {
         return b"unordered";
     };
@@ -154,6 +167,23 @@ pub(crate) fn identity() -> &'static [u8] {
     } else {
         b"this run's places"
     }
+}
+
+/// Lock-free fast path for [`places`] when every sampler is in [`TITLE`].
+/// Produces byte-for-byte identical output to [`places_in`] + [`encode`].
+fn primed_places(samplers: &[StaticSampler]) -> Option<Vec<u8>> {
+    if samplers.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::with_capacity(b"sampler places".len() + 4 + 4 * samplers.len());
+    out.extend_from_slice(b"sampler places");
+    out.extend_from_slice(&GENERATION.to_le_bytes());
+    for s in samplers {
+        let w = words(s);
+        let place = TITLE.iter().position(|m| *m == w)? as u32;
+        out.extend_from_slice(&place.to_le_bytes());
+    }
+    Some(out)
 }
 
 fn places_in(
