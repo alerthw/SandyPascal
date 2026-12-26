@@ -216,6 +216,7 @@ static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::A
 pub fn ask_texture_drop(levels: u32) {
     let levels = levels.min(MOST_TEXTURE_DROP);
     if TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
+        crate::mips::request_retrim();
         tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
     }
 }

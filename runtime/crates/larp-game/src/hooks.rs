@@ -777,6 +777,9 @@ pub struct GlobalTables {
     /// block (bit 0: written this frame), and the number of blocks.
     pub written: usize,
     pub blocks: usize,
+    /// `(context, table, view)`: writes the view's constants into a table;
+    /// skipped before frame heaps are laid out to prevent the 5-second startup `int3`.
+    pub view_constants: Function,
 }
 
 /// What describes the title's descriptor tables to the layer
@@ -1026,6 +1029,8 @@ pub struct FrameHeapGlobals {
     /// each), which the write-back job writes back whole.
     pub gpupool: usize,
     pub gpupool_size: usize,
+    /// `g_frameheaps_ready`: byte written by the title once frame heaps are laid out.
+    pub ready: usize,
 }
 
 /// The transient pool (R2) and what the enqueues read of its pages.
@@ -1507,6 +1512,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
         written: 0x765_1190,
         blocks: 62,
+        // Begins with five pushes (r14, rsi, rdi, rbp, rbx).
+        view_constants: Function { rva: 0x4E3_10F0, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
     descriptor_tables: Some(DescriptorTables {
         // Each begins with eight pushes and the frame's allocation; the
@@ -1891,6 +1898,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             cards: [4],
             gpupool: 0x77A_E390,
             gpupool_size: 0x77A_E398,
+            ready: 0x77A_E170,
         },
         transient: TransientPages {
             pool_base: 0x75D_F1B8,

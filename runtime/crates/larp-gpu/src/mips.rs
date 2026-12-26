@@ -2093,7 +2093,8 @@ impl Store {
             return;
         }
         let frame = crate::frame::current();
-        if self.looked == Some(frame) {
+        let force_retrim = RETRIM_REQUESTED.swap(false, Relaxed);
+        if self.looked == Some(frame) && !force_retrim {
             self.trim_to_limit(frame);
             return;
         }
@@ -2202,18 +2203,85 @@ pub(crate) fn kept_bytes() -> u64 {
 /// resources — they are placed resources (`CreatePlacedResource` inside D3D12MA
 /// heaps), and the D3D12 spec forbids `SetResidencyPriority` on placed resources
 /// (triggers `DXGI_ERROR_INVALID_CALL` 0x887A0001 when VRAM crosses threshold).
+static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static RETRIM_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Forces the next mip maintenance/trim pass to re-evaluate kept textures even
+/// within the same frame (used when `texture_detail` changes live from F10).
+pub(crate) fn request_retrim() {
+    RETRIM_REQUESTED.store(true, Relaxed);
+    LAST_TRIM_FRAME.store(u64::MAX, Relaxed);
+}
+
+fn compact_sync_mode() -> bool {
+    static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SYNC.get_or_init(|| {
+        std::env::var("LARP_COMPACT_TEXTURES")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("sync"))
+    })
+}
+
+/// Wakes a single below-normal background worker so mip trim and texture-heap
+/// compaction (`D3D12MA`/`CreatePlacedResource`) never stall the frame
+/// submission thread (`submit::tex`). At most one pending wake is coalesced.
+fn wake_mip_maintenance() {
+    static WAKE: std::sync::OnceLock<std::sync::Arc<(Mutex<bool>, std::sync::Condvar)>> =
+        std::sync::OnceLock::new();
+    let pair = WAKE.get_or_init(|| {
+        let pair = std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let bg = std::sync::Arc::clone(&pair);
+        let _ = std::thread::Builder::new()
+            .name("larp-mip-maint".into())
+            .spawn(move || {
+                // SAFETY: lowers only this background maintenance worker's priority
+                // so texture compaction never preempts title, Thin, or audio threads.
+                unsafe {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                let (lock, cv) = &*bg;
+                loop {
+                    {
+                        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*pending {
+                            pending = cv.wait(pending).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *pending = false;
+                    }
+                    with_mips(|m| m.store.trim());
+                    if compact_enabled() {
+                        check_compaction();
+                    }
+                }
+            });
+        pair
+    });
+    let (lock, cv) = &**pair;
+    if let Ok(mut pending) = lock.try_lock()
+        && !*pending
+    {
+        *pending = true;
+        cv.notify_one();
+    }
+}
+
 pub(crate) fn submission() {
     if SENT.load(std::sync::atomic::Ordering::Acquire) != APPLIED.load(Relaxed) {
         try_drain_sent();
     }
-    static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
     if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
         return;
     }
-    with_mips(|m| m.store.trim());
-    if compact_enabled() {
-        check_compaction();
+    if compact_sync_mode() {
+        with_mips(|m| m.store.trim());
+        if compact_enabled() {
+            check_compaction();
+        }
+    } else {
+        wake_mip_maintenance();
     }
 }
 

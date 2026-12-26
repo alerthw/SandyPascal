@@ -295,6 +295,10 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, pressure: bool) -> bo
 static ON_RAM_PRESSURE: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
 static LOW_RAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+pub(crate) fn low_ram() -> bool {
+    LOW_RAM.load(Ordering::Relaxed)
+}
+
 /// Register a non-blocking callback notified once per second when host RAM
 /// headroom drops below the low-RAM floor (upstream `7d3ebbb6`).
 pub fn on_ram_pressure(report: fn(bool)) {

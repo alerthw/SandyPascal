@@ -108,6 +108,15 @@ impl GraphicsState {
             && self.depth_format != DXGI_FORMAT_UNKNOWN
             && self.targets.NumRenderTargets > 0
     }
+
+    /// Depth-only shadow-map / prepass caster (`DepthEnable == true`, valid depth
+    /// format, zero color render targets). Redrawn every frame without persistent
+    /// UAV/bake state, so compiling asynchronously in-world avoids 1–2 s stalls.
+    pub(crate) fn is_depth_only_shadow(&self) -> bool {
+        self.depth.DepthEnable.as_bool()
+            && self.depth_format != DXGI_FORMAT_UNKNOWN
+            && self.targets.NumRenderTargets == 0
+    }
 }
 
 /// Integer render target formats: D3D12 cannot blend into them.

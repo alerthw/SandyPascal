@@ -16,6 +16,8 @@ use crate::object::{
     guid,
 };
 
+mod texture_at_cache;
+
 /// The interfaces every device child also answers for.
 pub(crate) const PAGEABLE_IIDS: [Iid; 3] = [
     guid(
@@ -3285,8 +3287,6 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let key = placed_desc_key(desc);
-    let desc = &key;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
     #[cfg(feature = "diagnostics")]
@@ -3304,6 +3304,17 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
+    if texture_at_cache::enabled() {
+        texture_at_cache::lookup(address, &key, texture_at_table)
+    } else {
+        texture_at_table(address, &key)
+    }
+}
+
+/// Look up or create the placed resource under the shared table's lock.
+/// The description has already been canonicalized by [`placed_desc_key`].
+fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&r) = map.get(&(address, *desc)) {
         return Some(r as This);
     }

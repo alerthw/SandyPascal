@@ -37,6 +37,23 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod prebind;
+
+/// `LARP_ASYNC_SHADOW_PSO` (default ON; set `0`/`off` to disable): allows unseen
+/// depth-only shadow-caster PSOs (`DepthEnable == true && rts == 0`, non-lasting)
+/// to compile asynchronously on background workers once in-world instead of
+/// freezing the draw thread for 1–1.8 s per unseen shadow mesh PSO.
+fn async_shadow_pso() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_ASYNC_SHADOW_PSO") {
+        Ok(v) => {
+            let v = v.trim();
+            !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off") && !v.eq_ignore_ascii_case("false")
+        }
+        Err(_) => true,
+    })
+}
+
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
 const TIER_NONE: u8 = 0;
 /// Previously drawn in an earlier session (`drawn-pipelines.txt`), bake, or cull.
@@ -331,7 +348,7 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
-    fn make(&self) {
+    fn make(&self, prebind_on_worker: bool) {
         if self.made.get().is_some() {
             return;
         }
@@ -420,6 +437,9 @@ impl Pending {
             asked
         };
         if keep {
+            if prebind_on_worker && (compute || keep_preload) && let Some(p) = made.as_ref() {
+                prebind::record(self, p);
+            }
             let kept = if compute {
                 &KEPT_COMPUTE
             } else if keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX {
@@ -499,9 +519,10 @@ impl Pending {
     /// asynchronously without stalling the frame.
     fn is_async_geometry(&self) -> bool {
         !self.lasting()
-            && self
-                .graphics_state()
-                .is_some_and(GraphicsState::is_depth_tested_geometry)
+            && self.graphics_state().is_some_and(|g| {
+                g.is_depth_tested_geometry()
+                    || (async_shadow_pso() && !startup_active() && g.is_depth_only_shadow())
+            })
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -1104,7 +1125,7 @@ fn claim(p: &Pending) -> bool {
 /// made" line after it never came).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    p.make();
+    p.make(false);
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
@@ -1488,6 +1509,7 @@ fn progress() {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     HOLD.store(false, Ordering::Relaxed);
+                    prebind::finish();
                     AVAILABLE.notify_all();
                     sync_driver_compiler_priority(false);
                     tracing::info!(
@@ -1523,6 +1545,7 @@ fn progress() {
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         HOLD.store(false, Ordering::Relaxed);
+        prebind::finish();
         AVAILABLE.notify_all();
     }
 }
@@ -1756,7 +1779,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+            p.make(false);
         }
         return;
     }
@@ -2316,7 +2339,7 @@ fn workers() -> bool {
                         };
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
-                        p.make();
+                        p.make(prebind::enabled());
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);

@@ -278,7 +278,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             _ => None,
         },
         Target::DrawScale => parse_scale_env(&text, 0.05, 1.50),
-        Target::ShadowRendering | Target::SunShadowTile | Target::MirrorScale | Target::RainFix => None,
+        Target::ShadowRendering | Target::SunShadowTile | Target::MirrorScale | Target::RainFix | Target::AmbientPreset => None,
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
     };
     match value {
@@ -343,6 +343,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
+        Target::AmbientPreset => larp_gpu::ambient::set_lighting_preset(value.map(|v| v as u8)),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -355,6 +356,7 @@ fn ours_status(target: Target) -> String {
             "Rain Fix unavailable. Requires the weather hook for build 1.0.2.1.".into()
         }
         Target::RainFix => String::new(),
+        Target::AmbientPreset => larp_gpu::ambient::lighting_preset_status(),
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameWarp => larp_gpu::framewarp::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
@@ -722,7 +724,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::CrowdDensity
             | Target::ShadowRendering | Target::SunShadowTile | Target::MirrorScale
             | Target::TrafficDensity
-            | Target::RainFix => None,
+            | Target::RainFix
+            | Target::AmbientPreset => None,
         }
     }
 }
@@ -760,7 +763,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::CrowdDensity
             | Target::ShadowRendering | Target::SunShadowTile | Target::MirrorScale
             | Target::TrafficDensity
-            | Target::RainFix => {}
+            | Target::RainFix
+            | Target::AmbientPreset => {}
         }
     }
 }

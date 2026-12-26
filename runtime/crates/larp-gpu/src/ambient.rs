@@ -155,10 +155,61 @@ fn floor_min() -> f32 {
     })
 }
 
-/// Opt-in extra chromatic probe leak scrubber (`LARP_AMBIENT_CHROMA_SCRUB=1`).
+/// Opt-in/default chromatic probe leak scrubber (`LARP_AMBIENT_CHROMA_SCRUB=0` disables).
+/// Enabled by default on Pascal to eliminate 8x8 checkerboard cubes and rainbow/acid
+/// BVH-miss reflection blotches on cars, wet roads, glass, and night scenes.
 fn chroma_scrub() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_AMBIENT_CHROMA_SCRUB").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("LARP_AMBIENT_CHROMA_SCRUB") {
+        Ok(v) => {
+            let v = v.trim();
+            !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off") && !v.eq_ignore_ascii_case("false")
+        }
+        Err(_) => true,
+    })
+}
+
+/// Live F10 lighting preset:
+/// `0` = default / env (`LARP_AMBIENT` / `LARP_AMBIENT_FLOOR`),
+/// `1` = day / indoor (warmer interior fill),
+/// `2` = night / contrast (deep night shadows + tighter night reflection clamp).
+static LIGHTING_PRESET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_lighting_preset(choice: Option<u8>) {
+    let mode = match choice {
+        Some(1) => 1,
+        Some(2) => 2,
+        _ => 0,
+    };
+    let prev = LIGHTING_PRESET.swap(mode, std::sync::atomic::Ordering::Relaxed);
+    if prev != mode {
+        tracing::info!(mode, "ambient: lighting preset updated live from F10 menu");
+    }
+}
+
+pub fn lighting_preset_status() -> String {
+    if !on() {
+        "inactive (DXR 1.1 hardware or LARP_AMBIENT=0)".to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// Resets cached world-sky readiness after a renderer/settings reset so the next
+/// `SkyCube` pass cleanly re-samples sky irradiance before `Resolve`/`RayMiss` run.
+pub fn reset_sky() {
+    SKY_READY.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn effective_lighting(base_level: f32, base_floor: f32) -> (f32, f32, f32) {
+    match LIGHTING_PRESET.load(std::sync::atomic::Ordering::Relaxed) {
+        // Day / indoor: stronger indoor ambient bounce, standard reflection ceiling
+        1 => (0.60, 0.012, 1.0),
+        // Night / contrast: deep night shadows, tight night reflection clamp
+        2 => (0.18, 0.0015, 0.72),
+        // Default / launcher profile
+        _ => (base_level, base_floor, 1.0),
+    }
 }
 
 const SOURCE: &str = r#"
@@ -303,10 +354,12 @@ float3 limit_isolated(float3 c, uint2 p, uint lane, inout bool modified) {
     miss_peak[lane] = float3(peak, hue);
     GroupMemoryBarrierWithGroupSync();
 
-    // AlphaSky only. Mixed red/green blocks on dark glass can each have
-    // several same-colour neighbours, defeating the single-spike test.
-    bool glass = refl_cap_mult > 0.95 && world[3].a < 0.14;
-    bool check_mix = glass && peak > 0.005 && abs(hue.x) > 0.30;
+    // Scrub mixed opposing-hue 8x8 checkerboard blocks on BOTH opaque reflections
+    // (`RayMiss`: car paint, wet asphalt/floors) AND glass (`AlphaSky`), day or night
+    // (including dark daytime garages where `world[3].a >= 0.14`).
+    bool is_refl = refl_cap_mult > 0.50;
+    float hue_mag = max(abs(hue.x), abs(hue.y));
+    bool check_mix = is_refl && peak > 0.004 && hue_mag > 0.26;
     [branch] if (chroma_scrub > 0.5 && (peak > 0.08 || check_mix)) {
         // Shift the window inward on tile edges. An ordinary clipped
         // radius-one stencil has only three neighbors at 8x8 corners, so
@@ -325,7 +378,9 @@ float3 limit_isolated(float3 c, uint2 p, uint lane, inout bool modified) {
                 float3 sample_data = miss_peak[q.y * 8u + q.x];
                 float v = all(q == local) ? 0.0 : sample_data.x;
                 float2 diff = abs(sample_data.yz - hue);
-                opposite += float(v > peak * 0.20 && sample_data.y * hue.x < -0.09);
+                bool opp_rg = sample_data.y * hue.x < -0.09;
+                bool opp_bg = sample_data.z * hue.y < -0.10;
+                opposite += float(v > peak * 0.18 && (opp_rg || opp_bg));
                 support += float(v > peak * 0.25 && max(diff.x, diff.y) < 0.24);
                 second = max(second, min(first, v));
                 first = max(first, v);
@@ -342,16 +397,15 @@ float3 limit_isolated(float3 c, uint2 p, uint lane, inout bool modified) {
                 c *= cap / peak;
             }
             float chroma = max(abs(hue.x), abs(hue.y));
-            // Keep coherent tail lamps, neutral highlights, daylight and
-            // opaque surfaces. Use the existing tile, no new texture reads.
+            // Keep coherent tail lamps and single-color reflections while scrubbing
+            // opposing-hue checkerboard tiles on car bodies, wet roads, and glass.
             if (check_mix && opposite >= 2.0) {
-                float conflict = saturate((opposite - 1.0) * 0.45);
-                float weight = conflict * smoothstep(0.30, 0.70, abs(hue.x))
-                    * (1.0 - smoothstep(0.045, 0.14, world[3].a));
-                c = lerp(c, dot(c, LUMA).xxx, weight * 0.88);
+                float conflict = saturate((opposite - 1.0) * 0.48);
+                float weight = conflict * smoothstep(0.26, 0.64, hue_mag);
+                c = lerp(c, dot(c, LUMA).xxx, weight * 0.92);
                 modified = true;
             } else if (peak > 0.08 && support < 2.0 && chroma > 0.45) {
-                float pull = saturate((chroma - 0.45) * 2.0) * (0.70 - support * 0.28);
+                float pull = saturate((chroma - 0.45) * 2.0) * (0.72 - support * 0.28);
                 c = lerp(c, dot(c, LUMA).xxx, pull);
                 modified = true;
             }
@@ -376,17 +430,32 @@ float3 tame_miss_spike(float3 c, out bool modified) {
     }
 #endif
     float peak = max(c.r, max(c.g, c.b));
-    // Scrub dim, heavily saturated BVH-miss rainbow/acid blotches on night glass /
-    // car windows AND inside dark daytime interiors (`AlphaSky` / `RayMiss`), while
-    // keeping daytime sky/water colors and bright neon/taillight reflections untouched.
+    // Scrub saturated BVH-miss rainbow/acid blotches on night glass, car paint,
+    // wet roads, and dark daytime interiors (`AlphaSky` / `RayMiss`), including
+    // bright neon-acid aliased probe garbage after settings changes, while keeping
+    // natural sky/water reflections and warm/white streetlights intact.
     if (chroma_scrub > 0.5 && peak > 1e-4) {
-        float night = 1.0 - smoothstep(0.03, 0.14, world[3].a);
+        float night = 1.0 - smoothstep(0.03, 0.16, world[3].a);
         float min_c = min(c.r, min(c.g, c.b));
         float sat = (peak - min_c) / max(peak, 1e-5);
-        float dim_mask = 1.0 - smoothstep(0.20, 0.45, peak);
-        float night_pull = night * dim_mask * saturate((sat - 0.28) / 0.35) * 0.90;
-        float indoor_dim = 1.0 - smoothstep(0.06, 0.35, peak);
-        float indoor_pull = (1.0 - night) * indoor_dim * saturate((sat - 0.52) / 0.30) * 0.80;
+        // Impossible BVH-miss garbage channel ratios (acid-green, magenta/violet, electric-cyan)
+        // escape a low peak ceiling at night (~40x auto-exposure). Neutralize them at any peak.
+        bool acid_green = c.g > 2.5 * max(c.r, c.b) && c.g > 0.015;
+        bool magenta_junk = c.g < 0.42 * min(c.r, c.b) && max(c.r, c.b) > 0.015;
+        bool cyan_junk = c.r < 0.30 * min(c.g, c.b) && max(c.g, c.b) > 0.015 && (night > 0.35 || peak < 0.90);
+        if (acid_green || magenta_junk || cyan_junk) {
+            float l = dot(c, LUMA);
+            c = lerp(c, l.xxx, 0.90);
+            peak = max(c.r, max(c.g, c.b));
+            min_c = min(c.r, min(c.g, c.b));
+            sat = (peak - min_c) / max(peak, 1e-5);
+            modified = true;
+        }
+        // Extended night dim_mask covers mid-bright rainbow blotches under night exposure.
+        float dim_mask = 1.0 - smoothstep(0.35, 1.40, peak);
+        float night_pull = night * dim_mask * saturate((sat - 0.26) / 0.34) * 0.90;
+        float indoor_dim = 1.0 - smoothstep(0.08, 0.45, peak);
+        float indoor_pull = (1.0 - night) * indoor_dim * saturate((sat - 0.48) / 0.30) * 0.82;
         float pull = max(night_pull, indoor_pull);
         if (pull > 0.01) {
             float l = dot(c, LUMA);
@@ -483,6 +552,33 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
     int2 p = int2(at.xy);
     float3 was = unpack(light[p]);
+    bool was_sanitized = false;
+    if (any((asuint(was) & 0x7fffffffu) >= 0x7f800000u)) {
+        was = 0.0;
+        was_sanitized = true;
+    }
+    was = max(was, 0.0);
+    // Filter corrupted/aliased probe garbage channels (ported from PascalVODKA):
+    // magenta/violet, electric-blue, acid-green, and electric-cyan spikes left by
+    // unbuilt or recently-reset screen probes.
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) {
+        was = 0.0;
+        was_sanitized = true;
+    }
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) {
+        was = 0.0;
+        was_sanitized = true;
+    }
+    if (chroma_scrub > 0.5) {
+        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) {
+            was = 0.0;
+            was_sanitized = true;
+        }
+        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) {
+            was = 0.0;
+            was_sanitized = true;
+        }
+    }
     float ref = max(world[3].a, 0.05);
     float3 floor_rgb = max(world[3].rgb * level, float3(1.0, 0.96, 0.92) * floor_min);
     // Bright neutral probe leaks can wash out fine silhouettes even when
@@ -518,7 +614,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         // Fast path: if probe is already cleanly above the ambient floor and
         // needed no modification, skip depth-AO sampling.
         if (all(was >= floor_rgb)) {
-            if (high_chroma || over_soft) {
+            if (was_sanitized || high_chroma || over_soft) {
                 light[p] = pack(was);
             }
             return;
@@ -685,7 +781,7 @@ pub(crate) struct Views {
     pub(crate) slices: u32,
 }
 
-fn build_constants(level: f32, constant: f32, size: [u32; 2], refl_cap_mult: f32) -> [u32; 12] {
+fn build_constants(level: f32, constant: f32, size: [u32; 2], refl_cap_mult: f32, floor: f32) -> [u32; 12] {
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
     let mut words = [0u32; 12];
@@ -696,7 +792,7 @@ fn build_constants(level: f32, constant: f32, size: [u32; 2], refl_cap_mult: f32
     words[7] = size[1];
     words[8] = 1.80f32.to_bits(); // world-space probe peak ceiling (preserves sunlit bounce, tames extreme sky leaks)
     words[9] = refl_cap_mult.to_bits();
-    words[10] = floor_min().to_bits();
+    words[10] = floor.to_bits();
     words[11] = if chroma_scrub() { 1.0f32 } else { 0.0f32 }.to_bits();
     words
 }
@@ -708,11 +804,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
-    let (level, constant) = match set() {
+    let (base_level, constant) = match set() {
         Set::Off => return false,
         Set::Estimate(level) => (level, 0.0f32),
         Set::Constant(level) => (0.0, level),
     };
+    let (level, floor, refl_scale) = effective_lighting(base_level, floor_min());
     if role != Role::SkyCube && constant == 0.0 && !SKY_READY.load(Ordering::Relaxed) {
         return false;
     }
@@ -721,8 +818,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         return false;
     }
     let refl_cap_mult = match role {
-        Role::RayMiss => 0.85f32,
-        Role::AlphaSky => 1.00f32,
+        Role::RayMiss => 0.85f32 * refl_scale,
+        Role::AlphaSky => 1.00f32 * refl_scale,
         _ => 0.0f32,
     };
     static SAID_ROLES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -742,7 +839,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     list.note_gpu_work();
     list.keep(&pass.world);
-    let words = build_constants(level, constant, views.size, refl_cap_mult);
+    let words = build_constants(level, constant, views.size, refl_cap_mult, floor);
     let l = &list.list;
     // SAFETY: open command list with view heap set; `world` is kept alive by `list.keep`.
     unsafe {
@@ -825,6 +922,19 @@ mod tests {
         assert_eq!(role(b"CS_DeferredFallbacksAlpha_SkyProbe_abcd"), Some(Role::AlphaSky));
         assert_eq!(role(b"CS_AmbientMap_Generate_1"), None);
         assert_eq!(role(b"CS_CacheScreenSpaceRadiance_eed2fc35"), None);
+    }
+
+    #[test]
+    fn lighting_presets_and_sky_reset() {
+        set_lighting_preset(Some(1));
+        assert_eq!(effective_lighting(0.45, 0.008), (0.60, 0.012, 1.0));
+        set_lighting_preset(Some(2));
+        assert_eq!(effective_lighting(0.45, 0.008), (0.18, 0.0015, 0.72));
+        set_lighting_preset(None);
+        assert_eq!(effective_lighting(0.45, 0.008), (0.45, 0.008, 1.0));
+        SKY_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+        reset_sky();
+        assert!(!SKY_READY.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]

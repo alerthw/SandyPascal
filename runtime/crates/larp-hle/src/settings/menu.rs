@@ -226,7 +226,6 @@ const PRESET_KEYS: &[&str] = &[
     "directional_shadow_quality",
     "local_shadow_quality",
     "lighting_quality",
-    "reflection_quality",
     "mirror_quality",
     "particle_quality",
     "volumetrics_quality",
@@ -300,12 +299,16 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
             High | Ultra => "all",
             Custom => "default",
         },
-        "global_illumination_quality"
-        | "shadow_soft_shadows"
+        "global_illumination_quality" => match preset {
+            UltraLow | VeryLow | Low => "low",
+            PrettyLow | SandyPascalPc | Medium => "medium",
+            High | Ultra => "high",
+            Custom => "default",
+        },
+        "shadow_soft_shadows"
         | "directional_shadow_quality"
         | "local_shadow_quality"
         | "lighting_quality"
-        | "reflection_quality"
         | "particle_quality"
         | "volumetrics_quality"
         | "volumetrics_lighting_quality"
@@ -657,6 +660,7 @@ fn label_ru(key: &str, fallback: &'static str) -> &'static str {
         "hair_simulation_quality" => "Симуляция волос",
         "tex_lod_scale_global" => "Дистанция текстур (все)",
         "tex_lod_scale_mat_high" => "Дистанция текстур (выс.)",
+        "lighting_preset" => "Режим освещения (День/Ночь)",
         "tex_lod_scale_mat_med" => "Дистанция текстур (сред.)",
         "tex_lod_scale_mat_low" => "Дистанция текстур (низ.)",
         "tex_lod_scale_buildings" => "Дистанция текстур (здания)",
@@ -739,6 +743,8 @@ fn about_ru(key: &str, fallback: &'static str) -> &'static str {
         "sun_shadow_tile_cap" => "Максимальное разрешение одного каскада теней солнца.",
         "mirror_render_scale_cap" => "Ограничение разрешения отражений в зеркалах.",
         "rain_fix" => "Исправление дождя поверх лаунчера. Сюжетные миссии и катсцены сохраняют свою погоду.",
+        "lighting_preset" => "Живой баланс освещения Pascal (применяется за 1 кадр): «День / Интерьер» убирает темноту в помещениях, «Ночь / Контраст» углубляет ночные тени и гасит засветы отражений.",
+        "reflection_quality" => "Качество отражений (применяется после перезапуска, чтобы избежать кубиков и сбоя буферов на GTX 10).",
         "global_illumination_quality" => "Качество глобального освещения сцены.",
         "grass_lod" => "Множитель дальности отрисовки травы.",
         "lod_scale" => "Множитель дальности детализации объектов (меньше — ниже нагрузка на CPU).",
@@ -756,6 +762,9 @@ fn about_ru(key: &str, fallback: &'static str) -> &'static str {
 
 fn value_ru(text: &str) -> String {
     match text {
+        "default" => "По умолчанию".to_owned(),
+        "day / indoor" => "День / Интерьер".to_owned(),
+        "night / contrast" => "Ночь / Контраст".to_owned(),
         "off" => "Выкл.".to_owned(),
         "on" => "Вкл.".to_owned(),
         "low" => "Низкое".to_owned(),
@@ -1159,6 +1168,7 @@ fn commit_staged(s: &mut State) {
         }
     }
     if queued {
+        larp_gpu::ambient::reset_sky();
         QUEUED.store(true, std::sync::atomic::Ordering::Release);
     }
 }
@@ -2190,7 +2200,7 @@ mod tests {
         assert_eq!(get(&st, "shadow_rendering"), "all");
         assert_eq!(get(&st, "directional_shadow_quality"), "ultra");
         assert_eq!(get(&st, "lighting_quality"), "ultra");
-        assert_eq!(get(&st, "reflection_quality"), "ultra");
+        assert_eq!(get(&st, "global_illumination_quality"), "high");
         assert_eq!(get(&st, "max_tex_upgrades_per_frame"), "40");
         assert_eq!(get(&st, "bvh_quality"), "low"); // still untouched!
 

@@ -25,7 +25,7 @@ mod aftermath;
 mod allocators;
 mod askwhy;
 mod texheap;
-mod ambient;
+pub mod ambient;
 mod barriers;
 mod byteviews;
 mod cullfirst;

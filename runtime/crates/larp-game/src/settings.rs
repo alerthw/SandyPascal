@@ -81,6 +81,9 @@ pub enum Target {
     TrafficDensity,
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
     RainFix,
+    /// Live indirect-light / night-contrast preset (`larp_gpu::ambient::set_lighting_preset`):
+    /// 0 default / launcher, 1 day / indoor, 2 night / contrast.
+    AmbientPreset,
 }
 
 impl Target {
@@ -108,6 +111,7 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::RainFix => Some("launcher"),
+            Target::AmbientPreset => Some("default"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
         }
     }
@@ -135,7 +139,8 @@ impl Target {
             | Target::Hdr
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::RainFix => false,
+            | Target::RainFix
+            | Target::AmbientPreset => false,
         }
     }
 }
@@ -779,6 +784,16 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: None,
     },
+    Setting {
+        key: "lighting_preset",
+        page: Page::Picture,
+        label: "Lighting preset",
+        about: "Live Pascal indirect-light balance: default follows launcher, day / indoor lifts dark rooms, night / contrast deepens night shadows and tames reflections.",
+        target: Target::AmbientPreset,
+        choices: &[c("default", 0.0), c("day / indoor", 1.0), c("night / contrast", 2.0)],
+        when: When::Now,
+        env: None,
+    },
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     picture_field("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
     untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
@@ -786,7 +801,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
     untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
     untested("particle_quality", "Particle quality", "Quality of particles.", 0x4c0, Kind::I32, QUALITY, When::Now),
-    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Reset),
+    untested("reflection_quality", "Reflection quality", "Quality of reflections (applies on restart to prevent corrupted/blocky Pascal reflection buffers and crashes).", 0x4c4, Kind::I32, QUALITY, When::Start("changing reflection quality during play corrupts aliased reflection buffers on Pascal and can crash")),
     untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset),
     untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
     untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
