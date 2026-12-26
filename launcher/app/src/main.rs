@@ -224,6 +224,15 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
 
     let eng = load_engine(paths);
 
+    // Clean up any orphaned meshemu-conv helper left by a crashed run so
+    // it cannot hold an inherited write handle on latest.log.
+    if !find_pids("meshemu-conv.exe").is_empty() {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/IM", "meshemu-conv.exe"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+
     let log_file = File::create(&paths.latest_log)
         .map_err(|e| format!("Не удалось создать latest.log: {e}"))?;
     let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
@@ -238,6 +247,7 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
         .env("LARP_CACHE_DIR", &cache_dir)
         .env("LARP_DATA_DIR", &data_dir)
         .env("VODKA_LOG_DIR", &logs_dir)
+        .env("LARP_LANG", if language::is_english(&paths.local_root) { "en" } else { "ru" })
         .env("LARP_FSR_PATH", paths.vodka_dir.join("fsr"))
         .env("LARP_ASYNC_COMPUTE", b(eng.async_compute))
         .env("LARP_SUBMIT_AHEAD", b(eng.submit_ahead))

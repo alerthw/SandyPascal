@@ -94,6 +94,13 @@ fn architecture(s: &str) -> &'static str {
             }
         }
     }
+    for k in ["RX 4", "RX 5"] {
+        if let Some((_, tail)) = s.split_once(k) {
+            if tail.bytes().take_while(u8::is_ascii_digit).count() == 2 {
+                return "Polaris";
+            }
+        }
+    }
     "—"
 }
 fn resolve(mode: &str, can: bool, kind: &str) -> Res<&'static str> {
@@ -237,14 +244,37 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     let workers = threads.saturating_sub(if limited { 3 } else { 2 }).clamp(1, 24).min(cores);
     // Intel Arc's IGC shader compiler uses heavy per-worker LLVM heaps; cap at 2
     // concurrent startup compilers on <=16 GB RAM so Windows never pagefile-thrashes.
+    // On <=16 GB RAM systems (including 4C/8T Ivy Bridge and 8C/16T Sandy Bridge),
+    // also bound concurrent PSO workers so Windows physical RAM never dips into thrashing.
     let workers = if intel && (ram == 0 || ram <= 20_000) {
         workers.min(2)
+    } else if cores <= 4 && (ram == 0 || ram <= 20_000) {
+        workers.min(3)
     } else if low || !nvidia {
         workers.min(4)
+    } else if ram > 0 && ram <= 20_000 {
+        workers.min(6)
     } else {
         workers
     };
-    let world = if limited || low || !nvidia { 1 } else { (cores / 4).clamp(1, 2) };
+    let world = if intel || threads <= 4 || low {
+        1
+    } else if cores <= 5 {
+        2
+    } else if cores <= 9 {
+        4
+    } else {
+        (cores / 2).clamp(2, 6)
+    };
+    // Bound retained texture mip footprint across ALL GPUs/RAM tiers (prevents
+    // 6 GB Intel Arc A380 WDDM TDR and 16 GB RAM commit exhaustion on all cards).
+    let kept_mips_mb: u64 = if (1..=6144).contains(&vram) || g["uma"] == true {
+        64
+    } else if (1..=20_000).contains(&ram) || (1..=8192).contains(&vram) {
+        128
+    } else {
+        256
+    };
     let scale_num = if scale == "F10" { "F10" } else { scale_env(scale) };
     Ok(json!({
         "gpu": g,
@@ -259,6 +289,7 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
         "arc_safe": intel && matches!(arch, "Alchemist" | "Battlemage"),
         "low_pascal": pascal && (1..=6144).contains(&vram),
         "pascal": pascal,
+        "kept_mips_mb": kept_mips_mb,
         "lazy": lazy,
         "preload_no_depth": preload_no_depth,
         "audio_dedicated_core": audio_dedicated_core,
@@ -399,15 +430,31 @@ pub fn cache(p: &Paths, plan: &Plan) -> PathBuf {
 }
 pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
     let a = &plan.0;
+    let use_meshemu = text(&a["mesh"]) == "emulated" && p.vodka_dir.join("d3d12.dll").is_file();
     cmd.env("LARP_SHADER_REPLACE", shader_pack(p.vodka_dir.join("shader-replace"), &p.local_root)?)
         .env("SP_CPU", text(&a["cpu"]))
         .env("SP_MESH", text(&a["mesh"]))
         .env("SP_LUID", text(&a["gpu"]["luid"]))
         .env("SP_TELEMETRY", p.local_root.join("status.json"))
+        // Universal MeshEmu routing: enable single-step corner meshemu ONLY for
+        // non-mesh GPUs (Pascal/Polaris/RDNA1) when d3d12.dll proxy is present;
+        // strictly disable on native mesh GPUs (RTX 20-50, GTX 16, RX 6000+, Arc).
+        .env("LARP_MESHEMU", if use_meshemu { "1" } else { "0" })
         // Always keep RT skip guards off so unbuilt-RT passes never blank the 3D scene
         .env("LARP_SKIP_UNBUILT_RT", "0")
         .env("LARP_SKIP_RT_SHADOW_PREP", "0")
-        .env("LARP_SKIP_DEAD_RT", "0");
+        .env("LARP_SKIP_DEAD_RT", "0")
+        // Universal v1.0.7 stability & CPU/RAM optimizations across all GPUs/CPUs
+        .env("LARP_TEXTURE_AT_CACHE", "1")
+        .env("LARP_ADAPTIVE_MIP_LIMITS", "1")
+        .env("LARP_PSO_PREBIND", "1")
+        .env("LARP_ASYNC_SHADOW_PSO", "0")
+        .env("LARP_AMBIENT_CHROMA_SCRUB", "1")
+        .env("LARP_USER_EVENT", "1")
+        .env("LARP_USER_SEMAPHORE", "1");
+    if use_meshemu {
+        cmd.env("LARP_MESH_CORNER", "1");
+    }
     if a["scale"] == "F10" {
         if let Some(r) = ini::parse_settings_ini(&p.settings_ini)
             .into_iter()
@@ -420,10 +467,7 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             // Async compute off alone still creates two direct queues.
             cmd.env("LARP_ONE_QUEUE", "1");
         }
-        if a["low_pascal"] == true {
-            // Bound optional retention, without changing resolution or the saved mip bias.
-            cmd.env("LARP_KEPT_MIPS_MB", "64");
-        }
+        cmd.env("LARP_KEPT_MIPS_MB", a["kept_mips_mb"].to_string());
         if a["lazy"] == true {
             cmd.env("LARP_LAZY_PIPELINES", "1");
         }
@@ -602,6 +646,7 @@ fn profiles_by_vendor_and_capabilities() {
     let arc_plan = derive(&arc, &c).unwrap();
     assert_eq!(arc_plan["arch"], "Alchemist");
     assert_eq!(arc_plan["arc_safe"], true);
+    assert_eq!(arc_plan["kept_mips_mb"], 64);
     let mut moved = c.clone();
     moved["gpu"] = json!("10de-1c03-0-0");
     moved["mode"] = json!("performance");
@@ -613,6 +658,27 @@ fn profiles_by_vendor_and_capabilities() {
     assert_eq!(arc_plan["workers"], 2);
     assert_eq!(arc_plan["subrender"], 5);
     assert_eq!(arc_plan["thin"], 5);
+
+    // Ivy Bridge 4C/8T + RTX 5050 8 GB + 16 GB RAM (GitHub Issue #7):
+    let ivy = json!({"avx":true,"native":false,"cores":4,"threads":8,"ram":16384,
+        "storage":[{"free":80000},{"free":80000}],
+        "gpus":[{"id":"rtx5050","name":"NVIDIA GeForce RTX 5050","vendor":0x10de,"dx12":true,"sm":102,"wave":true,"mesh":true,"vram":8192,"uma":false}]});
+    let ivy_plan = derive(&ivy, &c).unwrap();
+    assert_eq!(ivy_plan["arch"], "Blackwell");
+    assert_eq!(ivy_plan["mesh"], "native");
+    assert_eq!(ivy_plan["kept_mips_mb"], 128);
+    assert_eq!(ivy_plan["workers"], 3);
+    assert_eq!(ivy_plan["world"], 2);
+    assert_eq!(ivy_plan["thin"], 4);
+
+    // AMD Polaris RX 570 4 GB (GitHub Issue #6):
+    let rx570 = json!({"avx":true,"native":false,"cores":4,"threads":8,"ram":16384,
+        "storage":[{"free":80000},{"free":80000}],
+        "gpus":[{"id":"rx570","name":"Radeon RX 570 Series","vendor":0x1002,"dx12":true,"sm":102,"wave":true,"mesh":false,"vram":4096,"uma":false}]});
+    let rx570_plan = derive(&rx570, &c).unwrap();
+    assert_eq!(rx570_plan["arch"], "Polaris");
+    assert_eq!(rx570_plan["mesh"], "emulated");
+    assert_eq!(rx570_plan["kept_mips_mb"], 64);
 
     assert_eq!(tune_threads(4, 4, true), (5, 2));
     assert_eq!(tune_threads(4, 8, true), (5, 4));

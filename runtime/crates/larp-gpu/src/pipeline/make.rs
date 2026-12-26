@@ -39,19 +39,13 @@ use super::host::{GraphicsState, HostPipeline};
 
 mod prebind;
 
-/// `LARP_ASYNC_SHADOW_PSO` (default ON; set `0`/`off` to disable): allows unseen
-/// depth-only shadow-caster PSOs (`DepthEnable == true && rts == 0`, non-lasting)
-/// to compile asynchronously on background workers once in-world instead of
-/// freezing the draw thread for 1–1.8 s per unseen shadow mesh PSO.
+/// `LARP_ASYNC_SHADOW_PSO=1` (opt-in; default OFF): allows unseen depth-only
+/// `rts == 0` PSOs to compile asynchronously. Kept OFF by default because the
+/// main camera depth prepass is also `rts == 0` and skipping it drops G-buffer
+/// draws that depend on Z-equal depth tests.
 fn async_shadow_pso() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("LARP_ASYNC_SHADOW_PSO") {
-        Ok(v) => {
-            let v = v.trim();
-            !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off") && !v.eq_ignore_ascii_case("false")
-        }
-        Err(_) => true,
-    })
+    *ON.get_or_init(|| std::env::var_os("LARP_ASYNC_SHADOW_PSO").is_some_and(|v| v == "1"))
 }
 
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
@@ -126,9 +120,10 @@ fn preload_no_depth_mode() -> PreloadNoDepthMode {
 
 /// Minimum free physical RAM and Windows commit headroom required to keep
 /// unseen `graphics_no_depth` PSOs resident in RAM (4 GiB in `Auto`, 1.5 GiB
-/// in `All`; `drawn`/bake/cull use 2 GiB in `Auto`/`Shadows`/`Drawn`).
+/// in `Force`; previously `drawn`/bake/cull use 1 GiB physical floor so brief
+/// Windows file-cache dips never abort preloading known world PSOs).
 const PRELOAD_UNSEEN_FLOOR_BYTES: u64 = 4 << 30;
-const PRELOAD_DRAWN_FLOOR_BYTES: u64 = 2 << 30;
+const PRELOAD_DRAWN_FLOOR_BYTES: u64 = 1024 << 20;
 const PRELOAD_ALL_FLOOR_BYTES: u64 = 1536 << 20;
 
 fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {

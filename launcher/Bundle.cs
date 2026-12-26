@@ -7,10 +7,10 @@ using System.Globalization;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("SandyPascal")]
-[assembly: AssemblyVersion("1.0.6.0")]
+[assembly: AssemblyVersion("1.0.7.0")]
 [assembly: AssemblyProduct("SandyPascal Edition")]
 internal static class Bundle {
-    const string Version = "1.0.6";
+    const string Version = "1.0.7";
     static bool Ready(string dir) {
         foreach(var name in new[]{"SandyPascal.exe","sp-probe.exe","runtime/vodka.exe","runtime/SDL3.dll","runtime/D3D12/D3D12Core.dll","runtime/bindings.ini","runtime/mods/ViceHook.dll","runtime/mods/SandyTelemetry.asi"})
             if(!File.Exists(Path.Combine(dir,name)))return false;

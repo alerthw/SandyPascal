@@ -5,11 +5,11 @@
 
 **A Windows launcher for GTA VI with support for older CPUs and GPUs**
 
-Windows x64 &nbsp; · &nbsp; v1.0.5 Beta &nbsp; · &nbsp; English / Русский
+Windows x64 &nbsp; · &nbsp; v1.0.7 Beta &nbsp; · &nbsp; English / Русский
 
-### [Download SandyPascal.exe](https://github.com/alerthw/SandyPascal/releases/download/v1.0.5/SandyPascal.exe)
+### [Download Portable ZIP (v1.0.7)](https://github.com/alerthw/SandyPascal/releases/download/v1.0.7/SandyPascal-v1.0.7-win64.zip)
 
-[Portable ZIP](https://github.com/alerthw/SandyPascal/releases/download/v1.0.5/SandyPascal-v1.0.5-win64.zip) &nbsp; · &nbsp; [Release notes](https://github.com/alerthw/SandyPascal/releases/tag/v1.0.5) &nbsp; · &nbsp; [Русская инструкция](README.ru.md)
+[Release notes](https://github.com/alerthw/SandyPascal/releases/tag/v1.0.7) &nbsp; · &nbsp; [Русская инструкция](README.ru.md)
 </div>
 
 ![SandyPascal home screen](docs/home-en.png)
@@ -18,9 +18,16 @@ SandyPascal pairs a graphical launcher with an adapted VODKA runtime. It can tra
 
 **Bring your own game files.** The supported target is the Series S build **1.0.2.1** with accessible game files. This unofficial project is independent of Rockstar Games and Take-Two.
 
-## Updating to 1.0.5
+## Updating to 1.0.7
 
-Open the new single EXE or extract the full ZIP into a fresh folder. Keep the launcher, runtime and shader pack together. Existing v1.0.3 and v1.0.4 shader and DirectStorage caches are reused automatically with zero rebuild. **v1.0.5** fixes Intel Arc + 16 GB RAM startup stalls and RAM exhaustion (enabling selective lazy startup ~2,000–2,500 pipelines instead of 83,489, drawn-only PSO preloading, 2-worker Intel Arc cap, and 1-worker critical-RAM throttling), fixes misaligned 16:10 / ultrawide HUD scaling when Windows maps the game near `0x7ffff4f80000` (allocating HUD stubs below the image when above overflows), fixes in-world black/unloaded character & world pipelines (keeping on-screen requested pipeline workers alive at 0% idle CPU instead of dropping to 1 thread), removes spurious `<5` subrender clamp warnings, and ships the **Hybrid 13.2** runtime optimizations (per-table rewrite barrier `0.00 ms`, smoothed VRAM compaction with `no_room=0`, queue run coalescing, unified prelude command list, HUD-less FSR Frame Generation with high-resolution waitable timer pacer, and improved dim indoor chroma-scrub). Run `SandyPascal.exe --preflight` from the extracted ZIP to check the hardware profile, runtime version and shader hashes without starting the game.
+Extract the full portable ZIP into a fresh folder (or use the launcher's built-in auto-updater). Keep the launcher, runtime, and shader pack together. Existing shader and DirectStorage caches are reused automatically with **0% rebuild**.
+
+**What's new in v1.0.7 (Hybrid 32 Universal):**
+- **Universal GPU Mesh Shader routing:** Bundles the single-step corner `meshemu` D3D12 proxy for non-mesh GPUs (NVIDIA Pascal GTX 10 / P106, AMD Polaris RX 400–500, RDNA 1 RX 5000) while **automatically bypassing it** via hardware `D3D12_OPTIONS7` probing on native mesh-shader GPUs (RTX 20–50, GTX 16, RX 6000–9000, Intel Arc A/B) and on Wine/Proton (`vkd3d-proton`).
+- **Fixed linear `+75 MB/min` `Pool::Bind` VRAM/RAM leak & Ultra crash:** Bounded `CardConstPool` (32 MiB) and `IndirectSparePool` (32 MiB) return idle `HostList` buffers immediately instead of leaking past 1 GB VRAM and hitting `E_OUTOFMEMORY` on 16 GB RAM / 6–8 GB VRAM systems.
+- **OOM-safe F10 graphics presets + Bilingual EN/RU F10 menu:** The in-game **F10** settings overlay now automatically follows the launcher language (`LARP_LANG=en|ru`) or Windows locale instead of showing Russian to everyone, and High/Ultra presets safely fit 8 GB VRAM with live mip re-trimming.
+- **Clean reflections & zero mid-game depth-prepass pop-ins:** Eliminates blocky 8×8 reflection cubes and rainbow/acid reflections (`ambient` chroma scrub + `RayMiss` filtering + live Day/Night lighting preset), lowers the `drawn-pipelines.txt` preload RAM floor to 1 GiB, and disables unsafe camera depth-prepass skipping by default.
+- **CPU, Intel Arc 6 GB & 4C/8T stability:** Enables `LARP_USER_EVENT=1`, `LARP_USER_SEMAPHORE=1`, `LARP_TEXTURE_AT_CACHE=1`, `LARP_ADAPTIVE_MIP_LIMITS=1`, `LARP_PSO_PREBIND=1`, caps `LARP_KEPT_MIPS_MB=64` on all `<= 6 GB` VRAM GPUs (including Intel Arc A380 & P106-100) and `128` on `<= 16 GB` RAM, and fixes the ~5-second startup `int3` crash (`view_constants_written`).
 
 ## Play in three steps
 
@@ -28,7 +35,7 @@ Open the new single EXE or extract the full ZIP into a fresh folder. Keep the la
 2. **Connect your game.** Check the folder found by the launcher. To skip the search, click **Choose file…** and select **game_scarlett_master.exe**. Leave the hardware options on **Auto** and click **Confirm and continue**.
 3. **Click Play.** The launcher remembers your selection on this PC. The first run can take longer while shaders and pipelines are prepared.
 
-Use the language menu in the title bar or setup window to switch between **System**, **English** and **Русский**. System follows the Windows display language and falls back to English. This changes the launcher interface only.
+Use the language menu in the title bar or setup window to switch between **System**, **English** and **Русский**. System follows the Windows display language and falls back to English. This now updates **both** the launcher UI and the in-game **F10** settings menu.
 
 <details>
 <summary><b>See the first launch screen</b></summary>

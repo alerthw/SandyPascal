@@ -20,16 +20,117 @@ use windows::core::{Interface, s};
 
 use crate::host::{HostList, host};
 
-fn meshemu_disabled() -> bool {
-    std::env::var("LARP_MESHEMU")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-        || std::env::var("SP_MESH").is_ok_and(|v| v.trim().eq_ignore_ascii_case("emulated"))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MeshemuPolicy {
+    ForceOn,
+    ForceOff,
+    Auto,
+}
+
+fn meshemu_policy() -> MeshemuPolicy {
+    if let Ok(v) = std::env::var("LARP_MESHEMU") {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => return MeshemuPolicy::ForceOff,
+            "1" | "on" | "true" | "yes" => return MeshemuPolicy::ForceOn,
+            "auto" | "" => {}
+            _ => {}
+        }
+    }
+    if let Ok(v) = std::env::var("SP_MESH") {
+        match v.trim().to_ascii_lowercase().as_str() {
+            // Native hardware Mesh Shaders (RTX 20-50, GTX 16, RX 6000-9000, Intel Arc):
+            // NEVER intercept d3d12.dll with the Pascal mesh-emulation proxy.
+            "native" => return MeshemuPolicy::ForceOff,
+            // Non-mesh GPU selected by universal launcher (GTX 10, RX 400/500, RX 5000):
+            // use meshemu proxy automatically on native Windows (opt-in on Wine/Proton).
+            "emulated" => {
+                return if crate::host::on_wine() {
+                    MeshemuPolicy::ForceOff
+                } else {
+                    MeshemuPolicy::ForceOn
+                };
+            }
+            _ => {}
+        }
+    }
+    MeshemuPolicy::Auto
+}
+
+/// Probes System32 `d3d12.dll` + DXGI to check whether the host GPU already has
+/// native hardware Mesh Shaders (RTX 20-50, GTX 16, RX 6000-9000, Intel Arc).
+/// Returns `Some(true)` if native Mesh Shaders are supported (bypass `meshemu`),
+/// `Some(false)` if not supported (enable `meshemu`), or `None` if undetermined.
+fn system_gpu_has_native_mesh_shaders(sys_d3d12: *mut std::ffi::c_void) -> Option<bool> {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+    if sys_d3d12.is_null() {
+        return None;
+    }
+    type CreateDeviceFn = unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL,
+        *const windows::core::GUID,
+        *mut *mut std::ffi::c_void,
+    ) -> windows::core::HRESULT;
+
+    // SAFETY: looking up standard D3D12CreateDevice export on loaded System32 d3d12.dll.
+    let proc = unsafe { GetProcAddress(sys_d3d12, c"D3D12CreateDevice".as_ptr().cast()) }?;
+    // SAFETY: exact Win32 signature of D3D12CreateDevice.
+    let create_device: CreateDeviceFn = unsafe { std::mem::transmute(proc) };
+    // SAFETY: standard DXGI factory creation.
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    let mut i = 0u32;
+    let mut found_hw = false;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(i) } {
+        i += 1;
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+            continue;
+        }
+        let mut raw_dev: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: passing valid IDXGIAdapter1* and ID3D12Device IID.
+        let hr = unsafe {
+            create_device(
+                adapter.as_raw(),
+                D3D_FEATURE_LEVEL_12_0,
+                &ID3D12Device::IID,
+                &mut raw_dev,
+            )
+        };
+        if hr.is_err() || raw_dev.is_null() {
+            continue;
+        }
+        // SAFETY: `raw_dev` is a newly created owned ID3D12Device COM pointer.
+        let dev = unsafe { ID3D12Device::from_raw(raw_dev) };
+        found_hw = true;
+        let mut opts7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        let supported = unsafe {
+            dev.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                (&raw mut opts7).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>() as u32,
+            )
+        }
+        .is_ok()
+            && opts7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+        if supported {
+            return Some(true);
+        }
+    }
+    found_hw.then_some(false)
 }
 
 /// The `d3d12.dll` module handle pinned by `apps/larp/src/delayload.rs`:
-/// - `<exe folder>\d3d12.dll` when present and `LARP_MESHEMU` is enabled;
-/// - `System32\d3d12.dll` (`LOAD_LIBRARY_SEARCH_SYSTEM32`) when `LARP_MESHEMU=0`
-///   or `SP_MESH=emulated` so a neighbouring proxy is bypassed cleanly;
+/// - `System32\d3d12.dll` (`LOAD_LIBRARY_SEARCH_SYSTEM32`) when `LARP_MESHEMU=0`,
+///   `SP_MESH=native`, running under Wine/Proton (unless explicitly forced), or
+///   when auto-probe detects native hardware Mesh Shaders (RTX 20-50, GTX 16,
+///   RX 6000-9000, Intel Arc);
+/// - `<exe folder>\d3d12.dll` when present and GPU lacks native Mesh Shaders
+///   (GTX 10 Pascal, GTX 9, RX 400/500, RX 5000) or `LARP_MESHEMU=1`;
 /// - `0` when no neighbouring proxy exists (default Windows resolution).
 pub(crate) fn proxy_module() -> usize {
     static PROXY: OnceLock<usize> = OnceLock::new();
@@ -38,13 +139,17 @@ pub(crate) fn proxy_module() -> usize {
         use windows_sys::Win32::System::LibraryLoader::{
             GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
         };
-        if meshemu_disabled() {
+        let load_system32 = || {
             let sys_name: Vec<u16> = "d3d12.dll".encode_utf16().chain([0]).collect();
             // SAFETY: NUL-terminated system DLL name; stays loaded for process lifetime.
-            let module = unsafe { LoadLibraryExW(sys_name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+            unsafe { LoadLibraryExW(sys_name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) }
+        };
+        let policy = meshemu_policy();
+        if policy == MeshemuPolicy::ForceOff {
+            let module = load_system32();
             tracing::info!(
                 loaded_system32 = !module.is_null(),
-                "mesh shaders: meshemu proxy disabled by LARP_MESHEMU=0 / SP_MESH=emulated; using System32 d3d12.dll"
+                "mesh shaders: meshemu proxy disabled (native mesh GPU / LARP_MESHEMU=0 / Wine); using System32 d3d12.dll"
             );
             return module as usize;
         }
@@ -54,6 +159,23 @@ pub(crate) fn proxy_module() -> usize {
         let beside = exe.with_file_name("d3d12.dll");
         if !beside.is_file() {
             return 0;
+        }
+        if policy == MeshemuPolicy::Auto {
+            if crate::host::on_wine() {
+                let module = load_system32();
+                tracing::info!(
+                    loaded_system32 = !module.is_null(),
+                    "mesh shaders: Wine/Proton detected in auto mode; bypassing meshemu proxy (set LARP_MESHEMU=1 to force)"
+                );
+                return module as usize;
+            }
+            let sys = load_system32();
+            if system_gpu_has_native_mesh_shaders(sys) == Some(true) {
+                tracing::info!(
+                    "mesh shaders: native hardware Mesh Shaders detected; bypassing meshemu proxy and using System32 d3d12.dll"
+                );
+                return sys as usize;
+            }
         }
         let wide: Vec<u16> = beside.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: valid NUL-terminated path to a file beside the exe; stays loaded for process lifetime.

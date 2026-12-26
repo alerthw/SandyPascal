@@ -234,7 +234,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sp-version")) {
-        println!("1.0.6");
+        println!("1.0.7");
         return Ok(());
     }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sp-protocol")) { println!("sp-runtime-1"); return Ok(()); }

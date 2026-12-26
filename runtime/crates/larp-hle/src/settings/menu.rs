@@ -59,7 +59,32 @@ const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
 const CONTROLS_PAGE: usize = 2;
 const PAGE_COUNT: usize = 3;
 
-const TAB_NAMES: [&str; PAGE_COUNT] = ["Графика", "Дополнительно", "Управление"];
+const TAB_NAMES_RU: [&str; PAGE_COUNT] = ["Графика", "Дополнительно", "Управление"];
+const TAB_NAMES_EN: [&str; PAGE_COUNT] = ["Graphics", "Advanced", "Controls"];
+
+fn lang_is_english(env_val: Option<&str>, lang_id: u16) -> bool {
+    match env_val.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("en") => true,
+        Some(v) if v.eq_ignore_ascii_case("ru") => false,
+        _ => (lang_id & 0x3ff) != 0x19,
+    }
+}
+
+fn is_english() -> bool {
+    static ENGLISH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENGLISH.get_or_init(|| {
+        let env_val = std::env::var("LARP_LANG").ok();
+        #[cfg(windows)]
+        let lang_id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
+        #[cfg(not(windows))]
+        let lang_id = 0x0409u16;
+        lang_is_english(env_val.as_deref(), lang_id)
+    })
+}
+
+fn tab_names(en: bool) -> [&'static str; PAGE_COUNT] {
+    if en { TAB_NAMES_EN } else { TAB_NAMES_RU }
+}
 
 const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
@@ -132,17 +157,31 @@ impl GraphicsPreset {
         }
     }
 
-    pub(super) fn pill_label(self) -> &'static str {
-        match self {
-            Self::UltraLow => "Макс. FPS",
-            Self::VeryLow => "Оч. низкий",
-            Self::Low => "Низкий",
-            Self::Medium => "Средний",
-            Self::High => "Высокий",
-            Self::Ultra => "Ультра",
-            Self::PrettyLow => "Красивый Low",
-            Self::SandyPascalPc => "Xeon + 1070 Ti",
-            Self::Custom => "Свои настройки",
+    pub(super) fn pill_label(self, en: bool) -> &'static str {
+        if en {
+            match self {
+                Self::UltraLow => "Max FPS",
+                Self::VeryLow => "Very Low",
+                Self::Low => "Low",
+                Self::Medium => "Medium",
+                Self::High => "High",
+                Self::Ultra => "Ultra",
+                Self::PrettyLow => "Pretty Low",
+                Self::SandyPascalPc => "Xeon + 1070 Ti",
+                Self::Custom => "Custom",
+            }
+        } else {
+            match self {
+                Self::UltraLow => "Макс. FPS",
+                Self::VeryLow => "Оч. низкий",
+                Self::Low => "Низкий",
+                Self::Medium => "Средний",
+                Self::High => "Высокий",
+                Self::Ultra => "Ультра",
+                Self::PrettyLow => "Красивый Low",
+                Self::SandyPascalPc => "Xeon + 1070 Ti",
+                Self::Custom => "Свои настройки",
+            }
         }
     }
 
@@ -150,31 +189,59 @@ impl GraphicsPreset {
         matches!(self, Self::PrettyLow | Self::SandyPascalPc | Self::Custom)
     }
 
-    fn title_ru(self) -> &'static str {
-        match self {
-            Self::UltraLow => "Пресет: Макс. FPS (Ультра-низкий)",
-            Self::VeryLow => "Пресет: Очень низкий",
-            Self::Low => "Пресет: Низкий",
-            Self::Medium => "Пресет: Средний",
-            Self::High => "Пресет: Высокий",
-            Self::Ultra => "Пресет: Ультра",
-            Self::PrettyLow => "Пресет: Красивый Low",
-            Self::SandyPascalPc => "Пресет: Для Xeon + GTX 1070 Ti",
-            Self::Custom => "Пресет: Свои настройки",
+    fn title_text(self, en: bool) -> &'static str {
+        if en {
+            match self {
+                Self::UltraLow => "Preset: Max FPS (Ultra-Low)",
+                Self::VeryLow => "Preset: Very Low",
+                Self::Low => "Preset: Low",
+                Self::Medium => "Preset: Medium",
+                Self::High => "Preset: High",
+                Self::Ultra => "Preset: Ultra (Safe 8 GB)",
+                Self::PrettyLow => "Preset: Pretty Low",
+                Self::SandyPascalPc => "Preset: Xeon + GTX 1070 Ti",
+                Self::Custom => "Preset: Custom",
+            }
+        } else {
+            match self {
+                Self::UltraLow => "Пресет: Макс. FPS (Ультра-низкий)",
+                Self::VeryLow => "Пресет: Очень низкий",
+                Self::Low => "Пресет: Низкий",
+                Self::Medium => "Пресет: Средний",
+                Self::High => "Пресет: Высокий",
+                Self::Ultra => "Пресет: Ультра (безопасный 8 ГБ)",
+                Self::PrettyLow => "Пресет: Красивый Low",
+                Self::SandyPascalPc => "Пресет: Для Xeon + GTX 1070 Ti",
+                Self::Custom => "Пресет: Свои настройки",
+            }
         }
     }
 
-    fn about_ru(self) -> &'static str {
-        match self {
-            Self::UltraLow => "Агрессивнее «Очень низкого»: тени отключены, дальность 5%, толпа/трафик 2%, текстуры -3, минимальный LOD. Максимум FPS в тяжёлом городе.",
-            Self::VeryLow => "Минимальная нагрузка на CPU: 1 ближний каскад теней, дальность 10%, толпа и трафик 10%, текстуры -2, вода 256×128 без SSR.",
-            Self::Low => "Высокий FPS с нормальными ближними тенями (2 каскада), дальностью 30%, толпой/трафиком 25%, текстурами -1 и отражениями воды SSR.",
-            Self::Medium => "Сбалансированный пресет: полные текстуры, 2 каскада теней, среднее GI и мягкие тени, дальность 60%, толпа и трафик 65%.",
-            Self::High => "Высокое качество проверенных настроек: все каскады теней, дальность 100%, высокое GI/тени, 4 сэмпла SSRO, тесселяция деревьев и вода 1024×512.",
-            Self::Ultra => "Максимум безопасных настроек: все тени, дальность 125%, ультра GI и мягкие тени, 8 сэмплов SSRO, отражения воды 2048×1024 (без опасных RT-полей).",
-            Self::PrettyLow => "Нагрузка CPU как на «Очень низком» (дальность 10%, минимум draw calls), но красивая картинка: полные чёткие текстуры (mip -1), среднее GI, мягкие тени, 2 каскада и SSR воды.",
-            Self::SandyPascalPc => "Добротный пресет под Xeon E5-2689 + GTX 1070 Ti: режет CPU-тяжёлые дальние тени и лишние draw calls (дальность 30%, 2 каскада, трафик 30%), но держит чёткие текстуры (-1, mip -1), среднее GI, мягкие тени и SSR воды в рамках 8 ГБ VRAM.",
-            Self::Custom => "Твой личный профиль из settings-custom.ini. Всегда сохраняется отдельно и никогда не перезаписывается другими пресетами.",
+    fn about_text(self, en: bool) -> &'static str {
+        if en {
+            match self {
+                Self::UltraLow => "More aggressive than Very Low: shadows off, 5% draw distance, 2% crowd/traffic, textures -3, minimal LOD. Maximum FPS in dense city areas.",
+                Self::VeryLow => "Minimal CPU load: 1 near shadow cascade, 10% draw distance, 10% crowd/traffic, textures -2, 256x128 water without SSR.",
+                Self::Low => "High FPS with clean near shadows (2 cascades), 30% draw distance, 25% crowd/traffic, textures -1, and SSR water reflections.",
+                Self::Medium => "Balanced preset: full textures, 2 shadow cascades, medium GI & soft shadows, 60% draw distance, 65% crowd & traffic.",
+                Self::High => "High quality verified settings: all shadow cascades, 80% draw, 85% crowd/traffic, high GI & shadows, 4 SSRO samples, tree tessellation, and 512x256 SSR water.",
+                Self::Ultra => "Maximum OOM-safe settings for 8 GB+ VRAM: full textures, all shadows, 100% draw/crowd/traffic, high volumetrics, 8 SSRO samples, and 1024x512 water (no unsafe RT fields).",
+                Self::PrettyLow => "Very Low CPU/draw-call footprint (10% draw distance) with crisp visuals: full sharp textures (mip -1), medium GI, soft shadows, 2 cascades, and SSR water.",
+                Self::SandyPascalPc => "Balanced signature profile for Xeon E5-2689 + GTX 1070 Ti: trims CPU-heavy distant shadows (30% draw, 2 cascades, 25% traffic) while keeping sharp textures (-1, mip -1), medium GI, and SSR water within 8 GB VRAM.",
+                Self::Custom => "Your personal profile stored in settings-custom.ini. Always saved separately and never overwritten by built-in presets.",
+            }
+        } else {
+            match self {
+                Self::UltraLow => "Агрессивнее «Очень низкого»: тени отключены, дальность 5%, толпа/трафик 2%, текстуры -3, минимальный LOD. Максимум FPS в тяжёлом городе.",
+                Self::VeryLow => "Минимальная нагрузка на CPU: 1 ближний каскад теней, дальность 10%, толпа и трафик 10%, текстуры -2, вода 256×128 без SSR.",
+                Self::Low => "Высокий FPS с нормальными ближними тенями (2 каскада), дальностью 30%, толпой/трафиком 25%, текстурами -1 и отражениями воды SSR.",
+                Self::Medium => "Сбалансированный пресет: полные текстуры, 2 каскада теней, среднее GI и мягкие тени, дальность 60%, толпа и трафик 65%.",
+                Self::High => "Высокое качество проверенных настроек: все каскады теней, дальность 80%, толпа/трафик 85%, высокое GI/тени, 4 сэмпла SSRO, тесселяция деревьев и вода 512×256 SSR.",
+                Self::Ultra => "Максимум OOM-безопасных настроек для 8+ ГБ VRAM: полные текстуры, все тени, дальность/толпа/трафик 100%, высокий туман, 8 сэмплов SSRO и вода 1024×512 (без опасных RT-полей).",
+                Self::PrettyLow => "Нагрузка CPU как на «Очень низком» (дальность 10%, минимум draw calls), но красивая картинка: полные чёткие текстуры (mip -1), среднее GI, мягкие тени, 2 каскада и SSR воды.",
+                Self::SandyPascalPc => "Добротный пресет под Xeon E5-2689 + GTX 1070 Ti: режет CPU-тяжёлые дальние тени и лишние draw calls (дальность 30%, 2 каскада, трафик 25%), но держит чёткие текстуры (-1, mip -1), среднее GI, мягкие тени и SSR воды в рамках 8 ГБ VRAM.",
+                Self::Custom => "Твой личный профиль из settings-custom.ini. Всегда сохраняется отдельно и никогда не перезаписывается другими пресетами.",
+            }
         }
     }
 
@@ -269,8 +336,8 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
             VeryLow | PrettyLow => "10%",
             Low | SandyPascalPc => "30%",
             Medium => "60%",
-            High => "100%",
-            Ultra => "125%",
+            High => "80%",
+            Ultra => "100%",
             Custom => "default",
         },
         "crowd_density" => match preset {
@@ -278,8 +345,8 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
             VeryLow | PrettyLow => "10%",
             Low | SandyPascalPc => "25%",
             Medium => "65%",
-            High => "100%",
-            Ultra => "125%",
+            High => "85%",
+            Ultra => "100%",
             Custom => "default",
         },
         "traffic_density" => match preset {
@@ -287,8 +354,8 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
             VeryLow | PrettyLow => "10%",
             Low | SandyPascalPc => "25%",
             Medium => "65%",
-            High => "100%",
-            Ultra => "125%",
+            High => "85%",
+            Ultra => "100%",
             Custom => "default",
         },
         "motion_blur" => "off",
@@ -299,19 +366,19 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
             High | Ultra => "all",
             Custom => "default",
         },
-        "global_illumination_quality" => match preset {
+        "global_illumination_quality"
+        | "shadow_soft_shadows"
+        | "volumetrics_quality"
+        | "volumetrics_lighting_quality" => match preset {
             UltraLow | VeryLow | Low => "low",
             PrettyLow | SandyPascalPc | Medium => "medium",
             High | Ultra => "high",
             Custom => "default",
         },
-        "shadow_soft_shadows"
-        | "directional_shadow_quality"
+        "directional_shadow_quality"
         | "local_shadow_quality"
         | "lighting_quality"
         | "particle_quality"
-        | "volumetrics_quality"
-        | "volumetrics_lighting_quality"
         | "water_quality"
         | "water_lighting_quality"
         | "water_simulation_quality"
@@ -352,23 +419,20 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         },
         "max_tex_upgrades_per_frame" => match preset {
             UltraLow | VeryLow | Low => "10",
-            PrettyLow | SandyPascalPc | Medium => "20",
-            High | Ultra => "40",
+            PrettyLow | SandyPascalPc | Medium | High | Ultra => "20",
             Custom => "default",
         },
         "texture_streaming_quality" => match preset {
             UltraLow | VeryLow => "low",
             Low | SandyPascalPc | Medium => "medium",
-            PrettyLow | High => "high",
-            Ultra => "ultra",
+            PrettyLow | High | Ultra => "high",
             Custom => "default",
         },
         "tex_lod_scale_global" => match preset {
             UltraLow => "0.25",
             VeryLow => "0.5",
             Low => "0.75",
-            PrettyLow | SandyPascalPc | Medium | High => "1",
-            Ultra => "1.5",
+            PrettyLow | SandyPascalPc | Medium | High | Ultra => "1",
             Custom => "default",
         },
         "tex_lod_scale_lod" => match preset {
@@ -411,8 +475,8 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
             VeryLow | PrettyLow => "0.125",
             Low | SandyPascalPc => "0.25",
             Medium => "0.5",
-            High => "1",
-            Ultra => "1.5",
+            High => "0.75",
+            Ultra => "1",
             Custom => "default",
         },
         "lod_scale" => match preset {
@@ -420,16 +484,16 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
             VeryLow | PrettyLow => "0.125",
             Low | SandyPascalPc => "0.25",
             Medium => "0.5",
-            High => "1",
-            Ultra => "1.5",
+            High => "0.75",
+            Ultra => "1",
             Custom => "default",
         },
         "small_cull_threshold" => match preset {
             UltraLow | VeryLow | PrettyLow => "16",
             Low | SandyPascalPc => "8",
             Medium => "4",
-            High => "1",
-            Ultra => "0",
+            High => "2",
+            Ultra => "1",
             Custom => "default",
         },
         "ssro_sample_count" => match preset {
@@ -446,17 +510,15 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         "water_reflection_res_x" => match preset {
             UltraLow => "64",
             VeryLow => "256",
-            PrettyLow | Low | SandyPascalPc | Medium => "512",
-            High => "1024",
-            Ultra => "2048",
+            PrettyLow | Low | SandyPascalPc | Medium | High => "512",
+            Ultra => "1024",
             Custom => "default",
         },
         "water_reflection_res_y" => match preset {
             UltraLow => "32",
             VeryLow => "128",
-            PrettyLow | Low | SandyPascalPc | Medium => "256",
-            High => "512",
-            Ultra => "1024",
+            PrettyLow | Low | SandyPascalPc | Medium | High => "256",
+            Ultra => "512",
             Custom => "default",
         },
         "water_reflection_ssr" => match preset {
@@ -574,20 +636,117 @@ fn apply_preset(s: &mut State, target: GraphicsPreset) {
         target.id(),
         if saved.is_ok() { "saved" } else { "save failed" }
     );
+    let en = is_english();
     s.menu.note = Some(match (target, saved) {
         (GraphicsPreset::Custom, Ok(())) => {
-            format!("«Свои настройки» применятся при закрытии F10.")
+            if en {
+                "Custom preset will apply on F10 close.".to_owned()
+            } else {
+                "«Свои настройки» применятся при закрытии F10.".to_owned()
+            }
         }
         (_, Ok(())) => {
-            format!("Пресет «{}» применится при закрытии F10.", target.pill_label())
+            if en {
+                format!("Preset '{}' will apply on F10 close.", target.pill_label(true))
+            } else {
+                format!("Пресет «{}» применится при закрытии F10.", target.pill_label(false))
+            }
         }
-        (_, Err(e)) => format!("Ошибка сохранения settings.ini ({e})."),
+        (_, Err(e)) => {
+            if en {
+                format!("Failed to save settings.ini ({e}).")
+            } else {
+                format!("Ошибка сохранения settings.ini ({e}).")
+            }
+        }
     });
 }
 
 // ---------------------------------------------------------------------------
 // Russian localization helpers (settings.ini keys/values stay English!)
 // ---------------------------------------------------------------------------
+
+fn label_text(key: &str, fallback: &'static str, en: bool) -> &'static str {
+    if en {
+        return match key {
+            "lighting_preset" => "Lighting Preset (Day/Night)",
+            _ => fallback,
+        };
+    }
+    label_ru(key, fallback)
+}
+
+fn about_opt_text(key: &str, fallback: &'static str, en: bool) -> &'static str {
+    if en {
+        return match key {
+            "lighting_preset" => "Live Pascal lighting balance (applies in 1 frame): 'Day / Indoor' lifts dark interiors, 'Night / Contrast' deepens night shadows and tames reflection glare.",
+            "reflection_quality" => "Reflection quality (requires restart to prevent blocky buffers on GTX 10).",
+            _ => fallback,
+        };
+    }
+    about_ru(key, fallback)
+}
+
+fn value_en(text: &str) -> String {
+    match text {
+        "default" => "Default".to_owned(),
+        "day / indoor" => "Day / Indoor".to_owned(),
+        "night / contrast" => "Night / Contrast".to_owned(),
+        "off" => "Off".to_owned(),
+        "on" => "On".to_owned(),
+        "low" => "Low".to_owned(),
+        "medium" => "Medium".to_owned(),
+        "high" => "High".to_owned(),
+        "ultra" => "Ultra".to_owned(),
+        "all" => "All".to_owned(),
+        "near" => "Near (2)".to_owned(),
+        "close" => "1 Cascade".to_owned(),
+        "full" => "Full".to_owned(),
+        "1 level down" => "-1 Level".to_owned(),
+        "2 levels down" => "-2 Levels".to_owned(),
+        "3 levels down" => "-3 Levels".to_owned(),
+        "borderless" => "Borderless".to_owned(),
+        "windowed" => "Windowed".to_owned(),
+        "native" => "Native".to_owned(),
+        "ultra quality" => "Ultra Quality".to_owned(),
+        "quality" => "Quality".to_owned(),
+        "balanced" => "Balanced".to_owned(),
+        "performance" => "Performance".to_owned(),
+        "ultra performance" => "Ultra Perf.".to_owned(),
+        "fsr" => "FSR".to_owned(),
+        "dlss" => "DLSS".to_owned(),
+        "xess" => "XeSS".to_owned(),
+        "mvfg" => "MVFG".to_owned(),
+        "Game Default (TAAU)" => "Game Default (TAAU)".to_owned(),
+        "stock" => "Default".to_owned(),
+        "title" => "Game".to_owned(),
+        "auto (1.5s)" => "Auto (1.5s)".to_owned(),
+        _ => {
+            if let Some(inner) = text.strip_prefix("default (").and_then(|s| s.strip_suffix(')')) {
+                let inner_en = match inner {
+                    "on" => "On",
+                    "off" => "Off",
+                    "all" => "All",
+                    "full" => "Full",
+                    "borderless" => "Borderless",
+                    "launcher" => "Launcher",
+                    "performance" => "Perf.",
+                    "DLSS where the card has it, else FSR" => "DLSS/FSR",
+                    other => other,
+                };
+                format!("Auto ({inner_en})")
+            } else if let Some(inner) = text.strip_prefix("title (").and_then(|s| s.strip_suffix(')')) {
+                format!("Game ({})", value_en(inner))
+            } else {
+                text.to_owned()
+            }
+        }
+    }
+}
+
+fn value_text(text: &str, en: bool) -> String {
+    if en { value_en(text) } else { value_ru(text) }
+}
 
 fn label_ru(key: &str, fallback: &'static str) -> &'static str {
     match key {
@@ -1057,18 +1216,19 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             s.menu.rebind = None;
             s.menu.rebind_swallow = true;
             let (key, label, _, _) = control_binding(rb.control_idx);
+            let en = is_english();
             if vk == 0x1B /* Esc */ {
-                s.menu.note = Some("Переназначение отменено.".to_owned());
+                s.menu.note = Some(if en { "Rebind cancelled." } else { "Переназначение отменено." }.to_owned());
             } else if vk == 0x2E /* Delete */ {
                 s.menu.note = Some(match set_control_binding(key, None) {
-                    Ok(_) => format!("Клавиша «{label}» очищена."),
-                    Err(e) => format!("Не удалось очистить {label} ({e})."),
+                    Ok(_) => if en { format!("Cleared binding for '{label}'.") } else { format!("Клавиша «{label}» очищена.") },
+                    Err(e) => if en { format!("Failed to clear {label} ({e}).") } else { format!("Не удалось очистить {label} ({e}).") },
                 });
             } else {
                 let name = mnk::vk_name(vk);
                 s.menu.note = Some(match set_control_binding(key, Some(vk)) {
-                    Ok(_) => format!("Назначено: {label} → {name}."),
-                    Err(e) => format!("Не удалось назначить {label} → {name} ({e})."),
+                    Ok(_) => if en { format!("Bound: {label} -> {name}.") } else { format!("Назначено: {label} → {name}.") },
+                    Err(e) => if en { format!("Failed to bind {label} -> {name} ({e}).") } else { format!("Не удалось назначить {label} → {name} ({e}).") },
                 });
             }
             show(s);
@@ -1169,6 +1329,7 @@ fn commit_staged(s: &mut State) {
     }
     if queued {
         larp_gpu::ambient::reset_sky();
+        larp_gpu::mips::request_retrim();
         QUEUED.store(true, std::sync::atomic::Ordering::Release);
     }
 }
@@ -1363,11 +1524,16 @@ fn mouse_activate_row(s: &mut State, page: usize, idx: usize, zone: RowZone, lmb
         _ => lmb,
     };
 
+    let en = is_english();
     if page == CONTROLS_PAGE {
         let list = control_rows();
         let Some(&row) = list.get(idx) else { return };
         if !mnk::enabled() {
-            s.menu.note = Some("Мышь и клавиатура отключены (Enabled=0 в bindings.ini).".to_owned());
+            s.menu.note = Some(if en {
+                "Mouse & keyboard are disabled (Enabled=0 in bindings.ini)."
+            } else {
+                "Мышь и клавиатура отключены (Enabled=0 в bindings.ini)."
+            }.to_owned());
             return;
         }
         match row {
@@ -1379,8 +1545,8 @@ fn mouse_activate_row(s: &mut State, page: usize, idx: usize, zone: RowZone, lmb
             ControlRow::ResetDefaults => {
                 if lmb {
                     s.menu.note = Some(match mnk::reset_defaults() {
-                        Ok(_) => "Управление сброшено к значениям по умолчанию.".to_owned(),
-                        Err(e) => format!("Ошибка сброса bindings.ini ({e})."),
+                        Ok(_) => if en { "Controls reset to defaults." } else { "Управление сброшено к значениям по умолчанию." }.to_owned(),
+                        Err(e) => if en { format!("Failed to reset bindings.ini ({e}).") } else { format!("Ошибка сброса bindings.ini ({e}).") },
                     });
                 }
             }
@@ -1404,7 +1570,11 @@ fn mouse_activate_row(s: &mut State, page: usize, idx: usize, zone: RowZone, lmb
     let list = page_opts(s, page);
     let Some(&o) = list.get(idx) else { return };
     if let Some(var) = s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-        s.menu.note = Some(format!("Зафиксировано переменной {var}: изменить здесь нельзя."));
+        s.menu.note = Some(if en {
+            format!("Locked by environment variable {var}: cannot change here.")
+        } else {
+            format!("Зафиксировано переменной {var}: изменить здесь нельзя.")
+        });
         return;
     }
     let def = s.opts[o].def;
@@ -1475,19 +1645,32 @@ fn control_current_idx(row: ControlRow) -> usize {
     }
 }
 
-fn control_choice_text(row: ControlRow, idx: usize) -> String {
+fn control_choice_text(row: ControlRow, idx: usize, en: bool) -> String {
     match row {
         ControlRow::AimSensitivity => format!("{:.4}", AIM_SENS_STEPS[idx.min(AIM_SENS_STEPS.len() - 1)]),
         ControlRow::StickSensitivity => format!("{:.3}", STICK_SENS_STEPS[idx.min(STICK_SENS_STEPS.len() - 1)]),
         ControlRow::InvertY
         | ControlRow::KeyboardDriving
         | ControlRow::NativeActions
-        | ControlRow::WheelWeaponSwitch => if idx != 0 { "Вкл." } else { "Выкл." }.to_owned(),
+        | ControlRow::WheelWeaponSwitch => if en {
+            if idx != 0 { "On" } else { "Off" }
+        } else {
+            if idx != 0 { "Вкл." } else { "Выкл." }
+        }
+        .to_owned(),
         ControlRow::SprintMode => mnk::SprintMode::ALL.get(idx).copied().unwrap_or_default().as_str().to_owned(),
-        ControlRow::VehicleAutoCenter => match idx {
-            0 => "Выкл.",
-            1 => "Авто (1.5с)",
-            _ => "Вкл.",
+        ControlRow::VehicleAutoCenter => if en {
+            match idx {
+                0 => "Off",
+                1 => "Auto (1.5s)",
+                _ => "On",
+            }
+        } else {
+            match idx {
+                0 => "Выкл.",
+                1 => "Авто (1.5с)",
+                _ => "Вкл.",
+            }
         }
         .to_owned(),
         ControlRow::PromptStyle => mnk::PromptMode::ALL.get(idx).copied().unwrap_or_default().as_str().to_owned(),
@@ -1496,26 +1679,38 @@ fn control_choice_text(row: ControlRow, idx: usize) -> String {
 }
 
 fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
+    let en = is_english();
+    let on_off = |on: bool| if en { if on { "On" } else { "Off" } } else { if on { "Вкл." } else { "Выкл." } };
     let res = match row {
         ControlRow::AimSensitivity => {
             let v = AIM_SENS_STEPS[idx.min(AIM_SENS_STEPS.len() - 1)];
-            mnk::set_aim_sensitivity(v).map(|_| format!("Чувствительность прицела → {v:.4}"))
+            mnk::set_aim_sensitivity(v).map(|_| {
+                if en { format!("Aim sensitivity -> {v:.4}") } else { format!("Чувствительность прицела → {v:.4}") }
+            })
         }
         ControlRow::StickSensitivity => {
             let v = STICK_SENS_STEPS[idx.min(STICK_SENS_STEPS.len() - 1)];
-            mnk::set_stick_sensitivity(v).map(|_| format!("Скорость мыши в колесе → {v:.3}"))
+            mnk::set_stick_sensitivity(v).map(|_| {
+                if en { format!("Wheel stick speed -> {v:.3}") } else { format!("Скорость мыши в колесе → {v:.3}") }
+            })
         }
         ControlRow::InvertY => {
             let on = idx != 0;
-            mnk::set_invert_y(on).map(|_| format!("Инверсия Y → {}", if on { "Вкл." } else { "Выкл." }))
+            mnk::set_invert_y(on).map(|_| {
+                if en { format!("Invert Y -> {}", on_off(on)) } else { format!("Инверсия Y → {}", on_off(on)) }
+            })
         }
         ControlRow::SprintMode => {
             let mode = mnk::SprintMode::ALL.get(idx).copied().unwrap_or_default();
-            mnk::set_sprint_mode(mode).map(|_| format!("Режим спринта → {}", mode.as_str()))
+            mnk::set_sprint_mode(mode).map(|_| {
+                if en { format!("Sprint mode -> {}", mode.as_str()) } else { format!("Режим спринта → {}", mode.as_str()) }
+            })
         }
         ControlRow::KeyboardDriving => {
             let on = idx != 0;
-            mnk::set_keyboard_driving(on).map(|_| format!("Вождение с клавиатуры → {}", if on { "Вкл." } else { "Выкл." }))
+            mnk::set_keyboard_driving(on).map(|_| {
+                if en { format!("Keyboard driving -> {}", on_off(on)) } else { format!("Вождение с клавиатуры → {}", on_off(on)) }
+            })
         }
         ControlRow::VehicleAutoCenter => {
             let mode = match idx {
@@ -1523,25 +1718,41 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
                 1 => AutoCenterMode::Auto,
                 _ => AutoCenterMode::On,
             };
-            mnk::set_vehicle_auto_center_mode(mode).map(|_| format!("Автоцентр камеры → {}", mode.as_str()))
+            mnk::set_vehicle_auto_center_mode(mode).map(|_| {
+                if en { format!("Vehicle auto-center -> {}", mode.as_str()) } else { format!("Автоцентр камеры → {}", mode.as_str()) }
+            })
         }
         ControlRow::NativeActions => {
             let on = idx != 0;
-            mnk::set_native_actions_enabled(on).map(|_| format!("ПК-действия → {}", if on { "Вкл." } else { "Выкл." }))
+            mnk::set_native_actions_enabled(on).map(|_| {
+                if en { format!("PC native actions -> {}", on_off(on)) } else { format!("ПК-действия → {}", on_off(on)) }
+            })
         }
         ControlRow::WheelWeaponSwitch => {
             let on = idx != 0;
-            mnk::set_wheel_weapon_switch_enabled(on).map(|_| format!("Колесо для оружия → {}", if on { "Вкл." } else { "Выкл." }))
+            mnk::set_wheel_weapon_switch_enabled(on).map(|_| {
+                if en { format!("Wheel weapon switch -> {}", on_off(on)) } else { format!("Колесо для оружия → {}", on_off(on)) }
+            })
         }
         ControlRow::PromptStyle => {
             let mode = mnk::PromptMode::ALL.get(idx).copied().unwrap_or_default();
-            mnk::set_prompt_mode(mode).map(|_| format!("Иконки кнопок → {} (после перезапуска)", mode.as_str()))
+            mnk::set_prompt_mode(mode).map(|_| {
+                if en {
+                    format!("Button prompts -> {} (after restart)", mode.as_str())
+                } else {
+                    format!("Иконки кнопок → {} (после перезапуска)", mode.as_str())
+                }
+            })
         }
         ControlRow::Bind(_) | ControlRow::ResetDefaults => return,
     };
     s.menu.note = Some(match res {
         Ok(msg) => msg,
-        Err(e) => format!("Ошибка сохранения bindings.ini ({e})."),
+        Err(e) => if en {
+            format!("Failed to save bindings.ini ({e}).")
+        } else {
+            format!("Ошибка сохранения bindings.ini ({e}).")
+        },
     });
 }
 
@@ -1579,8 +1790,13 @@ fn act_on_controls(s: &mut State, act: u32) {
         s.menu.hover_row = None;
         s.menu.hover_preset = None;
     } else if act & CONFIRM != 0 {
+        let en = is_english();
         if !mnk::enabled() {
-            s.menu.note = Some("Мышь и клавиатура отключены (Enabled=0 в bindings.ini).".to_owned());
+            s.menu.note = Some(if en {
+                "Mouse & keyboard are disabled (Enabled=0 in bindings.ini)."
+            } else {
+                "Мышь и клавиатура отключены (Enabled=0 в bindings.ini)."
+            }.to_owned());
             return;
         }
         match row {
@@ -1590,8 +1806,8 @@ fn act_on_controls(s: &mut State, act: u32) {
             }
             ControlRow::ResetDefaults => {
                 s.menu.note = Some(match mnk::reset_defaults() {
-                    Ok(_) => "Управление сброшено к значениям по умолчанию.".to_owned(),
-                    Err(e) => format!("Ошибка сброса bindings.ini ({e})."),
+                    Ok(_) => if en { "Controls reset to defaults." } else { "Управление сброшено к значениям по умолчанию." }.to_owned(),
+                    Err(e) => if en { format!("Failed to reset bindings.ini ({e}).") } else { format!("Ошибка сброса bindings.ini ({e}).") },
                 });
             }
             _ => s.menu.edit = Some(control_current_idx(row)),
@@ -1650,7 +1866,11 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & CONFIRM != 0 {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
-                s.menu.note = Some(format!("Зафиксировано переменной {var}: изменить здесь нельзя."))
+                s.menu.note = Some(if is_english() {
+                    format!("Locked by environment variable {var}: cannot change here.")
+                } else {
+                    format!("Зафиксировано переменной {var}: изменить здесь нельзя.")
+                })
             }
             None => {
                 let opt = &s.opts[o];
@@ -1725,7 +1945,65 @@ fn change(s: &mut State, o: usize, to: Pick) {
 // Prototype A declarative MenuView builder
 // ---------------------------------------------------------------------------
 
-fn control_row_meta(r: ControlRow) -> (&'static str, &'static str, bool) {
+fn control_row_meta(r: ControlRow, en: bool) -> (&'static str, &'static str, bool) {
+    if en {
+        return match r {
+            ControlRow::AimSensitivity => (
+                "Aim Sensitivity",
+                "1:1 native mouse aim sensitivity. Press [ and ] to adjust live in-game.",
+                false,
+            ),
+            ControlRow::StickSensitivity => (
+                "Wheel Stick Speed",
+                "Right-stick emulation speed inside weapon wheel and radial menus.",
+                false,
+            ),
+            ControlRow::InvertY => (
+                "Invert Y Axis",
+                "Invert vertical mouse camera look.",
+                false,
+            ),
+            ControlRow::SprintMode => (
+                "Sprint Mode",
+                "Auto-sprint mode: tap (tap A), holda (hold A), click/hold (LS).",
+                false,
+            ),
+            ControlRow::KeyboardDriving => (
+                "Keyboard Driving",
+                "W/S gas/brake, Shift/Ctrl pitch, Space handbrake, Q/E yaw. Toggle with F5.",
+                false,
+            ),
+            ControlRow::VehicleAutoCenter => (
+                "Vehicle Camera Auto-Center",
+                "Follow camera behind vehicles: auto (1.5s pause after mouse), off, or default. Toggle with F8.",
+                !crate::vehicle::auto_center_hook_active(),
+            ),
+            ControlRow::NativeActions => (
+                "GTA VI PC Actions",
+                "H headlights, G throw grenade, X shoulder swap, Ctrl dive, RMB drive-by aim.",
+                false,
+            ),
+            ControlRow::WheelWeaponSwitch => (
+                "Mouse Wheel Weapon Switch",
+                "Scroll wheel cycles weapons on foot and radial wheel slots (map zoom untouched).",
+                false,
+            ),
+            ControlRow::PromptStyle => (
+                "Button Prompt Icons",
+                "HUD prompt style: auto (PC keys from bindings.ini), keys, xbox, or playstation.",
+                true,
+            ),
+            ControlRow::Bind(i) => {
+                let m = mnk::CONTROLS[i];
+                (m.label, m.about, false)
+            }
+            ControlRow::ResetDefaults => (
+                "Reset Controls",
+                "Restore default mouse, keyboard, and keybinding layout in bindings.ini.",
+                false,
+            ),
+        };
+    }
     match r {
         ControlRow::AimSensitivity => (
             "Чувствительность прицела",
@@ -1785,6 +2063,7 @@ fn control_row_meta(r: ControlRow) -> (&'static str, &'static str, bool) {
 }
 
 fn build_controls_view(s: &State) -> MenuView {
+    let en = is_english();
     let list = control_rows();
     let at = s.menu.cursor[CONTROLS_PAGE].min(list.len().saturating_sub(1));
     let top = s.menu.top[CONTROLS_PAGE];
@@ -1794,14 +2073,14 @@ fn build_controls_view(s: &State) -> MenuView {
         let Some(&item) = list.get(top + slot) else { break };
         let idx = top + slot;
         let selected = idx == at;
-        let (label, _, restart_dot) = control_row_meta(item);
+        let (label, _, restart_dot) = control_row_meta(item, en);
         let cur_idx = s.menu.edit.filter(|_| selected).unwrap_or_else(|| control_current_idx(item));
         let control = match item {
             ControlRow::AimSensitivity | ControlRow::StickSensitivity => {
                 let n = control_choice_count(item).max(2);
                 MenuControl::Slider {
                     fraction: cur_idx as f32 / (n - 1) as f32,
-                    text: control_choice_text(item, cur_idx),
+                    text: control_choice_text(item, cur_idx, en),
                 }
             }
             ControlRow::InvertY
@@ -1809,11 +2088,15 @@ fn build_controls_view(s: &State) -> MenuView {
             | ControlRow::NativeActions
             | ControlRow::WheelWeaponSwitch => MenuControl::Toggle {
                 on: cur_idx != 0,
-                label: if cur_idx != 0 { "Вкл.".into() } else { "Выкл.".into() },
+                label: if en {
+                    if cur_idx != 0 { "On".into() } else { "Off".into() }
+                } else {
+                    if cur_idx != 0 { "Вкл.".into() } else { "Выкл.".into() }
+                },
             },
             ControlRow::SprintMode | ControlRow::VehicleAutoCenter | ControlRow::PromptStyle => {
                 MenuControl::Stepper {
-                    text: control_choice_text(item, cur_idx),
+                    text: control_choice_text(item, cur_idx, en),
                     editing: selected && s.menu.edit.is_some(),
                 }
             }
@@ -1821,7 +2104,7 @@ fn build_controls_view(s: &State) -> MenuView {
                 let listening = selected && s.menu.rebind.is_some();
                 MenuControl::Action {
                     text: if listening {
-                        "Нажмите клавишу...".into()
+                        if en { "Press a key...".into() } else { "Нажмите клавишу...".into() }
                     } else {
                         mnk::format_binding(mnk::CONTROLS[i].key)
                     },
@@ -1829,7 +2112,7 @@ fn build_controls_view(s: &State) -> MenuView {
                 }
             }
             ControlRow::ResetDefaults => MenuControl::Action {
-                text: "Сбросить".into(),
+                text: if en { "Reset".into() } else { "Сбросить".into() },
                 listening: false,
             },
         };
@@ -1844,20 +2127,47 @@ fn build_controls_view(s: &State) -> MenuView {
     let insp_idx = s.menu.hover_row.unwrap_or(at).min(list.len().saturating_sub(1));
     let (title, desc, restart) = list
         .get(insp_idx)
-        .map_or(("Управление", "", false), |&r| control_row_meta(r));
+        .map_or((if en { "Controls" } else { "Управление" }, "", false), |&r| control_row_meta(r, en));
     let (status_text, status_tone) = if s.menu.rebind.is_some() {
-        ("Ожидание клавиши (Esc — отмена, Del — очистить)".into(), StatusTone::Restart)
+        (
+            if en {
+                "Waiting for key (Esc: cancel, Del: clear)".into()
+            } else {
+                "Ожидание клавиши (Esc — отмена, Del — очистить)".into()
+            },
+            StatusTone::Restart,
+        )
     } else if restart {
-        ("Требуется перезапуск".into(), StatusTone::Restart)
+        (
+            if en { "Requires restart".into() } else { "Требуется перезапуск".into() },
+            StatusTone::Restart,
+        )
     } else {
-        ("Применяется сразу".into(), StatusTone::Live)
+        (
+            if en { "Applies immediately".into() } else { "Применяется сразу".into() },
+            StatusTone::Live,
+        )
     };
 
     let footer_hints = if s.menu.rebind.is_some() {
+        if en {
+            vec![
+                ("Key / Mouse".into(), "Bind".into()),
+                ("Del".into(), "Clear".into()),
+                ("Esc".into(), "Cancel".into()),
+            ]
+        } else {
+            vec![
+                ("Клавиша / Мышь".into(), "Назначить".into()),
+                ("Del".into(), "Очистить".into()),
+                ("Esc".into(), "Отмена".into()),
+            ]
+        }
+    } else if en {
         vec![
-            ("Клавиша / Мышь".into(), "Назначить".into()),
-            ("Del".into(), "Очистить".into()),
-            ("Esc".into(), "Отмена".into()),
+            ("LMB / RMB".into(), "Change".into()),
+            ("Wheel".into(), "Scroll".into()),
+            ("Esc / F10".into(), "Close".into()),
         ]
     } else {
         vec![
@@ -1868,7 +2178,7 @@ fn build_controls_view(s: &State) -> MenuView {
     };
 
     MenuView {
-        tabs: TAB_NAMES.iter().map(|&t| t.to_owned()).collect(),
+        tabs: tab_names(en).iter().map(|&t| t.to_owned()).collect(),
         active_tab: CONTROLS_PAGE,
         hovered_tab: s.menu.hover_tab,
         close_hovered: s.menu.close_hovered,
@@ -1884,14 +2194,23 @@ fn build_controls_view(s: &State) -> MenuView {
             status_text,
             status_tone,
             note: s.menu.note.clone(),
-            custom_title: "Раскладка GTA V · bindings-gtav.ini".to_owned(),
-            custom_subtitle: "F5 пешком · F6 курсор · F8 автоцентр · [ / ] sens".to_owned(),
+            custom_title: if en {
+                "GTA V Layout · bindings-gtav.ini".to_owned()
+            } else {
+                "Раскладка GTA V · bindings-gtav.ini".to_owned()
+            },
+            custom_subtitle: if en {
+                "F5 drive · F6 cursor · F8 auto-center · [ / ] sens".to_owned()
+            } else {
+                "F5 пешком · F6 курсор · F8 автоцентр · [ / ] sens".to_owned()
+            },
         },
         footer_hints,
     }
 }
 
 fn show(s: &State) {
+    let en = is_english();
     let page = s.menu.page;
     if page == CONTROLS_PAGE {
         overlay::show_menu(build_controls_view(s));
@@ -1907,7 +2226,7 @@ fn show(s: &State) {
             .iter()
             .enumerate()
             .map(|(i, &p)| {
-                let mut label = p.pill_label().to_owned();
+                let mut label = p.pill_label(en).to_owned();
                 if s.preset == p && s.preset_modified && p != GraphicsPreset::Custom {
                     label.push_str(" *");
                 }
@@ -1941,27 +2260,31 @@ fn show(s: &State) {
         let restart_dot = !env_locked && matches!(when, When::Start(_));
 
         let control = if let Some((text, _)) = &opt.env {
-            MenuControl::Stepper { text: value_ru(text), editing: false }
+            MenuControl::Stepper { text: value_text(text, en), editing: false }
         } else if is_toggle_setting(opt.def) && !editing {
             let on = toggle_is_on(opt, shown_pick);
             MenuControl::Toggle {
                 on,
-                label: if on { "Вкл.".into() } else { "Выкл.".into() },
+                label: if en {
+                    if on { "On".into() } else { "Off".into() }
+                } else {
+                    if on { "Вкл.".into() } else { "Выкл.".into() }
+                },
             }
         } else if is_slider_setting(opt.def.key) {
             MenuControl::Slider {
                 fraction: slider_fraction(opt, shown_pick),
-                text: value_ru(&opt.text(shown_pick)),
+                text: value_text(&opt.text(shown_pick), en),
             }
         } else {
             MenuControl::Stepper {
-                text: value_ru(&opt.text(shown_pick)),
+                text: value_text(&opt.text(shown_pick), en),
                 editing,
             }
         };
 
         rows.push(MenuRow {
-            label: label_ru(opt.def.key, opt.def.label).to_owned(),
+            label: label_text(opt.def.key, opt.def.label, en).to_owned(),
             restart_dot,
             env_locked,
             control,
@@ -1969,16 +2292,29 @@ fn show(s: &State) {
     }
 
     // Right inspector: previews hovered preset pill first, else hovered/selected option!
+    let custom_title = if en {
+        "Custom profile saved".to_owned()
+    } else {
+        "Профиль «Свои настройки» сохранён".to_owned()
+    };
     let inspector = if let Some(pi) = s.menu.hover_preset {
         let p = GraphicsPreset::from_index(pi);
         MenuInspector {
-            title: p.title_ru().to_owned(),
-            description: p.about_ru().to_owned(),
-            status_text: "Применяется сразу · безопасно".to_owned(),
+            title: p.title_text(en).to_owned(),
+            description: p.about_text(en).to_owned(),
+            status_text: if en {
+                "Applies on F10 close · safe".to_owned()
+            } else {
+                "При закрытии F10 · безопасно".to_owned()
+            },
             status_tone: StatusTone::Live,
             note: s.menu.note.clone(),
-            custom_title: "Профиль «Свои настройки» сохранён".to_owned(),
-            custom_subtitle: "отдельно в settings-custom.ini".to_owned(),
+            custom_title,
+            custom_subtitle: if en {
+                "stored in settings-custom.ini".to_owned()
+            } else {
+                "отдельно в settings-custom.ini".to_owned()
+            },
         }
     } else {
         let insp_idx = s.menu.hover_row.unwrap_or(at).min(list.len().saturating_sub(1));
@@ -1986,7 +2322,11 @@ fn show(s: &State) {
             Some(opt) => {
                 let (status_text, status_tone, extra) = match (&opt.env, opt.def.env) {
                     (Some((text, _)), Some(var)) => (
-                        format!("Переменная {var}={text}"),
+                        if en {
+                            format!("Env {var}={text}")
+                        } else {
+                            format!("Переменная {var}={text}")
+                        },
                         StatusTone::Fixed,
                         if opt.def.target == Target::UpscalerScale {
                             super::ours_status(opt.def.target)
@@ -1997,13 +2337,29 @@ fn show(s: &State) {
                     _ => {
                         let when = opt.when(s.live);
                         let (st, tone) = match when {
-                            When::Now if s.menu.staged.iter().any(|&i| std::ptr::eq(&s.opts[i], opt)) => ("При закрытии F10".to_owned(), StatusTone::Live),
-                            When::Now => ("Применяется сразу".to_owned(), StatusTone::Live),
-                            When::Reset => ("При закрытии F10".to_owned(), StatusTone::Live),
-                            When::Start(_) => ("Требуется перезапуск".to_owned(), StatusTone::Restart),
+                            When::Now if s.menu.staged.iter().any(|&i| std::ptr::eq(&s.opts[i], opt)) => (
+                                if en { "Applies on F10 close" } else { "При закрытии F10" }.to_owned(),
+                                StatusTone::Live,
+                            ),
+                            When::Now => (
+                                if en { "Applies immediately" } else { "Применяется сразу" }.to_owned(),
+                                StatusTone::Live,
+                            ),
+                            When::Reset => (
+                                if en { "Applies on F10 close" } else { "При закрытии F10" }.to_owned(),
+                                StatusTone::Live,
+                            ),
+                            When::Start(_) => (
+                                if en { "Requires restart" } else { "Требуется перезапуск" }.to_owned(),
+                                StatusTone::Restart,
+                            ),
                         };
                         let running = if opt.wanted != opt.running && matches!(when, When::Start(_)) {
-                            format!("Сейчас активно: {}.", value_ru(&opt.text(opt.running)))
+                            if en {
+                                format!("Active now: {}.", value_text(&opt.text(opt.running), true))
+                            } else {
+                                format!("Сейчас активно: {}.", value_text(&opt.text(opt.running), false))
+                            }
                         } else {
                             super::ours_status(opt.def.target)
                         };
@@ -2012,38 +2368,61 @@ fn show(s: &State) {
                 };
                 let mut note = s.menu.note.clone().or_else(|| (!extra.is_empty()).then_some(extra));
                 if s.manager.is_none() && opt.def.target.in_block() {
-                    note = Some("Нет хуков настроек для этого билда.".to_owned());
+                    note = Some(if en {
+                        "No settings hooks available for this build.".to_owned()
+                    } else {
+                        "Нет хуков настроек для этого билда.".to_owned()
+                    });
                 }
                 MenuInspector {
-                    title: label_ru(opt.def.key, opt.def.label).to_owned(),
-                    description: about_ru(opt.def.key, opt.def.about).to_owned(),
+                    title: label_text(opt.def.key, opt.def.label, en).to_owned(),
+                    description: about_opt_text(opt.def.key, opt.def.about, en).to_owned(),
                     status_text,
                     status_tone,
                     note,
-                    custom_title: "Профиль «Свои настройки» сохранён".to_owned(),
-                    custom_subtitle: format!(
-                        "Активен: {} · settings-custom.ini",
-                        s.preset.pill_label()
-                    ),
+                    custom_title,
+                    custom_subtitle: if en {
+                        format!("Active: {} · settings-custom.ini", s.preset.pill_label(true))
+                    } else {
+                        format!("Активен: {} · settings-custom.ini", s.preset.pill_label(false))
+                    },
                 }
             }
             None => MenuInspector {
-                title: "Настройки".to_owned(),
+                title: if en { "Settings" } else { "Настройки" }.to_owned(),
                 description: String::new(),
                 status_text: String::new(),
                 status_tone: StatusTone::Live,
                 note: s.menu.note.clone(),
-                custom_title: "Профиль «Свои настройки» сохранён".to_owned(),
-                custom_subtitle: "отдельно в settings-custom.ini".to_owned(),
+                custom_title,
+                custom_subtitle: if en {
+                    "stored in settings-custom.ini".to_owned()
+                } else {
+                    "отдельно в settings-custom.ini".to_owned()
+                },
             },
         }
     };
 
     let footer_hints = if s.menu.edit.is_some() {
+        if en {
+            vec![
+                ("<- / ->".into(), "Select".into()),
+                ("Enter".into(), "Apply".into()),
+                ("Esc".into(), "Cancel".into()),
+            ]
+        } else {
+            vec![
+                ("← / →".into(), "Выбрать".into()),
+                ("Enter".into(), "Применить".into()),
+                ("Esc".into(), "Отмена".into()),
+            ]
+        }
+    } else if en {
         vec![
-            ("← / →".into(), "Выбрать".into()),
-            ("Enter".into(), "Применить".into()),
-            ("Esc".into(), "Отмена".into()),
+            ("LMB / RMB".into(), "Change".into()),
+            ("Wheel".into(), "Scroll".into()),
+            ("Esc / F10".into(), "Close".into()),
         ]
     } else {
         vec![
@@ -2054,7 +2433,7 @@ fn show(s: &State) {
     };
 
     overlay::show_menu(MenuView {
-        tabs: TAB_NAMES.iter().map(|&t| t.to_owned()).collect(),
+        tabs: tab_names(en).iter().map(|&t| t.to_owned()).collect(),
         active_tab: page,
         hovered_tab: s.menu.hover_tab,
         close_hovered: s.menu.close_hovered,
@@ -2201,7 +2580,11 @@ mod tests {
         assert_eq!(get(&st, "directional_shadow_quality"), "ultra");
         assert_eq!(get(&st, "lighting_quality"), "ultra");
         assert_eq!(get(&st, "global_illumination_quality"), "high");
-        assert_eq!(get(&st, "max_tex_upgrades_per_frame"), "40");
+        assert_eq!(get(&st, "volumetrics_quality"), "high");
+        assert_eq!(get(&st, "draw_scale"), "100%");
+        assert_eq!(get(&st, "water_reflection_res_x"), "1024");
+        assert_eq!(get(&st, "water_reflection_res_y"), "512");
+        assert_eq!(get(&st, "max_tex_upgrades_per_frame"), "20");
         assert_eq!(get(&st, "bvh_quality"), "low"); // still untouched!
 
         assert!(st.opts.iter().all(|o| o.queued.is_none() && o.running.is_none()));
@@ -2216,5 +2599,20 @@ mod tests {
         assert_eq!(get(&st, "upscaler_mode"), "balanced");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bilingual_locale_selection_and_labels() {
+        assert!(!lang_is_english(None, 0x0419)); // Russian Windows -> RU
+        assert!(lang_is_english(None, 0x0409)); // US English Windows -> EN
+        assert!(lang_is_english(None, 0x0407)); // German Windows -> EN
+        assert!(lang_is_english(Some("en"), 0x0419)); // explicit LARP_LANG=en
+        assert!(!lang_is_english(Some("ru"), 0x0409)); // explicit LARP_LANG=ru
+        assert_eq!(tab_names(true), ["Graphics", "Advanced", "Controls"]);
+        assert_eq!(tab_names(false), ["Графика", "Дополнительно", "Управление"]);
+        assert_eq!(GraphicsPreset::Custom.pill_label(true), "Custom");
+        assert_eq!(GraphicsPreset::Custom.pill_label(false), "Свои настройки");
+        assert_eq!(value_text("balanced", true), "Balanced");
+        assert_eq!(value_text("balanced", false), "Баланс");
     }
 }

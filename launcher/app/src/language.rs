@@ -79,6 +79,10 @@ fn render(path: &str, choice: &str, en: bool) -> String {
         _ => String::new(),
     }
 }
+pub fn is_english(root: &Path) -> bool {
+    english(&mode(root), unsafe { GetUserDefaultUILanguage() })
+}
+
 pub fn asset(root: &Path, path: &str) -> String {
     let choice = mode(root);
     render(

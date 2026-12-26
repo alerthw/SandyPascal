@@ -2208,7 +2208,7 @@ static RETRIM_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 
 /// Forces the next mip maintenance/trim pass to re-evaluate kept textures even
 /// within the same frame (used when `texture_detail` changes live from F10).
-pub(crate) fn request_retrim() {
+pub fn request_retrim() {
     RETRIM_REQUESTED.store(true, Relaxed);
     LAST_TRIM_FRAME.store(u64::MAX, Relaxed);
 }
