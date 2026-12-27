@@ -278,7 +278,7 @@ pub(crate) fn add_drawn(n: u64) {
     DRAWN.fetch_add(n, Ordering::Relaxed);
 }
 
-const JOBS: u32 = 256;
+const JOBS: u32 = 512;
 const TABLE: u64 = 16 + 16 * JOBS as u64;
 pub(crate) const SLOT: u32 = 16;
 const SOURCES: usize = 4;

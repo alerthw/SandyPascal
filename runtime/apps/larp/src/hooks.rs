@@ -2,6 +2,8 @@
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
+pub mod stream_speed;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -1224,67 +1226,162 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 /// holding it.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-thread_local! {
-    /// This thread is inside a bind that holds the lock (a block's setter
-    /// may bind another block).
-    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+static GLOBAL_TABLE_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[repr(align(64))]
+struct BlockGate {
+    lock: std::sync::RwLock<()>,
+    seq: AtomicU64,
 }
 
-/// In place of `desc_global_table_bind_gfx_q(context, block)` and
-/// `desc_global_table_bind_compute_q(context, block)`: the function, with
-/// one thread at a time in it while the block's byte says its table is not
-/// written this frame. The first thread rewrites the table and sets the
-/// byte; the others wait, find the byte set and bind the address alone, so
-/// no thread rewrites a table that another already records draws from
-/// (`larp_game::hooks::GlobalTables`). A bind that finds the byte set
-/// takes no lock: the byte is set after the last entry is written.
-///
-/// The title takes no lock here: two threads that find the byte clear both
-/// rewrite the table, and a rewrite first writes the entry of the render
-/// slot's state as the null view and then puts a view of a fresh copy
-/// there. The console's card reads the entries when the lists run, after
-/// every rewrite; the layer reads them as each draw is recorded
-/// (`larp_gpu` `table_lists`), where a draw on one thread met another
-/// thread's rewrite and read that entry as null for one frame.
+struct SeqGuard<'a>(&'a AtomicU64, u64);
+
+impl<'a> SeqGuard<'a> {
+    #[inline]
+    fn enter(seq: &'a AtomicU64) -> Self {
+        let prev = seq.fetch_add(1, Ordering::SeqCst);
+        Self(seq, prev.wrapping_add(2))
+    }
+}
+
+impl Drop for SeqGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.store(self.1, Ordering::Release);
+    }
+}
+
+struct GlobalTableGate {
+    writer: std::sync::Mutex<()>,
+    blocks: [BlockGate; 64],
+}
+
+static GLOBAL_TABLE_GATE: GlobalTableGate = GlobalTableGate::new();
+thread_local! {
+    /// Bitmask of block stripes this thread is currently rewriting (re-entrant binds).
+    static GLOBAL_TABLE_INSIDE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl GlobalTableGate {
+    const fn new() -> Self {
+        Self {
+            writer: std::sync::Mutex::new(()),
+            blocks: [const {
+                BlockGate {
+                    lock: std::sync::RwLock::new(()),
+                    seq: AtomicU64::new(0),
+                }
+            }; 64],
+        }
+    }
+
+    #[inline]
+    fn bind<D, R>(
+        &self,
+        stripe: usize,
+        written: impl Fn() -> bool,
+        drain: impl FnOnce() -> D,
+        bind: impl FnOnce() -> R,
+    ) -> R {
+        let stripe = stripe % self.blocks.len();
+        let gate = &self.blocks[stripe];
+        let bit = 1u64 << stripe;
+        let inside = GLOBAL_TABLE_INSIDE.get();
+        if inside & bit != 0 {
+            return bind();
+        }
+        let s1 = gate.seq.load(Ordering::Acquire);
+        if s1 & 1 == 0 && written() {
+            std::sync::atomic::fence(Ordering::Acquire);
+            if gate.seq.load(Ordering::Acquire) == s1 {
+                return bind();
+            }
+        }
+        let probe = gate.lock.read().unwrap_or_else(|e| e.into_inner());
+        let ready = written();
+        drop(probe);
+        if ready {
+            return bind();
+        }
+        let report = tracing::enabled!(tracing::Level::DEBUG);
+        let writer = (inside == 0).then(|| {
+            if report {
+                match self.writer.try_lock() {
+                    Ok(held) => return held,
+                    Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => global_table_waited(),
+                }
+            }
+            self.writer.lock().unwrap_or_else(|e| e.into_inner())
+        });
+        if written() {
+            drop(writer);
+            return bind();
+        }
+        if report {
+            GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        }
+        let exclusive = gate.lock.write().unwrap_or_else(|e| e.into_inner());
+        let _seq = SeqGuard::enter(&gate.seq);
+        let drained = writer.as_ref().map(|_| drain());
+        struct InsideGuard(u64);
+        impl Drop for InsideGuard {
+            #[inline]
+            fn drop(&mut self) {
+                GLOBAL_TABLE_INSIDE.set(self.0);
+            }
+        }
+        GLOBAL_TABLE_INSIDE.set(inside | bit);
+        let _inside = InsideGuard(inside);
+        let result = bind();
+        drop(_inside);
+        drop(drained);
+        drop(_seq);
+        drop(exclusive);
+        drop(writer);
+        result
+    }
+}
+
+fn global_table_waited() {
+    let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+    if waited.is_power_of_two() {
+        tracing::debug!(
+            "global tables: a frame's first bind waited for another rewrite {waited} times so far, of {} rewrites",
+            GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
+        );
+    }
+}
+
+fn lock_shard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_LOCK_SHARD").ok().as_deref().map(str::trim)
+            .is_some_and(|v| ["0", "off", "false", "no"].iter().any(|o| v.eq_ignore_ascii_case(o)));
+        tracing::info!(on, "global tables: per-block bind gate (LARP_LOCK_SHARD)");
+        on
+    })
+}
+
+#[inline]
+fn global_block_written(index: usize) -> bool {
+    index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Acquire)
+        // SAFETY: the title's array of a byte per block, in its image.
+        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0
+}
+
 fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     // SAFETY: the function as it was, two integer arguments.
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
-        return original(context, block);
-    }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
-            if waited.is_power_of_two() {
-                tracing::debug!(
-                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
-                     first binds",
-                    GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
-                );
-            }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-        }
-    };
-    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    // Lists written down (`LARP_DEFER_LISTS`): the tables the rewrite writes
-    // are kept from the draws being translated until it ends. Under the lock
-    // above: one rewrite at a time takes the tables' locks.
-    let drained = larp_hle::thin_drain();
-    GLOBAL_TABLE_INSIDE.set(true);
-    let result = original(context, block);
-    GLOBAL_TABLE_INSIDE.set(false);
-    drop(drained);
-    drop(held);
-    result
+    let stripe = if lock_shard_enabled() { index } else { 0 };
+    GLOBAL_TABLE_GATE.bind(
+        stripe,
+        || global_block_written(index),
+        larp_hle::thin_drain,
+        || original(context, block),
+    )
 }
 
 static VIEW_CONSTANTS: AtomicUsize = AtomicUsize::new(0);
@@ -1338,7 +1435,7 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
         return;
     };
     GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
-    GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
+    GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Release);
     let binds = [
         ("desc_global_table_bind_gfx_q", global_table_bound_gfx as *const () as usize),
         ("desc_global_table_bind_compute_q", global_table_bound_compute as *const () as usize),

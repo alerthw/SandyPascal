@@ -2027,7 +2027,7 @@ pub(crate) const NEVER_READ: u32 = u32::MAX;
 pub(crate) const NONE_THERE: u32 = u32::MAX - 1;
 
 /// Frames between looks at the memory of textures that lack levels.
-const WATCH_FRAMES: u64 = 8;
+const WATCH_FRAMES: u64 = 2;
 /// Textures looked at in one pass, at most.
 const WATCH_MOST: usize = 256;
 

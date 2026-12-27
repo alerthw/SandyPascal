@@ -1229,6 +1229,7 @@ pub struct Hooks {
     pub stream_band: Option<Function>,
     pub settings: Option<SettingsManager>,
     pub copy_back: Option<CopyBack>,
+    pub stream_speed: Option<Function>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
@@ -1776,6 +1777,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push r15, r14, r13.
         set_a_sample: Function { rva: 0x124_E100, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
         set_a_pointers: &[0x20, 0x38, 0x60, 0x78, 0xA0, 0xB8],
+    }),
+    stream_speed: Some(Function {
+        rva: 0x4FC_AB50,
+        entry: &[0x38, 0xD1, 0x77, 0x03, 0x89, 0xC8, 0xC3, 0x80, 0x3D, 0xBF, 0xCC, 0x90, 0x04, 0x01],
+        rip_relative: &[],
     }),
     mip_counts: Some(MipCounts {
         // push r15, r14, r13.
