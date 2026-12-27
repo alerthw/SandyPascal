@@ -198,6 +198,9 @@ if ($Upload) {
 
     $token = (gh auth token).Trim()
     $respFile = Join-Path $root 'package\upload-resp.json'
+    $curlBin = 'C:\Program Files\Git\mingw64\bin\curl.exe'
+    if (-not (Test-Path -LiteralPath $curlBin)) { $curlBin = 'curl.exe' }
+    $rates = @('1500k', '1000k', '800k', '600k', '1200k')
     $uploaded = $false
     for ($attempt = 1; $attempt -le 5; $attempt++) {
         $rel = gh api "repos/$Repo/releases/tags/$Tag" | ConvertFrom-Json
@@ -205,13 +208,15 @@ if ($Upload) {
             Write-Host "Deleting prior asset id=$($a.id) state=$($a.state) size=$($a.size)"
             gh api -X DELETE "repos/$Repo/releases/assets/$($a.id)" | Out-Null
         }
+        $rate = $rates[$attempt - 1]
         $uploadUrl = "https://uploads.github.com/repos/$Repo/releases/$($rel.id)/assets?name=$zipName"
-        Write-Host "Uploading $zipName (attempt $attempt/5 via streaming curl --http1.1 -T)..."
-        $res = & curl.exe --http1.1 --no-buffer -sS -o $respFile -w "%{http_code} bytes=%{size_upload} time=%{time_total}" `
+        Write-Host "Uploading $zipName (attempt $attempt/5, rate=$rate via $curlBin)..."
+        $res = & $curlBin --http1.1 --tlsv1.2 --no-buffer --limit-rate $rate -sS -o $respFile -w "%{http_code} bytes=%{size_upload} time=%{time_total}" `
             -X POST `
             -H "Authorization: Bearer $token" `
             -H "Accept: application/vnd.github+json" `
             -H "Content-Type: application/zip" `
+            -H "Expect:" `
             -T $zipPath `
             $uploadUrl
         Write-Host "Attempt $attempt result: exit=$LASTEXITCODE $res"
