@@ -1938,9 +1938,10 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    crate::texevents::handle_shows(handle, r.key, first, shape, hosted.clone());
+    let loaded = r.loaded.is_some();
+    crate::texevents::handle_shows(handle, r.key, first, shape, hosted.clone(), loaded);
     queued.ops.append(&mut ops);
-    queued.show(handle, hosted, r.loaded.is_some());
+    queued.show(handle, hosted, loaded);
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -2091,13 +2092,17 @@ impl Store {
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
+        self.trim_with(drop);
+    }
+
+    fn trim_with(&mut self, mut retire: impl FnMut(Arc<Hosted>)) {
         if self.kept.is_empty() {
             return;
         }
         let frame = crate::frame::current();
         let force_retrim = RETRIM_REQUESTED.swap(false, Relaxed);
         if self.looked == Some(frame) && !force_retrim {
-            self.trim_to_limit(frame);
+            self.trim_to_limit(frame, &mut retire);
             return;
         }
         self.looked = Some(frame);
@@ -2106,11 +2111,11 @@ impl Store {
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
-            self.trim_to_limit(frame);
+            self.trim_to_limit(frame, &mut retire);
             return;
         };
         self.limit = kept_limit(f.target(), kept_cap());
-        self.trim_to_limit(frame);
+        self.trim_to_limit(frame, &mut retire);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
@@ -2119,23 +2124,23 @@ impl Store {
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some((bytes, hosted)) = self.take_oldest(frame) else { break };
+            retire(hosted);
             free += bytes;
         }
     }
 
-    fn trim_to_limit(&mut self, frame: u64) {
+    fn trim_to_limit(&mut self, frame: u64, retire: &mut impl FnMut(Arc<Hosted>)) {
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+            let Some((_, hosted)) = self.take_oldest(frame) else {
                 break;
-            }
+            };
+            retire(hosted);
         }
     }
 
-    /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
     /// The kept textures `which` picks leave the store (counted, as
-    /// [`Store::drop_oldest`]'s): how many.
+    /// [`Store::take_oldest`]'s): how many.
     /// (LarpCity PR #5691: heap compaction.)
     fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
         let picked: Vec<u64> = self
@@ -2147,22 +2152,24 @@ impl Store {
         let mut dropped = 0;
         for since in picked {
             if let Some(name) = self.kept.remove(&since) {
-                self.drop_named(frame, name);
+                let _ = self.take_named(frame, name);
                 dropped += 1;
             }
         }
         dropped
     }
 
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    /// The least recently kept texture leaves the store (counted): its
+    /// bytes and the reference to retire outside `MIPS`.
+    fn take_oldest(&mut self, frame: u64) -> Option<(u64, Arc<Hosted>)> {
         let (_, name) = self.kept.pop_first()?;
-        self.drop_named(frame, name)
+        self.take_named(frame, name)
     }
 
     /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
-    /// (counted): its bytes.
-    /// (LarpCity PR #5691: heap compaction.)
-    fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
+    /// (counted): its bytes and the `Arc<Hosted>` reference to retire.
+    /// (LarpCity PR #5691: heap compaction; Vodka Continued 14b3dd9: off-lock drop.)
+    fn take_named(&mut self, frame: u64, name: Name) -> Option<(u64, Arc<Hosted>)> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
@@ -2170,7 +2177,7 @@ impl Store {
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        Some((s.bytes, s.hosted))
     }
 }
 
@@ -2223,6 +2230,16 @@ fn compact_sync_mode() -> bool {
     })
 }
 
+/// A last `Hosted` reference can enter driver retirement (`host::retire` / COM
+/// release). Finish store accounting under `MIPS`, then drop the evicted
+/// references after unlocking `MIPS` so submission/storage callers never block
+/// behind COM retirement.
+fn trim_mips() {
+    let mut removed: smallvec::SmallVec<[Arc<Hosted>; 32]> = smallvec::SmallVec::new();
+    with_mips(|m| m.store.trim_with(|hosted| removed.push(hosted)));
+    drop(removed);
+}
+
 /// Wakes a single below-normal background worker so mip trim and texture-heap
 /// compaction (`D3D12MA`/`CreatePlacedResource`) never stall the frame
 /// submission thread (`submit::tex`). At most one pending wake is coalesced.
@@ -2252,7 +2269,7 @@ fn wake_mip_maintenance() {
                         }
                         *pending = false;
                     }
-                    with_mips(|m| m.store.trim());
+                    trim_mips();
                     if compact_enabled() {
                         check_compaction();
                     }
@@ -2278,7 +2295,7 @@ pub(crate) fn submission() {
         return;
     }
     if compact_sync_mode() {
-        with_mips(|m| m.store.trim());
+        trim_mips();
         if compact_enabled() {
             check_compaction();
         }
@@ -2749,11 +2766,11 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             && let (Some(shape), Some(hosted)) = (shape, hosted)
         {
             if job.is_some() {
-                crate::texevents::handle_shows(handle, key, 0, shape, hosted);
+                crate::texevents::handle_shows(handle, key, 0, shape, hosted, true);
             } else {
                 // The entry and the inline detile's ops publish together.
                 let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-                crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
+                crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone(), true);
                 if let Some(up) = upload {
                     queued.ops.push(up);
                 }
@@ -3876,6 +3893,47 @@ mod kept_limit_tests {
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn scheduled_trim_detaches_in_order_before_retiring_textures() {
+        use super::{Hosted, Name, Store, Stored};
+        use std::sync::{Arc, Mutex};
+
+        let mut store = Store::default();
+        for tick in 1..=36u64 {
+            let name = Name { path: tick as u32, index: 0, first: 0 };
+            let hosted = Hosted::for_compaction_test(0);
+            store.by_name.insert(name, Stored {
+                hosted,
+                key: [0; 14],
+                users: 0,
+                since: tick,
+                bytes: 64,
+                hashes: None,
+            });
+            store.kept.insert(tick, name);
+            store.kept_bytes += 64;
+        }
+        let oldest = Arc::downgrade(&store.by_name[&store.kept[&1]].hosted);
+        store.limit = 128;
+        let lock = Mutex::new(store);
+        let mut removed: smallvec::SmallVec<[Arc<Hosted>; 32]> = smallvec::SmallVec::new();
+        {
+            let mut guard = lock.lock().unwrap();
+            guard.trim_to_limit(10, &mut |hosted| removed.push(hosted));
+        }
+
+        // Mutex is released before evicted `Arc<Hosted>` references are dropped.
+        let guard = lock.try_lock().expect("other callers can lock MIPS before retirement");
+        assert_eq!(guard.kept_bytes, 128);
+        assert_eq!(guard.kept.keys().copied().collect::<Vec<_>>(), [35, 36]);
+        assert_eq!(guard.going.iter().map(|g| g.2).sum::<u64>(), 2176);
+        assert_eq!(removed.len(), 34);
+        assert_eq!(oldest.as_ptr(), Arc::as_ptr(&removed[0]));
+        drop(guard);
+        drop(removed);
+        assert!(oldest.upgrade().is_none());
     }
 }
 

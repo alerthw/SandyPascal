@@ -1563,14 +1563,17 @@ impl GroupSequence {
         self.latest
     }
 
-    // Tequila v0.2.0 (#669). When the newest write covers this entire
-    // window, copy from the shard directly and leave block_buf untouched.
+    // Tequila v0.2.0 (#669) + Vodka Continued 3e90a0b: when the newest write
+    // covers this entire window, borrow straight from the shard and leave
+    // `block_buf` untouched. Only replay grows scratch (capping small overlaps
+    // to `SMALL_MAX` and larger chains to `CHUNK_BUDGET`).
     fn overlap_bytes<'a>(
         &mut self,
         block: &CoalescedBlock,
         group: &mut [ShardedSmallWrite],
         scratches: &'a [Vec<u8>],
-        block_buf: &mut [u8],
+        block_buf: &mut Vec<u8>,
+        rel: usize,
         read_gap: impl FnMut(u64, &mut [u8]),
     ) -> (u64, Option<&'a [u8]>) {
         let latest = self.latest(block.first, group);
@@ -1579,11 +1582,20 @@ impl GroupSequence {
             let len = (block.end - block.start) as usize;
             return (latest.seq, Some(&scratches[usize::from(latest.shard)][off..off + len]));
         }
+        let len = (block.end - block.start) as usize;
+        let need = rel + len;
+        if block_buf.len() < need {
+            if block_buf.capacity() < need {
+                let budget = if need <= SMALL_MAX { SMALL_MAX } else { CHUNK_BUDGET };
+                block_buf.reserve_exact(budget - block_buf.len());
+            }
+            block_buf.resize(need, 0);
+        }
         assemble_block_with(
             block.start,
             block.end,
             group,
-            block_buf,
+            &mut block_buf[rel..need],
             |w| shard_bytes(scratches, w),
             read_gap,
         );
@@ -1693,10 +1705,14 @@ fn flush_sharded_batch(
             return;
         };
         let direct = count == 1 && !chunk[0].has_overlap && chunk[0].count == 1;
-        if !direct && block_buf.len() < bytes {
-            // Retain the high-water length across epochs. Never zero padding
-            // again or grow geometrically beyond the submit retention cap.
-            block_buf.reserve_exact(CHUNK_BUDGET - block_buf.len());
+        let single_overlap = count == 1 && chunk[0].has_overlap;
+        if !direct && !single_overlap && block_buf.len() < bytes {
+            if block_buf.capacity() < bytes {
+                // Keep small uploads in one write's budget and grow at most
+                // once more up to CHUNK_BUDGET for larger multi-block chunks.
+                let budget = if bytes <= SMALL_MAX { SMALL_MAX } else { CHUNK_BUDGET };
+                block_buf.reserve_exact(budget - block_buf.len());
+            }
             block_buf.resize(bytes, 0);
         }
         let mut rel = 0;
@@ -1708,21 +1724,21 @@ fn flush_sharded_batch(
                 borrowed = Some(shard_bytes(scratches, &group[0]));
                 group[0].seq
             } else {
-                let dst = &mut block_buf[rel..rel + len];
                 let read_gap = |at: u64, gap: &mut [u8]| {
                     take(heap_start + at as usize, gap.as_mut_ptr(), gap.len());
                 };
                 if block.has_overlap {
-                    let (seq, snapshot) = sequence.overlap_bytes(block, group, scratches, dst, read_gap);
+                    let (seq, snapshot) = sequence.overlap_bytes(block, group, scratches, block_buf, rel, read_gap);
                     if let Some(snapshot) = snapshot {
                         if count == 1 {
                             borrowed = Some(snapshot);
                         } else {
-                            dst.copy_from_slice(snapshot);
+                            block_buf[rel..rel + len].copy_from_slice(snapshot);
                         }
                     }
                     seq
                 } else {
+                    let dst = &mut block_buf[rel..rel + len];
                     let mut seq = 0;
                     let mut cursor = 0;
                     for w in group.iter() {
@@ -4546,6 +4562,30 @@ mod coalesce_tests {
     }
 
     #[test]
+    fn covered_uploads_leave_scratch_empty_and_partial_ones_reuse_it() {
+        let scratches = [vec![1; 32], vec![2; 32]];
+        let mut buf = Vec::new();
+        for (at, len) in [(0, 32), (8, 16), (12, 4), (0, 32)] {
+            let mut writes = [
+                ShardedSmallWrite { len: 32, seq: 1, ..Default::default() },
+                ShardedSmallWrite { at, len, seq: 2, shard: 1, scratch_off: 0 },
+            ];
+            let mut arena = TestArena::default();
+            let mut queued = Vec::new();
+            let before = buf.capacity();
+            flush_sharded_batch(
+                &mut writes, false, &scratches, 0, &[], 0, 42, &mut arena, &mut Vec::new(), &mut buf, &mut queued,
+            );
+            assert_eq!(queued.len(), 1);
+            let mut expected = [1; 32];
+            expected[at as usize..at as usize + usize::from(len)].fill(2);
+            assert_eq!(arena.contents(&queued[0]), expected);
+            assert_eq!(queued[0].seq, 2);
+            assert_eq!(buf.capacity(), if len == 32 { before } else { SMALL_MAX });
+        }
+    }
+
+    #[test]
     fn newest_snapshot_is_borrowed_only_for_fully_covered_windows() {
         let scratches = [vec![1u8; 16], (0u8..16).collect()];
         let mut writes = [
@@ -4560,11 +4600,11 @@ mod coalesce_tests {
         expected[4..14].copy_from_slice(&scratches[1][2..12]);
         assert_eq!(blocks.len(), 4);
         for block in &blocks {
-            buf.resize((block.end - block.start) as usize, 0);
-            let (seq, bytes) = sequence.overlap_bytes(block, &mut writes, &scratches, &mut buf, |_, _| {
+            let len = (block.end - block.start) as usize;
+            let (seq, bytes) = sequence.overlap_bytes(block, &mut writes, &scratches, &mut buf, 0, |_, _| {
                 panic!("unexpected gap")
             });
-            let bytes = bytes.unwrap_or(&buf);
+            let bytes = bytes.unwrap_or(&buf[..len]);
             let start = block.start as usize;
             assert_eq!(seq, 9);
             assert_eq!(bytes, &expected[start..start + 4]);
@@ -4616,12 +4656,12 @@ mod coalesce_tests {
         for block in &blocks {
             let group = &mut writes[block.first..block.first + block.count];
             assert!(group.is_sorted_by_key(|w| w.at));
-            out.resize((block.end - block.start) as usize, 0);
-            let (seq, bytes) = sequence.overlap_bytes(block, group, &scratches, &mut out, |at, dst| {
+            let len = (block.end - block.start) as usize;
+            let (seq, bytes) = sequence.overlap_bytes(block, group, &scratches, &mut out, 0, |at, dst| {
                 gaps.push((at, dst.len()));
                 dst.fill(0xAA);
             });
-            let bytes = bytes.unwrap_or(&out);
+            let bytes = bytes.unwrap_or(&out[..len]);
             assert_eq!(seq, 8);
             assert_eq!(bytes, &expected[block.start as usize..block.end as usize]);
         }

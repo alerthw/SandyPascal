@@ -186,22 +186,87 @@ impl Kind {
     }
 }
 
-struct Heap {
-    heap: ID3D12Heap,
+struct Heap<H = ID3D12Heap> {
+    heap: H,
     /// Its size ([`heap_size_of`] its kind).
     size: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// Upper bound on the largest free piece. Tightened by a complete search.
+    span_limit: u64,
     /// When a DEFAULT or upload heap became completely free, cleared on reuse.
     empty_since: Option<u64>,
 }
 
-impl Heap {
+impl<H> Heap<H> {
+    fn first_fit(&mut self, len: u64) -> Option<(u64, u64)> {
+        if self.span_limit < len {
+            return None;
+        }
+        let mut largest = 0;
+        for (&at, &n) in &self.free {
+            if n >= len {
+                return Some((at, n));
+            }
+            largest = largest.max(n);
+        }
+        self.span_limit = largest;
+        None
+    }
+
+    fn cut(&mut self, at: u64, n: u64, len: u64) {
+        self.free.remove(&at);
+        if n > len {
+            self.free.insert(at + len, n - len);
+        }
+        self.free_bytes -= len;
+        // A cut can only shrink the largest piece.
+        self.span_limit = self.span_limit.min(self.free_bytes);
+        self.empty_since = None;
+    }
+
+    fn give_back(&mut self, at: u64, mut len: u64) -> u64 {
+        self.free_bytes += len;
+        if let Some(right) = self.free.remove(&(at + len)) {
+            len += right;
+        }
+        let span = if let Some((&left, width)) = self.free.range_mut(..at).next_back()
+            && left + *width == at
+        {
+            *width += len;
+            *width
+        } else {
+            self.free.insert(at, len);
+            len
+        };
+        // Only the newly joined piece can exceed the old bound.
+        self.span_limit = self.span_limit.max(span);
+        span
+    }
+
     fn empty(&self) -> bool {
         self.free_bytes == self.size
     }
+}
+
+// Prefer the fullest heap that fits, retaining the first on ties. Once
+// a candidate fits, skip free-list scans that cannot improve on it.
+fn fullest_fit<H>(heaps: &mut [Option<Heap<H>>], len: u64) -> Option<(usize, u64, u64)> {
+    let mut best = None;
+    let mut least_free = u64::MAX;
+    for (i, heap) in heaps.iter_mut().enumerate() {
+        let Some(h) = heap else { continue };
+        if best.is_some() && h.free_bytes >= least_free {
+            continue;
+        }
+        if let Some((at, n)) = h.first_fit(len) {
+            least_free = h.free_bytes;
+            best = Some((i, at, n));
+        }
+    }
+    best
 }
 
 #[derive(Default)]
@@ -262,8 +327,22 @@ const UPLOAD_IDLE_MS: u64 = 10_000;
 static PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn needs_room(pool: &Pool) -> bool {
-    pool.growth == Growth::Ready && !PRESSURE.load(Ordering::Relaxed)
-        && pool.heaps.iter().flatten().flat_map(|h| h.free.values()).map(|n| n / MOST).sum::<u64>() < 2
+    if pool.growth != Growth::Ready || PRESSURE.load(Ordering::Relaxed) {
+        return false;
+    }
+    let mut chunks = 0u64;
+    for h in pool.heaps.iter().flatten() {
+        if h.span_limit < MOST {
+            continue;
+        }
+        for &n in h.free.values() {
+            chunks += n / MOST;
+            if chunks >= 2 {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn request_growth(device: &ID3D12Device) {
@@ -402,25 +481,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let available = || {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
+        if let Some((i, at, n)) = fullest_fit(&mut pool.heaps, len)
             && let Some(h) = pool.heaps[i].as_mut()
         {
-            h.free.remove(&at);
-            if n > len {
-                h.free.insert(at + len, n - len);
-            }
-            h.free_bytes -= len;
-            h.empty_since = None;
+            h.cut(at, n, len);
             let result = (h.heap.clone(), i, at);
             let ahead = one && kind == Kind::Upload && len >= MOST / 2 && needs_room(pool);
             return Some(Some((result, ahead)));
@@ -505,10 +569,18 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if size > len {
-        free.insert(len, size - len);
+    let free_bytes = size - len;
+    if free_bytes > 0 {
+        free.insert(len, free_bytes);
     }
-    let made = Heap { heap: heap.clone(), size, free, free_bytes: size - len, empty_since: (len == 0).then(crate::host::now_ms) };
+    let made = Heap {
+        heap: heap.clone(),
+        size,
+        free,
+        free_bytes,
+        span_limit: free_bytes,
+        empty_since: (len == 0).then(crate::host::now_ms),
+    };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     if len != 0 && matches!(pool.growth, Growth::RetryAfter(_)) {
@@ -536,25 +608,13 @@ fn give(kind: Kind, heap: usize, at: u64, len: u64) {
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
-fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
+fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
     let retain = kind == Kind::Upload && crate::perf_flags::upload_heap_retain();
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
-        h.free_bytes += len;
-        if let Some((&before, &n)) = h.free.range(..at).next_back()
-            && before + n == at
-        {
-            h.free.remove(&before);
-            at = before;
-            len += n;
-        }
-        if let Some(&n) = h.free.get(&(at + len)) {
-            h.free.remove(&(at + len));
-            len += n;
-        }
-        h.free.insert(at, len);
+        h.give_back(at, len);
         if !h.empty() {
             return;
         }
@@ -694,6 +754,43 @@ mod tests {
         assert_eq!(max_piece_for_size(Kind::Card, SMALL_CARD_HEAP), 16 << 20);
         assert_eq!(max_piece_for_size(Kind::Card, HEAP), MOST);
         assert_eq!(max_piece_for_size(Kind::Upload, SMALL_PC_HEAP), MOST);
+    }
+
+    #[test]
+    fn fullest_fit_skips_fragmented_heaps_and_keeps_first_tie() {
+        let heap = |free: &[(u64, u64)]| {
+            let free_bytes = free.iter().map(|entry| entry.1).sum();
+            Some(Heap {
+                heap: (), size: 64, free: free.iter().copied().collect(),
+                free_bytes, span_limit: free_bytes, empty_since: None,
+            })
+        };
+        let mut heaps = [
+            None, heap(&[(0, 48)]), heap(&[(0, 8), (16, 8)]),
+            heap(&[(0, 8), (24, 16)]), heap(&[(0, 24)]), heap(&[(32, 16)]),
+        ];
+        assert_eq!(fullest_fit(&mut heaps[..5], 16), Some((3, 24, 16)));
+        assert_eq!(fullest_fit(&mut heaps, 16), Some((5, 32, 16)));
+        assert_eq!(fullest_fit(&mut heaps, 49), None);
+    }
+
+    #[test]
+    fn fragmented_miss_bounds_future_searches_until_pieces_rejoin() {
+        let mut h = Heap {
+            heap: (), size: 8, free: BTreeMap::from([(0, 2), (3, 1), (6, 2)]),
+            free_bytes: 5, span_limit: 5, empty_since: None,
+        };
+        assert_eq!(h.first_fit(3), None);
+        assert_eq!(h.span_limit, 2);
+        assert_eq!(h.first_fit(2), Some((0, 2)));
+        h.cut(0, 2, 1);
+        assert_eq!(h.first_fit(2), Some((6, 2)));
+        assert_eq!(h.give_back(2, 1), 3);
+        assert_eq!(h.first_fit(3), Some((1, 3)));
+        assert_eq!(h.give_back(4, 2), 7);
+        assert_eq!(h.first_fit(7), Some((1, 7)));
+        assert_eq!(h.give_back(0, 1), 8);
+        assert_eq!(h.first_fit(8), Some((0, 8)));
     }
 }
 

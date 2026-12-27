@@ -723,6 +723,33 @@ impl Pending {
         }
     }
 
+    /// Reuse the pending set instead of building another one under the
+    /// lock. A flight can release the oldest ranges or just the newest
+    /// ones when earlier ranges are still held. Skip probing the survivors
+    /// when either end matches in declaration order.
+    fn release(&mut self, free: &[(usize, usize)]) {
+        if free.is_empty() {
+            return;
+        }
+        if free.len() <= 4 {
+            self.retain(|r| !free.contains(r));
+            return;
+        }
+        for r in free {
+            self.set.remove(r);
+            self.closed.remove(r);
+        }
+        if self.set.is_empty() {
+            self.list.clear();
+        } else if self.list.starts_with(free) {
+            self.list.drain(..free.len());
+        } else if self.list.ends_with(free) {
+            self.list.truncate(self.list.len() - free.len());
+        } else if self.list.len() != self.set.len() {
+            self.list.retain(|r| self.set.contains(r));
+        }
+    }
+
     fn retain(&mut self, mut keep: impl FnMut(&(usize, usize)) -> bool) {
         let (set, closed) = (&mut self.set, &mut self.closed);
         self.list.retain(|r| {
@@ -3059,12 +3086,7 @@ impl Shadow {
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
-        if free.len() <= 4 {
-            pending.retain(|r| !free.contains(r));
-        } else {
-            let free: crate::host::FastSet<(usize, usize)> = free.into_iter().collect();
-            pending.retain(|r| !free.contains(r));
-        }
+        pending.release(&free);
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -7529,6 +7551,46 @@ mod range_bookkeeping_tests {
             assert_eq!(pending.closed(&r), closed.contains(&r));
             assert_eq!(&pending[..], &list[..]);
             assert_eq!((pending.set.len(), pending.closed.len()), (list.len(), closed.len()));
+        }
+    }
+
+    #[test]
+    fn releasing_a_batch_keeps_later_holds_and_closed_ranges_in_order() {
+        let ranges: Vec<_> = (0..9).map(|i| (i * 256, i * 256 + 512)).collect();
+        for held in [[6, 7, 8], [0, 1, 2], [1, 4, 7]] {
+            let mut pending = Pending::default();
+            let mut flights = Flights::default();
+            for &r in &ranges {
+                pending.push(r);
+                flights.declare(r, 1);
+            }
+            let later = held.map(|i| ranges[i]);
+            for &r in &later {
+                flights.declare(r, 2);
+            }
+            pending.closed.extend([ranges[3], later[1]]);
+
+            pending.release(&flights.done(&ranges));
+            assert_eq!(&pending[..], &later);
+            assert_eq!(pending.set.len(), later.len());
+            assert!(later.iter().all(|r| pending.contains(r)));
+            assert_eq!(pending.closed.len(), 1);
+            assert!(pending.closed(&later[1]));
+
+            // Repeated and uncounted entries must not free unrelated holds.
+            let mut free = flights.done(&later[..1]);
+            free.extend([ranges[3], later[0], (1, 2), (3, 4)]);
+            pending.release(&free);
+            assert_eq!(&pending[..], &later[1..]);
+            pending.release(&flights.done(&later[1..]));
+            assert!(pending.is_empty() && pending.set.is_empty() && pending.closed.is_empty());
+
+            for &r in &ranges {
+                pending.push(r);
+            }
+            pending.closed.insert(ranges[0]);
+            pending.release(&ranges);
+            assert!(pending.is_empty() && pending.set.is_empty() && pending.closed.is_empty());
         }
     }
 

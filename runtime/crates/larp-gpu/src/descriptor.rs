@@ -2371,6 +2371,56 @@ mod placed_view_tests {
     }
 
     #[test]
+    fn copy_streams_uneven_zero_and_null_sized_ranges_in_order() {
+        let step = u64::from(increment(VIEWS_KIND).unwrap());
+        let src: [[u8; 32]; 6] = std::array::from_fn(|i| [i as u8 + 1; 32]);
+        let mut dst = [[0u8; 32]; 6];
+        let src_base = src.as_ptr() as u64;
+        let dst_base = dst.as_mut_ptr() as u64;
+
+        // Scatter/gather across uneven ranges and zero-length gaps.
+        let src_starts = [src_base, src_base + 5 * step, src_base + 3 * step];
+        let src_sizes = [3u32, 0, 2];
+        let dst_starts = [dst_base, dst_base + 5 * step, dst_base + step, dst_base + 4 * step];
+        let dst_sizes = [1u32, 0, 3, 2];
+        copy(
+            std::ptr::null(),
+            dst_starts.len() as u32,
+            dst_starts.as_ptr(),
+            dst_sizes.as_ptr(),
+            src_starts.len() as u32,
+            src_starts.as_ptr(),
+            src_sizes.as_ptr(),
+            VIEWS_KIND,
+        );
+        assert_eq!(dst[0], [1; 32]);
+        assert_eq!(dst[1], [2; 32]);
+        assert_eq!(dst[2], [3; 32]);
+        assert_eq!(dst[3], [4; 32]);
+        assert_eq!(dst[4], [5; 32]);
+        assert_eq!(dst[5], [0; 32]);
+
+        // Null size arrays default to one descriptor per range and stop cleanly when dst ends.
+        let mut dst2 = [[0u8; 32]; 3];
+        let dst2_base = dst2.as_mut_ptr() as u64;
+        let single_src = [src_base + 5 * step, src_base + 2 * step, src_base];
+        let single_dst = [dst2_base + step, dst2_base];
+        copy(
+            std::ptr::null(),
+            single_dst.len() as u32,
+            single_dst.as_ptr(),
+            std::ptr::null(),
+            single_src.len() as u32,
+            single_src.as_ptr(),
+            std::ptr::null(),
+            VIEWS_KIND,
+        );
+        assert_eq!(dst2[0], [3; 32]);
+        assert_eq!(dst2[1], [6; 32]);
+        assert_eq!(dst2[2], [0; 32]);
+    }
+
+    #[test]
     fn read_records_table_batch_retries_on_concurrent_writer_in_any_stripe() {
         use std::sync::Barrier;
         use std::sync::atomic::{AtomicU32, Ordering::Relaxed};

@@ -550,7 +550,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         } else {
             add(UNMATCHED, 1);
         }
-        drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
+        drop(host.execute_late_group(taken, order, queue, [0; 2], submitted, false));
         return true;
     }
     send_groups(host, queue, submitted, plan, |range| crate::list::detach(&lists[range]));
@@ -611,7 +611,7 @@ pub(crate) fn execute_ahead(
     let bounds = cut_bounds_with(&summaries, parts(), threshold);
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     if bounds.len() <= 2 {
-        drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
+        drop(host.execute_late_group(taken, order, queue, [0; 2], submitted, false));
         return;
     }
     let plan = Plan { bounds, summaries, hosts: Vec::new() };
@@ -651,7 +651,7 @@ fn send_groups<'a>(
             }
         });
         let (taken, order) = take(plan.bounds[g]..plan.bounds[g + 1]);
-        submitted = host.execute_late_group(taken, order, queue, [0; 2], submitted);
+        submitted = host.execute_late_group(taken, order, queue, [0; 2], submitted, g + 1 < groups);
     }
     drop(submitted);
     let sends = CALL.with(|c| c.borrow_mut().as_mut().map(|call| std::mem::take(&mut call.sends))).unwrap_or_default();

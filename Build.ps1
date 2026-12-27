@@ -30,7 +30,7 @@ foreach($dir in 'launcher','runtime'){
  if($LASTEXITCODE){throw 'Launcher tests failed'}
  cargo build @options
  }else{
- $env:VODKA_BUILD_ID = 'SandyPascal-1.0.7-Hybrid35-Universal'
+ $env:VODKA_BUILD_ID = 'SandyPascal-1.0.7-Hybrid36-Universal'
  $flags = @('-C', 'target-cpu=sandybridge')
  if($PgoGenerate){$flags += '-C'; $flags += "profile-generate=$PWD/target/pgo-data"}
  elseif($PgoUse){$flags += '-C'; $flags += "profile-use=$PgoUse"; $flags += '-C'; $flags += 'llvm-args=-pgo-warn-missing-function=false'}
@@ -47,7 +47,7 @@ if(Test-Path -LiteralPath (Join-Path $source 'd3d12.dll')){Copy-Item -LiteralPat
 if(Test-Path -LiteralPath (Join-Path $source 'meshemu')){
  $mDst = 'package/runtime/meshemu'
  New-Item -ItemType Directory -Force $mDst | Out-Null
- foreach($mf in 'tools','batch.txt','corner.txt','skip.txt','wave-reads-all.txt','LICENSE','README.md','CHANGELOG.md','THIRD_PARTY_NOTICES.md'){
+ foreach($mf in 'tools','batch.txt','corner.txt','fast-nn.txt','skip.txt','skip-nn.txt.off','skip-shadows.txt.off','skip-slow.txt.off','wave-reads-all.txt','LICENSE','README.md','CHANGELOG.md','THIRD_PARTY_NOTICES.md'){
   $mp = Join-Path $source "meshemu/$mf"
   if(Test-Path -LiteralPath $mp){Copy-Item -LiteralPath $mp -Destination $mDst -Recurse -Force}
  }

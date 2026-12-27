@@ -169,6 +169,24 @@ fn chroma_scrub() -> bool {
     })
 }
 
+/// `LARP_AMBIENT_WHOLE` (on by default, `0`: off; ported from PascalVODKA 0.9.17):
+/// adds only the missing luminance in the estimate's own whole colour instead of
+/// per-channel `max(was, found)`, eliminating dark-red daytime shadows on sunlit ground.
+fn whole_for(env: Option<&str>) -> bool {
+    env.map(str::trim) != Some("0")
+}
+
+fn whole_colours() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| whole_for(std::env::var("LARP_AMBIENT_WHOLE").ok().as_deref()))
+}
+
+/// Shader switch bitmask passed in `cbuffer Set.flags`:
+/// bit 0 = chroma scrub, bit 1 = whole-colour luminance raise.
+fn raise_flags(chroma: bool, whole: bool) -> u32 {
+    u32::from(chroma) | (u32::from(whole) << 1)
+}
+
 /// Live F10 lighting preset:
 /// `0` = default / env (`LARP_AMBIENT` / `LARP_AMBIENT_FLOOR`),
 /// `1` = day / indoor (warmer interior fill),
@@ -217,7 +235,9 @@ const SOURCE: &str = r#"
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
-    float tile_cap_mult; float refl_cap_mult; float floor_min; float chroma_scrub;
+    float tile_cap_mult; float refl_cap_mult; float floor_min;
+    // Bit 0: chroma scrub. Bit 1: whole-colour luminance raise (`LARP_AMBIENT_WHOLE`).
+    uint flags;
 };
 Texture2D<float> depth : register(t0);
 // World-space lighting summary (4 x float4, 100% camera-independent):
@@ -360,7 +380,7 @@ float3 limit_isolated(float3 c, uint2 p, uint lane, inout bool modified) {
     bool is_refl = refl_cap_mult > 0.50;
     float hue_mag = max(abs(hue.x), abs(hue.y));
     bool check_mix = is_refl && peak > 0.004 && hue_mag > 0.26;
-    [branch] if (chroma_scrub > 0.5 && (peak > 0.08 || check_mix)) {
+    [branch] if ((flags & 1u) != 0u && (peak > 0.08 || check_mix)) {
         // Shift the window inward on tile edges. An ordinary clipped
         // radius-one stencil has only three neighbors at 8x8 corners, so
         // those lanes used to escape the five-neighbor test every frame.
@@ -434,7 +454,7 @@ float3 tame_miss_spike(float3 c, out bool modified) {
     // wet roads, and dark daytime interiors (`AlphaSky` / `RayMiss`), including
     // bright neon-acid aliased probe garbage after settings changes, while keeping
     // natural sky/water reflections and warm/white streetlights intact.
-    if (chroma_scrub > 0.5 && peak > 1e-4) {
+    if ((flags & 1u) != 0u && peak > 1e-4) {
         float night = 1.0 - smoothstep(0.03, 0.16, world[3].a);
         float min_c = min(c.r, min(c.g, c.b));
         float sat = (peak - min_c) / max(peak, 1e-5);
@@ -467,7 +487,7 @@ float3 tame_miss_spike(float3 c, out bool modified) {
     // The transparent sky fallback has no material ID. Only roll off its
     // high, near-neutral daylight tail. Leave coloured lights and night alone.
     float knee = max(world[3].a * refl_cap_mult, 0.22);
-    if (chroma_scrub > 0.5 && refl_cap_mult > 0.95 && peak > 0.08) {
+    if ((flags & 1u) != 0u && refl_cap_mult > 0.95 && peak > 0.08) {
         float white = smoothstep(0.75, 0.98, min(c.r, min(c.g, c.b)) / peak);
         knee *= 1.0 - 0.18 * white * smoothstep(0.20, 0.50, world[3].a);
     }
@@ -569,7 +589,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
         was = 0.0;
         was_sanitized = true;
     }
-    if (chroma_scrub > 0.5) {
+    bool chroma_on = (flags & 1u) != 0u;
+    bool whole_on = (flags & 2u) != 0u;
+    if (chroma_on) {
         if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) {
             was = 0.0;
             was_sanitized = true;
@@ -592,8 +614,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // silhouettes (temporal disocclusion) and glossy indoor surfaces, while
     // keeping neutral/warm diffuse bounce intact and 100% camera-independent.
     if (constant == 0.0) {
-        float chroma_thresh = chroma_scrub > 0.5 ? ref * 0.12 : ref * 0.18;
-        float chroma_max_pull = chroma_scrub > 0.5 ? 0.92 : 0.78;
+        float chroma_thresh = chroma_on ? ref * 0.12 : ref * 0.18;
+        float chroma_max_pull = chroma_on ? 0.92 : 0.78;
         bool high_chroma = chroma > chroma_thresh;
         bool over_soft = peak > soft;
         if (high_chroma) {
@@ -606,14 +628,19 @@ void raise(uint3 at : SV_DispatchThreadID) {
             float excess = peak - soft;
             float room = max(top - soft, 0.05);
             float white = smoothstep(0.72, 0.97, min_c / max(peak, 1e-5));
-            room *= 1.0 - 0.35 * white * smoothstep(0.25, 0.55, ref) * chroma_scrub;
+            room *= 1.0 - 0.35 * white * smoothstep(0.25, 0.55, ref) * (chroma_on ? 1.0 : 0.0);
             float mapped = soft + room * (excess / (excess + room));
             was *= (mapped / peak);
             peak = mapped;
         }
         // Fast path: if probe is already cleanly above the ambient floor and
-        // needed no modification, skip depth-AO sampling.
-        if (all(was >= floor_rgb)) {
+        // needed no modification, skip depth-AO sampling. Under whole-colour
+        // raise, `open <= 1.0` means `dot(found, LUMA) <= dot(floor_rgb, LUMA)`,
+        // so luma >= floor luma guarantees zero raise.
+        bool above_floor = whole_on
+            ? (dot(was, LUMA) >= dot(floor_rgb, LUMA))
+            : all(was >= floor_rgb);
+        if (above_floor) {
             if (was_sanitized || high_chroma || over_soft) {
                 light[p] = pack(was);
             }
@@ -666,7 +693,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
     // 100% world-space indirect irradiance derived from RAGE's SkyCube (zero screen-space feedback!).
     float3 found = floor_rgb * open;
-    light[p] = pack(max(was, found));
+    float3 now = whole_on
+        ? was + found * saturate(1.0 - dot(was, LUMA) / max(dot(found, LUMA), 1e-6))
+        : max(was, found);
+    light[p] = pack(now);
 }
 #endif
 "#;
@@ -793,7 +823,7 @@ fn build_constants(level: f32, constant: f32, size: [u32; 2], refl_cap_mult: f32
     words[8] = 1.80f32.to_bits(); // world-space probe peak ceiling (preserves sunlit bounce, tames extreme sky leaks)
     words[9] = refl_cap_mult.to_bits();
     words[10] = floor.to_bits();
-    words[11] = if chroma_scrub() { 1.0f32 } else { 0.0f32 }.to_bits();
+    words[11] = raise_flags(chroma_scrub(), whole_colours());
     words
 }
 
@@ -834,6 +864,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             refl = refl_on(),
             packed = views.image_packed.is_some(),
             chroma = chroma_scrub(),
+            whole = whole_colours(),
             "ambient: world-space camera-independent GI stand-in active"
         );
     }
@@ -935,6 +966,17 @@ mod tests {
         SKY_READY.store(true, std::sync::atomic::Ordering::Relaxed);
         reset_sky();
         assert!(!SKY_READY.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn whole_colours_are_on_unless_switched_off() {
+        assert!(whole_for(None));
+        assert!(whole_for(Some("1")));
+        assert!(!whole_for(Some(" 0 ")));
+        assert_eq!(raise_flags(false, false), 0);
+        assert_eq!(raise_flags(true, false), 1);
+        assert_eq!(raise_flags(false, true), 2);
+        assert_eq!(raise_flags(true, true), 3);
     }
 
     #[test]

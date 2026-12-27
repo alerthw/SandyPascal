@@ -490,6 +490,9 @@ pub(crate) fn send(host: &crate::host::Host) {
     // waits for both the tile mappings and any earlier graphics flights using
     // those physical tiles before copying into a newly mapped tiled buffer.
     host.geometry_tiles_sent();
+    // The queue may not have run the mappings yet, and these can be the last
+    // references to a resource and its heap (as `crate::sparse::send`).
+    crate::host::retire(mappings);
 }
 
 enum Why {

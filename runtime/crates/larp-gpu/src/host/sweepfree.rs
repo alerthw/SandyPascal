@@ -78,6 +78,13 @@ pub(super) fn bury(finished: u64) {
             .iter()
             .take_while(|batch| batch.tag <= finished)
             .count();
+        if count == 1 {
+            // Hand the batch's existing vector straight to the off-lock release.
+            let batch = pending.pop_front().unwrap();
+            HAS_PENDING.store(!pending.is_empty(), Release);
+            drop(pending);
+            return super::drop_retired(batch.objects);
+        }
         let due: Vec<_> = pending.drain(..count).collect();
         HAS_PENDING.store(!pending.is_empty(), Release);
         due

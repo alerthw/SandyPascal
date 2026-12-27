@@ -543,9 +543,22 @@ pub fn texture_drop_status() -> String {
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    may_grow_after(look(), bytes, || crate::texheap::bytes().map(|[heaps, _]| heaps))
+}
+
+fn may_grow_after(
+    (figures, at_look): (Option<Figures>, u64),
+    bytes: u64,
+    sample: impl FnOnce() -> Option<u64>,
+) -> bool {
+    let Some(f) = figures else { return true };
+    // Growth since the look can only add to the charge: reject early without
+    // locking the texture heap pool when the request already exceeds the target.
+    if f.used.saturating_add(bytes) > f.target() {
+        return false;
+    }
+    let grown = sample().map_or(0, |heaps| heaps.saturating_sub(at_look));
+    f.used.saturating_add(grown).saturating_add(bytes) <= f.target()
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -848,5 +861,23 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn decisive_growth_checks_skip_live_samples() {
+        let no_sample = || panic!("unexpected live growth sample");
+        assert!(may_grow_after((None, 0), u64::MAX, no_sample));
+        let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 6 * GIB };
+        let room = f.target() - f.used;
+        assert!(!may_grow_after((Some(f), GIB), room + 1, no_sample));
+        assert!(!may_grow_after((Some(f), GIB), u64::MAX, no_sample));
+
+        let mut sampled = false;
+        assert!(!may_grow_after((Some(f), GIB), room, || {
+            sampled = true;
+            Some(GIB + 1)
+        }));
+        assert!(sampled);
+        assert!(may_grow_after((Some(f), GIB), room, || Some(GIB)));
     }
 }
