@@ -915,6 +915,8 @@ fn offsets(v: &[usize]) -> String {
 // ---- game version ----
 /// Game builds the offsets here are for: (PE TimeDateStamp, SizeOfImage) of the mapped game image, version.
 const BUILDS: [(u32, u32, &str); 1] = [(0x6AF783D4, 0xB06D000, "1.0.2.1")];
+/// VODKA: the section `tools/ivb` appends to the translated copy of the game.
+const TRANSLATED_SECTION: &[u8; 8] = b".ivb\0\0\0\0";
 /// The game image is far larger than anything else VIctory maps (victory.exe itself is about 17 MB).
 const GAME_MIN_SIZE: u32 = 0x4000000;
 
@@ -926,9 +928,30 @@ fn image_id(read: Read) -> Option<(u32, u32)> {
     Some((u32_at(pe + 8)?, u32_at(pe + 0x50)?))
 }
 
+/// True if the mapped PE image has a section of this name starting at `rva`.
+fn has_section_at(read: Read, name: &[u8; 8], rva: u32) -> bool {
+    let Some(pe) = read(0x3c, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else { return false };
+    let Some(fh) = read(pe + 4, 20) else { return false };
+    let nsec = u16::from_le_bytes(fh[2..4].try_into().unwrap()) as usize;
+    let sec_off = pe + 24 + u16::from_le_bytes(fh[16..18].try_into().unwrap()) as usize;
+    (0..nsec.min(64)).any(|i| {
+        read(sec_off + i * 40, 16).is_some_and(|h| h[..8] == name[..] && h[12..16] == rva.to_le_bytes())
+    })
+}
+
+/// VODKA: the build an image is. An AOT-translated copy (`tools/ivb`) keeps the build's layout
+/// and timestamp and appends one `.ivb` section, so only `SizeOfImage` differs: accept it when
+/// `.ivb` starts exactly at the known build's size.
+fn build_of(id: (u32, u32), read: Read) -> Option<&'static str> {
+    BUILDS
+        .iter()
+        .find(|b| b.0 == id.0 && (b.1 == id.1 || (id.1 > b.1 && has_section_at(read, TRANSLATED_SECTION, b.1))))
+        .map(|b| b.2)
+}
+
 /// True if the mapped PE image is a game executable rather than a large host/driver DLL (e.g. nvgpucomp64.dll).
 fn is_game_image(id: (u32, u32), read: Read) -> bool {
-    if BUILDS.iter().any(|b| (b.0, b.1) == id) {
+    if build_of(id, read).is_some() {
         return true;
     }
     let Some(pe) = read(0x3c, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else { return false };
@@ -967,9 +990,9 @@ fn identity_version(t: &str) -> Option<String> {
 }
 
 /// Logs the game version; false = leave the game alone (not a supported build and ignore_gamever off).
-fn version_ok(o: &Options, id: (u32, u32)) -> bool {
-    if let Some(b) = BUILDS.iter().find(|b| (b.0, b.1) == id) {
-        eprintln!("uw: game version {}", b.2);
+fn version_ok(o: &Options, id: (u32, u32), read: Read) -> bool {
+    if let Some(version) = build_of(id, read) {
+        eprintln!("uw: game version {version}");
         return true;
     }
     let supported = BUILDS.iter().map(|b| b.2).collect::<Vec<_>>().join(", ");
@@ -1116,7 +1139,7 @@ pub fn memory_patcher(o: Options) {
                 let ok = match seen.iter().find(|s| s.0 == base && s.1 == id) {
                     Some(&(_, _, ok)) => ok,
                     None => {
-                        let ok = is_game_image(id, &read) && version_ok(&o, id);
+                        let ok = is_game_image(id, &read) && version_ok(&o, id, &read);
                         seen.push((base, id, ok));
                         ok
                     }
@@ -1224,6 +1247,30 @@ mod tests {
         let cfg = r#"<Game><Identity Name="x" Publisher="CN=y" Version="1.0.2.1" /><ExecutableList Version="9"/>"#;
         assert_eq!(super::identity_version(cfg).as_deref(), Some("1.0.2.1"));
         assert_eq!(super::offsets(&(1..=10).collect::<Vec<_>>()), "0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8 and 2 more");
+    }
+
+    #[test]
+    fn the_translated_copy_of_a_known_build_is_that_build() {
+        let header = |size: u32, section: &[u8; 8], at: u32| {
+            let mut img = vec![0u8; 0x400];
+            img[0x3c] = 0x80;
+            img[0x80..0x84].copy_from_slice(b"PE\0\0");
+            img[0x86] = 1;
+            img[0x88..0x8c].copy_from_slice(&0x6AF783D4u32.to_le_bytes());
+            img[0x94] = 0xf0;
+            img[0xd0..0xd4].copy_from_slice(&size.to_le_bytes());
+            img[0x188..0x190].copy_from_slice(section);
+            img[0x194..0x198].copy_from_slice(&at.to_le_bytes());
+            img
+        };
+        let known = |img: Vec<u8>| {
+            let read = |rva: usize, n: usize| img.get(rva..rva + n).map(|b| b.to_vec());
+            super::build_of(super::image_id(&read).unwrap(), &read)
+        };
+        assert_eq!(known(header(0xB06D000, b".text\0\0\0", 0x1000)), Some("1.0.2.1"));
+        assert_eq!(known(header(0xC178000, b".ivb\0\0\0\0", 0xB06D000)), Some("1.0.2.1"));
+        assert_eq!(known(header(0xC178000, b".ivb\0\0\0\0", 0x1000)), None);
+        assert_eq!(known(header(0xC178000, b".other\0\0", 0xB06D000)), None);
     }
 
     #[test]
@@ -1363,7 +1410,7 @@ mod output_tests {
     fn output_dump() {
         let (at, old, new) = super::output(7680, 4320);
         assert_eq!((at, old.len(), new.len()), (0x224352b, 61, 61));
-        std::fs::write("/tmp/out_patch.bin", &new).unwrap();
+        std::fs::write(std::env::temp_dir().join("out_patch.bin"), &new).unwrap();
     }
 
     #[test]

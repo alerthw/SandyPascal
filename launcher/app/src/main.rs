@@ -73,14 +73,14 @@ impl Default for EngineConfig {
             submit_ahead: true,
             defer_lists: true,
             thin_submit_ahead: true,
-            heap_scatter: false,
+            heap_scatter: true,
             smart_barriers: true,
             pingpong_scratch: true,
             audio_lock: true,
-            audio_buffer_ms: 200,
+            audio_buffer_ms: 300,
             xma_hold_ms: 350,
             dsp_mode: "async".to_owned(),
-            title_priority_max: 1,
+            title_priority_max: 0,
             disable_ecoqos: true,
             skip_shadow_mesh: "off".to_owned(),
             mouse_smooth_ms: 12,
@@ -257,10 +257,13 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
         .env("LARP_SMART_BARRIERS", b(eng.smart_barriers))
         .env("LARP_PINGPONG_SCRATCH", b(eng.pingpong_scratch))
         .env("LARP_AUDIO_LOCK", b(eng.audio_lock))
+        .env("LARP_AUDIO_PRIORITY", "1")
         .env("LARP_AUDIO_BUFFER_MS", eng.audio_buffer_ms.to_string())
+        .env("LARP_XMA_WORKERS", "4")
         .env("LARP_XMA_HOLD_MS", eng.xma_hold_ms.to_string())
         .env("LARP_XMA_REFILL", "1")
         .env("LARP_DSP_MODE", &eng.dsp_mode)
+        .env("LARP_DSP_PRIORITY", "15")
         .env("LARP_TITLE_PRIORITY_MAX", eng.title_priority_max.to_string())
         .env("LARP_DISABLE_ECOQOS", b(eng.disable_ecoqos))
         .env("LARP_DRIVER_CACHE_TRIM", b(eng.driver_cache_trim))

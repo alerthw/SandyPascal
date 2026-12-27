@@ -222,8 +222,10 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     let w = number(&h["width"]);
     let y = number(&h["height"]);
     let res = [
+        "3440x1440",
         "2560x1600",
         "2560x1440",
+        "2560x1080",
         "1920x1200",
         "1920x1080",
         "1680x1050",
@@ -259,13 +261,12 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     };
     let world = if intel || threads <= 4 || low {
         1
-    } else if cores <= 5 {
-        2
     } else if cores <= 9 {
-        4
+        2
     } else {
-        (cores / 2).clamp(2, 6)
+        (cores / 3).clamp(2, 4)
     };
+    let xma_workers: u64 = if threads <= 4 { 2 } else { 4 };
     // Bound retained texture mip footprint across ALL GPUs/RAM tiers (prevents
     // 6 GB Intel Arc A380 WDDM TDR and 16 GB RAM commit exhaustion on all cards).
     let kept_mips_mb: u64 = if (1..=6144).contains(&vram) || g["uma"] == true {
@@ -293,10 +294,11 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
         "lazy": lazy,
         "preload_no_depth": preload_no_depth,
         "audio_dedicated_core": audio_dedicated_core,
+        "xma_workers": xma_workers,
         "dsp_mode": dsp_mode,
         "driver_cache_trim": driver_cache_trim,
         "mesh_scratch_mb": mesh_scratch_mb,
-        "heap_scatter": 0,
+        "heap_scatter": 1,
         "heap_gap": 8192,
         "entry_busy_direct": 1,
         "disk": dstorage_cache_gb(h),
@@ -450,8 +452,16 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
         .env("LARP_PSO_PREBIND", "1")
         .env("LARP_ASYNC_SHADOW_PSO", "0")
         .env("LARP_AMBIENT_CHROMA_SCRUB", "1")
+        .env("LARP_AMBIENT_WHOLE", "1")
         .env("LARP_USER_EVENT", "1")
-        .env("LARP_USER_SEMAPHORE", "1");
+        .env("LARP_USER_SEMAPHORE", "1")
+        .env("LARP_LOCK_SHARD", "1")
+        .env("LARP_STREAM_SPEED_RULE", "soft")
+        .env("LARP_D16_BIAS", "1")
+        .env("LARP_SHED_DXIL", "1")
+        .env("LARP_DSTORAGE_ZLIB_RECLAIM", "1")
+        .env("LARP_MVFG_PACER_SMOOTH", "1")
+        .env("LARP_GPU_FRAME_MS", "1");
     if use_meshemu {
         cmd.env("LARP_MESH_CORNER", "1");
     }
@@ -484,17 +494,30 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
         cmd.env("LARP_PIPELINE_WORKERS", a["workers"].to_string())
             .env("LARP_IN_WORLD_PIPELINE_WORKERS", a["world"].to_string())
             .env("LARP_SUBRENDER_WORKERS", a["subrender"].to_string())
+            .env("LARP_SUBRENDER_BOOST_PRIORITY", "normal")
             .env("LARP_THIN_THREADS", a["thin"].to_string())
+            .env("LARP_THIN_PRIORITY", "normal")
+            .env("LARP_THIN_URGENT_LPT", "1")
+            .env("SP_H19", "adaptive")
             .env("LARP_SUBMIT_AHEAD", "1")
+            .env("LARP_ASYNC_PRESENT", "1")
+            .env("LARP_DEDICATED_PRESENT", "1")
+            .env("LARP_SUBMIT_COALESCE_SIGNALS", "1")
             .env("LARP_DEFER_LISTS", "1")
             .env("LARP_THIN_SUBMIT_AHEAD", "1")
             .env("LARP_THIN_AHEAD_VALUE_ORDER", "1")
             .env("LARP_THIN_TABLE_MASK", "1")
             .env("LARP_QUEUE_COALESCE", "1")
             .env("LARP_UNIFIED_PRELUDE", "1")
+            .env("LARP_PRELUDE_UPLOADS", "all")
+            .env("LARP_TRANSIENT_TABLE_CACHE", "1")
+            .env("LARP_TRANSIENT_ADAPTIVE", "1")
+            .env("LARP_STAND_PREFETCH", "1")
+            .env("LARP_DESCRIPTOR_COARSE_STRIPES", "1")
             .env("LARP_FSR_HUDLESS", "1")
             .env("LARP_FSR_PACER_TIMER", "1")
             .env("LARP_SEND_AS_PREPARED", "0")
+            .env("LARP_SPARSE_DEFER_UNMAP", "1")
             .env("LARP_SPARSE_NO_HAZARD", if a["arc_safe"] == true { "0" } else { "1" })
             .env("LARP_SPARSE_UNMAP_BUDGET", "16")
             .env("LARP_OPT_RELEASE_HELD", "1")
@@ -503,14 +526,17 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             .env("LARP_PINGPONG_SCRATCH", "1")
             .env("LARP_ASYNC_COMPUTE", if a["async_compute"] == true { "1" } else { "0" })
             .env("LARP_AUDIO_LOCK", "1")
-            .env("LARP_AUDIO_BUFFER_MS", "200")
+            .env("LARP_AUDIO_PRIORITY", "1")
+            .env("LARP_AUDIO_BUFFER_MS", "300")
+            .env("LARP_XMA_WORKERS", a["xma_workers"].to_string())
             .env("LARP_XMA_HOLD_MS", "350")
             .env("LARP_XMA_REFILL", "1")
             .env("LARP_AUDIO_DEDICATED_CORE", if a["audio_dedicated_core"] == true { "1" } else { "0" })
             .env("LARP_DSP_MODE", text(&a["dsp_mode"]))
+            .env("LARP_DSP_PRIORITY", "15")
             .env("LARP_DRIVER_CACHE_TRIM", if a["driver_cache_trim"] == true { "1" } else { "0" })
             .env("LARP_DISABLE_ECOQOS", "1")
-            .env("LARP_HEAP_SCATTER", "0")
+            .env("LARP_HEAP_SCATTER", "1")
             .env("LARP_HEAP_GAP", "8192")
             .env("LARP_ENTRY_BUSY_DIRECT", "1")
             .env("LARP_DSTORAGE_CACHE_GB", a["disk"].to_string())
@@ -678,6 +704,20 @@ fn profiles_by_vendor_and_capabilities() {
     let rx570_plan = derive(&rx570, &c).unwrap();
     assert_eq!(rx570_plan["arch"], "Polaris");
     assert_eq!(rx570_plan["mesh"], "emulated");
+    assert_eq!(rx570_plan["xma_workers"], 4);
+    assert_eq!(rx570_plan["heap_scatter"], 1);
+
+    // 8C/16T Sandy Bridge Xeon + GTX 1070 Ti 8 GB + 16 GB RAM:
+    // keep in-world pipeline workers at 2 (zero CPU 99% audio crackle) and xma_workers=4.
+    let xeon = json!({"avx":true,"native":false,"cores":8,"threads":16,"ram":16384,
+        "storage":[{"free":80000},{"free":80000}],
+        "gpus":[{"id":"gtx1070ti","name":"NVIDIA GeForce GTX 1070 Ti","vendor":0x10de,"dx12":true,"sm":102,"wave":true,"mesh":false,"vram":8192,"uma":false}]});
+    let xeon_plan = derive(&xeon, &c).unwrap();
+    assert_eq!(xeon_plan["world"], 2);
+    assert_eq!(xeon_plan["xma_workers"], 4);
+    assert_eq!(xeon_plan["audio_dedicated_core"], true);
+    assert_eq!(xeon_plan["heap_scatter"], 1);
+    assert_eq!(xeon_plan["kept_mips_mb"], 128);
     assert_eq!(rx570_plan["kept_mips_mb"], 64);
 
     assert_eq!(tune_threads(4, 4, true), (5, 2));
@@ -685,6 +725,16 @@ fn profiles_by_vendor_and_capabilities() {
     assert_eq!(tune_threads(6, 12, false), (5, 5));
     assert_eq!(tune_threads(8, 16, true), (6, 6));
     assert_eq!(tune_threads(12, 24, false), (7, 8));
+
+    // 21:9 ultrawide monitors auto-select matching 21:9 resolution.
+    let uw = json!({"avx":true,"native":false,"cores":8,"threads":16,"ram":16384,"width":3440,"height":1440,
+        "storage":[{"free":80000},{"free":80000}],
+        "gpus":[{"id":"gtx1070ti","name":"NVIDIA GeForce GTX 1070 Ti","vendor":0x10de,"dx12":true,"sm":102,"wave":true,"mesh":false,"vram":8192,"uma":false}]});
+    assert_eq!(derive(&uw, &c).unwrap()["resolution"], "3440x1440");
+    let uw1080 = json!({"avx":true,"native":false,"cores":8,"threads":16,"ram":16384,"width":2560,"height":1080,
+        "storage":[{"free":80000},{"free":80000}],
+        "gpus":[{"id":"gtx1070ti","name":"NVIDIA GeForce GTX 1070 Ti","vendor":0x10de,"dx12":true,"sm":102,"wave":true,"mesh":false,"vram":8192,"uma":false}]});
+    assert_eq!(derive(&uw1080, &c).unwrap()["resolution"], "2560x1080");
 }
 
 #[test]

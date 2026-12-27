@@ -271,7 +271,6 @@ const PRESET_KEYS: &[&str] = &[
     "small_cull_threshold",
     "shadow_soft_shadows",
     "ssro_sample_count",
-    "tree_tessellation_enabled",
     "water_reflection_res_x",
     "water_reflection_res_y",
     "water_reflection_ssr",
@@ -306,7 +305,6 @@ const PRESET_KEYS: &[&str] = &[
     "decal_quality",
     "imposter_quality",
     "pom_quality",
-    "tessellation",
     "subsurface_scatter_quality",
     "deepsurface_quality",
     "alpha_transmission",
@@ -388,7 +386,6 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         | "decal_quality"
         | "imposter_quality"
         | "pom_quality"
-        | "tessellation"
         | "subsurface_scatter_quality"
         | "deepsurface_quality"
         | "alpha_transmission"
@@ -502,10 +499,6 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
             High => "4",
             Ultra => "8",
             Custom => "default",
-        },
-        "tree_tessellation_enabled" => match preset {
-            High | Ultra => "on",
-            _ => "off",
         },
         "water_reflection_res_x" => match preset {
             UltraLow => "64",

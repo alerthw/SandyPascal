@@ -7,9 +7,9 @@
 //! `LARP_ULTRAWIDE=1` (the launcher's Ultrawide toggle) starts the built-in
 //! VI-Ultrawide by outcome (github.com/outcome/VI-Ultrawide, crate
 //! `larp-ultrawide`), its options in `ultrawide\uw-options.ini`. A 16:10
-//! Resolution (`LARP_RESOLUTION=2560x1600`, ...), which the title's own
-//! mode list lacks, starts its resolution, aspect and UI patches alone, at
-//! that size.
+//! or 21:9 Resolution (`LARP_RESOLUTION=2560x1600`, `3440x1440`, `2560x1080`,
+//! ...), which the title's own mode list lacks, starts its resolution,
+//! aspect and UI patches alone, at that size.
 //!
 //! The `.asi` files beside a plugin host ([`ASI_HOSTS`], ViceHook) are left
 //! to that host, which loads them itself once it has loaded; if it fails to
