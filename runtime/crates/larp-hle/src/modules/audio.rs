@@ -1676,13 +1676,15 @@ fn xma_worker_count() -> usize {
 }
 
 fn xma_worker_priority() -> i32 {
-    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_TIME_CRITICAL;
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
     static PRIO: OnceLock<i32> = OnceLock::new();
     *PRIO.get_or_init(|| {
         std::env::var("LARP_XMA_PRIORITY")
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(THREAD_PRIORITY_TIME_CRITICAL, |v| v.clamp(-2, 15))
+            // Keep XMA above game/render threads (HIGHEST=2) but strictly below
+            // DSP TIME_CRITICAL (15) so 4 XMA workers never stall 5.33 ms DSP jobs.
+            .map_or(THREAD_PRIORITY_HIGHEST, |v| v.clamp(-2, 15))
     })
 }
 

@@ -226,12 +226,17 @@ fn most_for(generator: Generator, offered: u32, said: u32) -> u32 {
 }
 
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
-/// can generate, else FSR where it can.
+/// can generate, else MVFG (much lighter on Pascal/non-DLSS GPUs and supports
+/// 2x-4x), else FSR. When XeSS (`3`) is requested without `libxess_fg.dll`,
+/// fall back to MVFG instead of silently dropping to heavier FSR 2x.
 fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
+        3 if can(Generator::Mvfg) => Generator::Mvfg,
+        3 if can(Generator::Fsr) => Generator::Fsr,
         4 => Generator::Mvfg,
+        _ if !can(Generator::Dlss) && can(Generator::Mvfg) => Generator::Mvfg,
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
@@ -323,6 +328,9 @@ pub fn status() -> String {
             Generator::Fsr => format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version()),
         }
     };
+    if ASKED_GENERATOR.load(Relaxed) == 3 {
+        said.insert_str(0, "XeSS FG is not installed (missing xess\\libxess_fg.dll); ");
+    }
     if asked > most {
         said.push_str(&format!(" Its most is {}x.", most + 1));
     }
@@ -2012,27 +2020,24 @@ fn present_inner(
     // into an even `20/20/20 ms` display cadence while keeping Kept strictly before
     // the next title frame (`offset <= 0.7 * step`).
     let dedicated_present = crate::submitahead::dedicated_present_on();
-    let step_normal = p.interval / (each + 1);
-    let fg_offset = if generator == Generator::Mvfg {
-        mvfg_gpu_offset(p.fg_gpu_us, each, step_normal)
-    } else {
-        Duration::ZERO
-    };
+    let (step_normal, fg_offset, queue_first) = schedule_fg_frames(
+        p.interval,
+        each,
+        p.fg_gpu_us,
+        generator == Generator::Mvfg,
+        was_late,
+    );
     if was_late {
-        let step_late = p.interval / (each + 2);
-        let late_offset = if generator == Generator::Mvfg {
-            mvfg_gpu_offset(p.fg_gpu_us, each, step_late)
-        } else {
-            Duration::ZERO
-        };
-        p.waiting.push_back((now + step_late.saturating_sub(late_offset), Shown::Generated(0)));
-        for k in 1..each {
-            p.waiting.push_back((now + step_late * (k + 1), Shown::Generated(k as usize)));
+        // Uniform spacing after catch-up Kept (no asymmetric -late_offset sawtooth).
+        for k in 0..each {
+            p.waiting.push_back((now + step_normal * (k + 1), Shown::Generated(k as usize)));
         }
-        p.waiting.push_back((now + step_late * (each + 1), Shown::Kept));
+        p.waiting.push_back((now + step_normal * (each + 1), Shown::Kept));
         drop(presenting);
     } else if dedicated_present {
-        p.waiting.push_back((now, Shown::Generated(0)));
+        if queue_first {
+            p.waiting.push_back((now, Shown::Generated(0)));
+        }
         let origin = now + fg_offset;
         for k in 1..each {
             p.waiting.push_back((origin + step_normal * k, Shown::Generated(k as usize)));
@@ -2601,19 +2606,32 @@ fn pacer() {
         None
     };
     let spin = fg_spin_margin();
+    let mut last_show: Option<Instant> = None;
     let mut presenting = held(&PRESENTING);
     loop {
-        let Some(at) = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at)) else {
+        let Some((at, is_generated, step_hint)) = presenting.as_ref().and_then(|p| {
+            let (at, shown) = p.waiting.front()?;
+            let each = p.waiting.len().max(1) as u32;
+            Some((*at, matches!(shown, Shown::Generated(_)), p.interval / each.max(2)))
+        }) else {
             presenting = WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        // Anti-bunching: after a delayed Present(), never fire a generated frame
+        // back-to-back (<55% of step, clamped 2..10 ms). Never delay real Kept frames.
+        let target = if is_generated && let Some(prev) = last_show {
+            let min_gap = (step_hint / 2).clamp(Duration::from_millis(2), Duration::from_millis(10));
+            at.max(prev + min_gap)
+        } else {
+            at
+        };
         let now = Instant::now();
-        if now < at {
-            let sleep = (at - now).saturating_sub(spin);
+        if now < target {
+            let sleep = (target - now).saturating_sub(spin);
             if sleep.is_zero() {
                 // Instant uses QPC on Windows. Never spin while holding PRESENTING.
                 drop(presenting);
-                while Instant::now() < at {
+                while Instant::now() < target {
                     std::hint::spin_loop();
                 }
             } else if let Some(clock) = timer {
@@ -2648,6 +2666,7 @@ fn pacer() {
         drop(presenting);
         if let Some(sc) = sc {
             present_swap_chain(&sc);
+            last_show = Some(Instant::now());
         }
         drop(_sc_lock);
         presenting = held(&PRESENTING);
@@ -2823,6 +2842,32 @@ fn mvfg_gpu_offset(fg_gpu_us: u64, each: u32, step: Duration) -> Duration {
     Duration::from_micros(us).min(step * 7 / 10)
 }
 
+/// Computes `(step, fg_offset, queue_first)` for the frame-generation pacer.
+/// - On `was_late`: returns strictly uniform `interval / (each + 2)` with zero
+///   offset so catch-up frames never exhibit `step-offset / step+offset` sawtooth.
+/// - On normal frames: clamps `fg_offset` so `Kept` always keeps >= `headroom`
+///   before `now + interval`, reducing `catch_up_unlocked` drops under frame jitter.
+fn schedule_fg_frames(
+    interval: Duration,
+    each: u32,
+    fg_gpu_us: u64,
+    is_mvfg: bool,
+    was_late: bool,
+) -> (Duration, Duration, bool) {
+    if was_late {
+        return (interval / (each + 2), Duration::ZERO, false);
+    }
+    let step = interval / (each + 1);
+    let raw = if is_mvfg {
+        mvfg_gpu_offset(fg_gpu_us, each, step)
+    } else {
+        Duration::ZERO
+    };
+    let headroom = Duration::from_millis(2).min(step / 5);
+    let max_offset = interval.saturating_sub(step * each + headroom);
+    (step, raw.min(max_offset), true)
+}
+
 // A short real frame can invalidate the old prediction before the median
 // catches up. Never stretch the following interval to repay a single hitch.
 fn pace_interval(previous: Duration, median: Duration, actual: Duration) -> Duration {
@@ -2860,6 +2905,22 @@ fn mvfg_gpu_offset_eliminates_sawtooth_and_bounds_deadline() {
     // Before first timestamp sample arrives, sensible per-multiplier defaults apply.
     assert_eq!(mvfg_gpu_offset(0, 2, step), Duration::from_millis(12));
     assert_eq!(mvfg_gpu_offset(0, 1, Duration::from_millis(30)), Duration::from_millis(7));
+}
+
+#[test]
+fn schedule_fg_frames_keeps_uniform_late_and_headroom() {
+    let d = Duration::from_millis;
+    // Catch-up: zero offset, strictly uniform intervals.
+    let (step_l, off_l, _) = schedule_fg_frames(d(60), 2, 13_000, true, true);
+    assert_eq!(step_l, d(15));
+    assert_eq!(off_l, Duration::ZERO);
+    // Normal MVFG 3x with 2.6 ms GPU cost leaves >=2 ms headroom before next frame.
+    let (step_n, off_n, first) = schedule_fg_frames(d(53), 2, 2_610, true, false);
+    assert!(first);
+    assert!(off_n + step_n * 2 <= d(53) - d(2));
+    // Heavy GPU cost clamps offset to preserve headroom.
+    let (step_c, off_c, _) = schedule_fg_frames(d(53), 2, 40_000, true, false);
+    assert!(off_c + step_c * 2 <= d(53) - d(2));
 }
 
 #[test]
