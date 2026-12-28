@@ -514,6 +514,135 @@ fn upgrade_reuses_populated_cache_without_modifying_it() {
     assert_eq!(fs::read(old.join("pipelines/created-shaders.bin")).unwrap(),vec![1u8;10]);
     fs::remove_dir_all(tmp).unwrap();
 }
+fn dir_entry_sample(dir: &Path, limit: usize) -> usize {
+    fs::read_dir(dir)
+        .map(|it| it.filter_map(Result::ok).take(limit).count())
+        .unwrap_or(0)
+}
+
+fn is_reparse_point(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    fs::symlink_metadata(path)
+        .map(|m| m.file_attributes() & 0x0400 != 0)
+        .unwrap_or(false)
+}
+
+fn strip_verbatim(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn create_junction(link: &Path, target: &Path) -> bool {
+    let link = strip_verbatim(link);
+    let target = strip_verbatim(target);
+    if !target.is_dir() || link == target {
+        return false;
+    }
+    if let (Ok(lc), Ok(tc)) = (fs::canonicalize(&link), fs::canonicalize(&target)) {
+        if lc == tc {
+            return true;
+        }
+    }
+    if link.exists() || is_reparse_point(&link) {
+        if is_reparse_point(&link) {
+            let _ = Command::new("powershell")
+                .args(["-NoProfile", "-Command", "Remove-Item -LiteralPath $env:SP_LINK -Force"])
+                .env("SP_LINK", &link)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        } else if fs::remove_dir(&link).is_err() {
+            let bak = link.with_file_name(format!(
+                "{}.partial-bak",
+                link.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            if bak.exists() {
+                return false;
+            }
+            if fs::rename(&link, &bak).is_err() {
+                return false;
+            }
+        }
+    }
+    // Env vars avoid all cmd.exe quoting bugs (spaces, Cyrillic, &, %, parens).
+    Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "New-Item -ItemType Junction -Path $env:SP_LINK -Target $env:SP_TARGET -ErrorAction Stop | Out-Null",
+        ])
+        .env("SP_LINK", &link)
+        .env("SP_TARGET", &target)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+/// Preserves converted `meshemu` shader caches across updates and fresh-folder
+/// extractions without requiring admin rights or copying 80k+ files.
+fn sync_meshemu_cache(vodka_dir: &Path, local_root: &Path, game_root: &Path, use_meshemu: bool) {
+    let me = vodka_dir.join("meshemu");
+    if !use_meshemu || !me.is_dir() {
+        return;
+    }
+    let persistent_root = local_root.join("cache");
+    let legacy_root = local_root.with_file_name("Vodka-SandyPascal").join("cache");
+    let sibling_me = game_root
+        .join(".vodka-sandypascal")
+        .join("dist")
+        .join("v0.5.5-sandypascal")
+        .join("meshemu");
+    for name in ["cache", "dump"] {
+        let dst = me.join(name);
+        let hint_file = local_root.join(format!("meshemu-{name}.path"));
+        let dst_count = dir_entry_sample(&dst, 256);
+        let persistent = persistent_root.join(format!("meshemu-{name}"));
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(saved) = fs::read_to_string(&hint_file) {
+            let p = PathBuf::from(saved.trim());
+            if p.is_dir() && p != dst {
+                candidates.push(p);
+            }
+        }
+        candidates.push(persistent.clone());
+        candidates.push(legacy_root.join(format!("meshemu-{name}")));
+        candidates.push(sibling_me.join(name));
+
+        let best = candidates
+            .into_iter()
+            .filter(|p| p != &dst && p.is_dir())
+            .map(|p| (dir_entry_sample(&p, 256), p))
+            .max_by_key(|(c, _)| *c);
+
+        if dst_count >= 256 {
+            let save_target = strip_verbatim(&fs::canonicalize(&dst).unwrap_or(dst));
+            let _ = fs::create_dir_all(local_root);
+            let _ = fs::write(&hint_file, save_target.to_string_lossy().as_bytes());
+            continue;
+        }
+        if let Some((best_count, best_dir)) = best {
+            if best_count > dst_count && (dst_count == 0 || (!is_reparse_point(&dst) && best_count >= 256)) {
+                if create_junction(&dst, &best_dir) {
+                    let _ = fs::create_dir_all(local_root);
+                    let _ = fs::write(&hint_file, best_dir.to_string_lossy().as_bytes());
+                    continue;
+                }
+            }
+        }
+        if dst_count == 0 && fs::create_dir_all(&persistent).is_ok() {
+            if create_junction(&dst, &persistent) {
+                let _ = fs::create_dir_all(local_root);
+                let _ = fs::write(&hint_file, persistent.to_string_lossy().as_bytes());
+            } else {
+                let _ = fs::create_dir_all(&dst);
+            }
+        }
+    }
+}
 fn sync_meshemu_shadows(vodka_dir: &Path, settings_ini: &Path, use_meshemu: bool) {
     let dir = vodka_dir.join("meshemu");
     if !dir.is_dir() {
@@ -554,6 +683,7 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
     let use_meshemu = check_mesh_files(&p.vodka_dir, a)?;
     apply_audio_plan(cmd, a);
     sync_meshemu_shadows(&p.vodka_dir, &p.settings_ini, use_meshemu);
+    sync_meshemu_cache(&p.vodka_dir, &p.local_root, &p.game_root, use_meshemu);
     cmd.env("LARP_SHADER_REPLACE", shader_pack(p.vodka_dir.join("shader-replace"), &p.local_root)?)
         .env("SP_CPU", text(&a["cpu"]))
         .env("SP_MESH", text(&a["mesh"]))
@@ -959,4 +1089,24 @@ fn hybrid39_sync_meshemu_shadows_toggles_cleanly() {
     sync_meshemu_shadows(&dir, &ini, false);
     assert!(off.is_file() && !on.exists());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v109_sync_meshemu_cache_links_warm_and_records_hint() {
+    let base = std::env::temp_dir().join(format!("sp_meshemu_sync_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let vodka = base.join("new_release/runtime");
+    let local = base.join("SandyPascalEdition");
+    let legacy = base.join("Vodka-SandyPascal/cache/meshemu-cache");
+    fs::create_dir_all(vodka.join("meshemu/cache")).unwrap();
+    fs::create_dir_all(&legacy).unwrap();
+    for i in 0..300 {
+        fs::write(legacy.join(format!("s{i}.dxil")), b"x").unwrap();
+    }
+    sync_meshemu_cache(&vodka, &local, &base, true);
+    let linked = vodka.join("meshemu/cache");
+    assert!(linked.join("s0.dxil").is_file(), "warm cache must be linked into fresh runtime");
+    assert!(local.join("meshemu-cache.path").is_file(), "hint file must be written");
+    let _ = Command::new("powershell").args(["-NoProfile", "-Command", "if (Test-Path -LiteralPath $env:SP_LINK) { (Get-Item -LiteralPath $env:SP_LINK -Force).Delete() }"]).env("SP_LINK", &linked).creation_flags(CREATE_NO_WINDOW).output();
+    let _ = fs::remove_dir_all(&base);
 }
