@@ -126,6 +126,8 @@ pub(super) struct Manifest {
     pub blobs: Vec<String>,
     /// Captured during validation, in manifest order. Never reused across operations.
     pub blob_sizes: Vec<u64>,
+    /// Only a matching count can prove the manifest did not lose its tail.
+    pub counted: bool,
 }
 
 fn parse_manifest(bytes: &[u8]) -> Option<Manifest> {
@@ -143,6 +145,7 @@ fn parse_manifest(bytes: &[u8]) -> Option<Manifest> {
         display: fields.next()?,
         blobs: fields.collect(),
         blob_sizes: Vec::new(),
+        counted: false,
     })
 }
 
@@ -187,13 +190,12 @@ pub(super) fn complete_manifest(path: &Path) -> std::io::Result<Option<Manifest>
     };
     // New versions commit the blob count before the manifest. A truncated
     // manifest may end exactly at a field boundary and still parse (#528).
-    // Older versions have no count and retain their existing format.
-    match read_record(&path.join(BLOB_COUNT)) {
-        Ok(count) if count == (names.blobs.len() as u32).to_le_bytes() => {}
+    names.counted = match read_record(&path.join(BLOB_COUNT)) {
+        Ok(count) if count == (names.blobs.len() as u32).to_le_bytes() => true,
         Ok(_) => return Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(e),
-    }
+    };
     let expected = container_dir(Path::new(""), &names.name);
     let actual = path.parent().and_then(Path::file_name);
     if !actual
@@ -213,5 +215,20 @@ pub(super) fn complete_manifest(path: &Path) -> std::io::Result<Option<Manifest>
             Err(e) => Err(e),
         }
     })?;
+    // Older writers numbered blobs consecutively from zero. A partial copy
+    // may lose the first extra file but keep later ones. Their names alone
+    // disqualify the version, even if an extra record is a dangling link.
+    if !names.counted && complete {
+        for entry in std::fs::read_dir(path)? {
+            let file = entry?.file_name();
+            if let Some(name) = file.to_str()
+                && let Ok(index) = name.parse::<u32>()
+                && index as usize >= names.blobs.len()
+                && name == index.to_string()
+            {
+                return Ok(None);
+            }
+        }
+    }
     Ok(complete.then_some(names))
 }

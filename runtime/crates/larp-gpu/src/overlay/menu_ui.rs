@@ -1,9 +1,4 @@
-//! Native AAA Architectural Split-Pane F10 menu rasterizer (Prototype A).
-//!
-//! Renders crisp anti-aliased rounded cards, segmented preset pills, real toggle
-//! switches, horizontal precision sliders, `< value >` steppers, right-hand
-//! inspector with status pill, and keycap footer directly into an RGB `Picture`
-//! uploaded via a single `CopyTextureRegion` — zero shader overhead.
+//! Sunset F10 settings panel. All coordinates are shared by drawing and hit tests.
 
 use std::sync::Mutex;
 
@@ -206,49 +201,71 @@ pub fn menu_hit(nx: f32, ny: f32) -> Option<MenuHit> {
 // Exact Prototype A obsidian architectural palette
 // ---------------------------------------------------------------------------
 
-const BG_BASE: [u8; 3] = [0x0B, 0x0D, 0x11];
-const BG_HEADER: [u8; 3] = [0x0D, 0x0F, 0x14];
-const BG_TRAY: [u8; 3] = [0x11, 0x13, 0x1A];
-const BG_ROW_SEL: [u8; 3] = [0x17, 0x1A, 0x22];
-const BG_ROW_HOV: [u8; 3] = [0x12, 0x15, 0x1C];
-const BG_CARD: [u8; 3] = [0x13, 0x16, 0x1D];
-const BG_KEYCAP: [u8; 3] = [0x16, 0x19, 0x21];
-const BG_PILL_HOV: [u8; 3] = [0x1B, 0x1F, 0x28];
-const BG_PILL_ACTIVE: [u8; 3] = [0xF1, 0xF3, 0xF7];
+const BG_BASE: [u8; 3] = [0x11, 0x0E, 0x20];
+const BG_HEADER: [u8; 3] = [0x1C, 0x15, 0x2E];
+const BG_TRAY: [u8; 3] = [0x21, 0x19, 0x31];
+const BG_ROW_SEL: [u8; 3] = [0x55, 0x36, 0x6F];
+const BG_ROW_HOV: [u8; 3] = [0x2D, 0x22, 0x44];
+const BG_CARD: [u8; 3] = [0x28, 0x1E, 0x43];
+const BG_KEYCAP: [u8; 3] = [0x32, 0x26, 0x4A];
+const BG_PILL_HOV: [u8; 3] = [0x44, 0x32, 0x61];
+const BG_PILL_ACTIVE: [u8; 3] = [0xFF, 0x96, 0x78];
 
-const BORDER_OUTER: [u8; 3] = [0x26, 0x2B, 0x36];
-const BORDER_TOP_SPEC: [u8; 3] = [0x35, 0x3C, 0x4A];
-const BORDER_SUBTLE: [u8; 3] = [0x1D, 0x21, 0x2B];
-const BORDER_CARD: [u8; 3] = [0x25, 0x2A, 0x35];
-const BORDER_ROW_SEL: [u8; 3] = [0x2E, 0x34, 0x43];
-const DIVIDER_ROW: [u8; 3] = [0x17, 0x1A, 0x22];
+const BORDER_OUTER: [u8; 3] = [0x64, 0x52, 0x76];
+const BORDER_TOP_SPEC: [u8; 3] = [0xB3, 0x7B, 0xCA];
+const BORDER_SUBTLE: [u8; 3] = [0x40, 0x32, 0x4D];
+const BORDER_CARD: [u8; 3] = [0x57, 0x40, 0x65];
+const BORDER_ROW_SEL: [u8; 3] = [0x9E, 0x69, 0xAD];
+const DIVIDER_ROW: [u8; 3] = [0x30, 0x26, 0x3F];
 
-const FG_BRIGHT: [u8; 3] = [0xF2, 0xF4, 0xF8];
-const FG_TEXT: [u8; 3] = [0xC9, 0xCF, 0xDA];
-const FG_MUTED: [u8; 3] = [0x8B, 0x93, 0xA2];
-const FG_DIM: [u8; 3] = [0x67, 0x6F, 0x7E];
-const FG_ON_WHITE: [u8; 3] = [0x0B, 0x0D, 0x11];
+const FG_BRIGHT: [u8; 3] = [0xFF, 0xF9, 0xFF];
+const FG_TEXT: [u8; 3] = [0xE9, 0xE4, 0xF5];
+const FG_MUTED: [u8; 3] = [0xC2, 0xB8, 0xD8];
+const FG_DIM: [u8; 3] = [0xA4, 0x96, 0xBD];
+const FG_ON_WHITE: [u8; 3] = [0x25, 0x0C, 0x25];
 
-const TRACK_OFF: [u8; 3] = [0x1D, 0x21, 0x2A];
-const TRACK_ON: [u8; 3] = [0x34, 0x3B, 0x49];
-const THUMB_OFF: [u8; 3] = [0x6D, 0x75, 0x85];
+const TRACK_OFF: [u8; 3] = [0x42, 0x36, 0x53];
+const TRACK_ON: [u8; 3] = [0xEF, 0x42, 0x87];
+const THUMB_OFF: [u8; 3] = [0xB9, 0xA9, 0xCD];
 
-const LIVE_BG: [u8; 3] = [0x12, 0x25, 0x1B];
-const LIVE_BORDER: [u8; 3] = [0x1E, 0x3E, 0x2D];
-const LIVE_FG: [u8; 3] = [0x76, 0xC8, 0x93];
+const LIVE_BG: [u8; 3] = [0x18, 0x31, 0x38];
+const LIVE_BORDER: [u8; 3] = [0x28, 0x60, 0x5E];
+const LIVE_FG: [u8; 3] = [0x57, 0xEF, 0xC1];
 
-const RESTART_BG: [u8; 3] = [0x28, 0x1E, 0x12];
-const RESTART_BORDER: [u8; 3] = [0x44, 0x31, 0x1B];
-const RESTART_FG: [u8; 3] = [0xDF, 0xAC, 0x62];
-const AMBER_DOT: [u8; 3] = [0xD4, 0x9E, 0x54];
+const RESTART_BG: [u8; 3] = [0x41, 0x26, 0x31];
+const RESTART_BORDER: [u8; 3] = [0x80, 0x52, 0x48];
+const RESTART_FG: [u8; 3] = [0xFF, 0xC7, 0x8C];
+const AMBER_DOT: [u8; 3] = [0xFF, 0xB7, 0x74];
 
-const FIXED_BG: [u8; 3] = [0x1A, 0x1D, 0x25];
-const FIXED_BORDER: [u8; 3] = [0x2D, 0x33, 0x41];
-const FIXED_FG: [u8; 3] = [0xA4, 0xAC, 0xBA];
+const FIXED_BG: [u8; 3] = [0x34, 0x23, 0x4B];
+const FIXED_BORDER: [u8; 3] = [0x62, 0x44, 0x7F];
+const FIXED_FG: [u8; 3] = [0xE2, 0xBA, 0xFF];
 
 // ---------------------------------------------------------------------------
 // Low-level anti-aliased 2D drawing canvas
 // ---------------------------------------------------------------------------
+
+// Packed once from the same artwork as the launcher. No disk access, decoding,
+// extra textures or additional draw calls in the game's render loop.
+const MARK: &[u8;96*96*4]=include_bytes!("../../../../../launcher/assets/mark.bgra");
+const HOT:[u8;3]=[255,105,151];
+
+fn mix(a:[u8;3], b:[u8;3], x:u32, span:u32)->[u8;3] {
+    let span=span.max(1);
+    let t=x.min(span);
+    std::array::from_fn(|i|((a[i] as u32*(span-t)+b[i] as u32*t)/span) as u8)
+}
+impl Canvas {
+    fn mark(&mut self,x:u32,y:u32,side:u32){
+        for dy in 0..side {
+            for dx in 0..side {
+                let i=4*((dy*96/side)*96+dx*96/side) as usize;
+                self.blend_px(x+dx,y+dy,[MARK[i+2],MARK[i+1],MARK[i]],MARK[i+3] as f32/255.0);
+            }
+        }
+    }
+
+}
 
 struct Canvas {
     w: u32,
@@ -334,12 +351,19 @@ impl Canvas {
         let ry0 = y0.min(self.h);
         let ry1 = y1.min(self.h);
 
-        // Fast interior fill away from corners/border when no border or after computing band.
+        // Precompute a single color for each column of the two accented fills.
+        let ramp = match fill {
+            Some(BG_PILL_ACTIVE) => Some((BG_PILL_ACTIVE, [255, 84, 151])),
+            Some(BG_ROW_SEL) => Some(([100, 63, 128], [51, 32, 87])),
+            _ => None,
+        };
+        let gradient = ramp.map(|(a,b)| (rx0..rx1).map(|x|mix(a,b,x-rx0,rx1-rx0)).collect::<Vec<_>>());
         for y in ry0..ry1 {
             let py = (y as f32 + 0.5 - cy).abs() - by;
             let in_vert_mid = py <= -1.5;
             for x in rx0..rx1 {
                 let px = (x as f32 + 0.5 - cx).abs() - bx;
+                let fill=gradient.as_ref().map(|g|g[(x-rx0) as usize]).or(fill);
                 if in_vert_mid && px <= -1.5 {
                     if let Some(fcol) = fill {
                         self.pixels[y as usize * self.w as usize + x as usize] = fcol;
@@ -505,19 +529,20 @@ pub(super) fn raster_menu(view: &MenuView, out_w: u32, out_h: u32) -> (Picture, 
     c.fill_rect(1, 1, w - 1, header_h, BG_HEADER);
     c.hline(1, w - 1, header_h, BORDER_SUBTLE);
 
-    let title_fs = px(16.0);
-    let (_, title_h) = font::measure_smooth_text("SANDY", title_fs, true);
+    let title_fs = px(19.0);
+    let mark_side = px(39.0);
+    c.mark(pad_x, (header_h-mark_side)/2, mark_side);
+    let (_, title_h) = font::measure_smooth_text("SandyPascal", title_fs, true);
     let title_y = header_h.saturating_sub(title_h) / 2;
-    let w_sandy = c.text(pad_x, title_y, w / 3, "SANDY", title_fs, true, FG_BRIGHT);
-    c.text(pad_x + w_sandy + px(2.0), title_y, w / 3, "PASCAL", title_fs, false, FG_MUTED);
+    c.text(pad_x+mark_side+px(11.0),title_y,w/3,"SandyPascal",title_fs,true,FG_BRIGHT);
 
-    // Centered tabs with crisp 2px bone-white active underline
-    let tab_fs = px(15.0);
-    let tab_gap = px(34.0);
+    // Centered tabs with the launcher's active pill.
+    let tab_fs = px(16.0);
+    let tab_gap = px(15.0);
     let tab_widths: Vec<u32> = view
         .tabs
         .iter()
-        .map(|t| font::measure_smooth_text(t, tab_fs, true).0 + px(18.0))
+        .map(|t| font::measure_smooth_text(t, tab_fs, true).0 + px(34.0))
         .collect();
     let total_tabs_w: u32 = tab_widths.iter().sum::<u32>()
         + tab_gap * (tab_widths.len().saturating_sub(1) as u32);
@@ -534,11 +559,12 @@ pub(super) fn raster_menu(view: &MenuView, out_w: u32, out_h: u32) -> (Picture, 
         } else {
             FG_MUTED
         };
-        c.text_centered_in(tx, tx + tw, header_h / 2, name, tab_fs, active, col);
-        if active {
-            let line_h = px(2.0).max(2);
-            c.fill_rect(tx, header_h.saturating_sub(line_h), tx + tw, header_h, FG_BRIGHT);
+        if active || hovered {
+            c.rounded_rect(tx, px(10.0), tx+tw, header_h-px(10.0),pf(14.0),
+                Some(if active {BG_ROW_SEL} else {BG_ROW_HOV}),
+                Some(if active {BORDER_ROW_SEL} else {BORDER_CARD}));
         }
+        c.text_centered_in(tx, tx + tw, header_h / 2, name, tab_fs, active, col);
         tab_rects.push((i, RectPx { x0: tx, y0: 4, x1: tx + tw, y1: header_h }));
         tx += tw + tab_gap;
     }
@@ -568,7 +594,7 @@ pub(super) fn raster_menu(view: &MenuView, out_w: u32, out_h: u32) -> (Picture, 
     let cx = (close_x0 + close_x1) as f32 * 0.5;
     let cy = (badge_y + badge_h / 2) as f32;
     let xr = pf(4.5);
-    let xcol = if view.close_hovered { FG_BRIGHT } else { FG_MUTED };
+    let xcol = if view.close_hovered { HOT } else { FG_MUTED };
     c.line(cx - xr, cy - xr, cx + xr, cy + xr, pf(1.5), xcol);
     c.line(cx + xr, cy - xr, cx - xr, cy + xr, pf(1.5), xcol);
 
@@ -732,6 +758,7 @@ pub(super) fn raster_menu(view: &MenuView, out_w: u32, out_h: u32) -> (Picture, 
     // 4. Split-Pane Body: Left Settings List (64%) | Right Inspector (36%)
     // -----------------------------------------------------------------------
     let split_x = ((w as f32) * 0.64).round() as u32;
+    c.fill_rect(split_x+1,body_top,w-1,body_bottom,[27,20,46]);
     c.vline(split_x, body_top, body_bottom, BORDER_SUBTLE);
 
     let list_pad_y = px(12.0);
@@ -770,7 +797,7 @@ pub(super) fn raster_menu(view: &MenuView, out_w: u32, out_h: u32) -> (Picture, 
                 list_x0 + bar_w,
                 ry1.saturating_sub(px(5.0)),
                 pf(1.5),
-                Some(FG_BRIGHT),
+                Some(HOT),
                 None,
             );
         } else if hovered {
@@ -887,7 +914,7 @@ pub(super) fn raster_menu(view: &MenuView, out_w: u32, out_h: u32) -> (Picture, 
                         fill_x,
                         tr_y0 + tr_h,
                         tr_h as f32 * 0.5,
-                        Some(if row.env_locked { FG_DIM } else { FG_BRIGHT }),
+                        Some(if row.env_locked { FG_DIM } else { HOT }),
                         None,
                     );
                 }
@@ -1010,7 +1037,7 @@ pub(super) fn raster_menu(view: &MenuView, out_w: u32, out_h: u32) -> (Picture, 
     let mut iy = body_top + px(24.0);
 
     // Selected option / hovered preset title
-    let ititle_fs = px(20.0);
+    let ititle_fs = px(23.0);
     for line in wrap_px(&view.inspector.title, insp_w, ititle_fs, true).into_iter().take(2) {
         let (_, th) = font::measure_smooth_text(&line, ititle_fs, true);
         c.text(insp_x0, iy, insp_x1, &line, ititle_fs, true, FG_BRIGHT);
@@ -1019,7 +1046,7 @@ pub(super) fn raster_menu(view: &MenuView, out_w: u32, out_h: u32) -> (Picture, 
     iy += px(8.0);
 
     // Clean wrapped description
-    let idesc_fs = px(14.0);
+    let idesc_fs = px(15.5);
     for line in wrap_px(&view.inspector.description, insp_w, idesc_fs, false).into_iter().take(6) {
         let (_, lh) = font::measure_smooth_text(&line, idesc_fs, false);
         c.text(insp_x0, iy, insp_x1, &line, idesc_fs, false, FG_MUTED);
@@ -1066,8 +1093,9 @@ pub(super) fn raster_menu(view: &MenuView, out_w: u32, out_h: u32) -> (Picture, 
     let card_h = px(72.0);
     let card_y1 = body_bottom.saturating_sub(px(22.0));
     let card_y0 = card_y1.saturating_sub(card_h);
-    if card_y0 > iy + px(8.0) {
-        c.rounded_rect(insp_x0, card_y0, insp_x1, card_y1, pf(10.0), Some(BG_CARD), Some(BORDER_CARD));
+    let show_card = card_y0 > iy + px(8.0) && !view.inspector.custom_title.is_empty();
+    if show_card {
+        c.rounded_rect(insp_x0, card_y0, insp_x1, card_y1, pf(16.0), Some(BG_CARD), Some(BORDER_CARD));
         let cp = px(14.0);
         let cfs = px(13.0);
         let (_, lh) = font::measure_smooth_text(&view.inspector.custom_title, cfs, false);
@@ -1104,7 +1132,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prototype_a_renders_and_hit_tests_all_regions() {
+    fn sunset_renders_and_hit_tests_all_regions() {
         let view = MenuView {
             tabs: vec!["Графика".into(), "Дополнительно".into(), "Управление".into()],
             active_tab: 0,

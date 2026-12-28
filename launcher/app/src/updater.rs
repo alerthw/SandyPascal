@@ -6,11 +6,11 @@ const REPO: &str = "alerthw/SandyPascal";
 const RELEASES_API: &str = "https://api.github.com/repos/alerthw/SandyPascal/releases/latest";
 const ALLOWED_PREFIX: &str = "https://github.com/alerthw/SandyPascal/releases/download/";
 
-fn parse_ver(s: &str) -> (u64, u64, u64) {
-    let clean = s.trim().trim_start_matches(['v', 'V']);
-    let base = clean.split(['-', '+']).next().unwrap_or(clean);
-    let mut it = base.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
-    (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0))
+fn parse_ver(s: &str) -> Option<(u64,u64,u64)> {
+    let mut parts=s.strip_prefix(['v','V']).unwrap_or(s).split('.');
+    let mut next=|| parts.next().filter(|p| p.bytes().all(|b|b.is_ascii_digit()))?.parse::<u64>().ok();
+    let v=(next()?,next()?,next()?);
+    parts.next().is_none().then_some(v)
 }
 
 pub fn check_latest() -> Result<Value, String> {
@@ -35,6 +35,10 @@ pub fn check_latest() -> Result<Value, String> {
     }
     let data: Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| format!("Некорректный ответ GitHub API: {e}"))?;
+    release_info(&data)
+}
+
+fn release_info(data:&Value) -> Result<Value,String> {
     let tag = data["tag_name"].as_str().unwrap_or("").to_owned();
     let html_url = data["html_url"].as_str().unwrap_or("").to_owned();
     let notes = data["body"].as_str().unwrap_or("").to_owned();
@@ -56,7 +60,9 @@ pub fn check_latest() -> Result<Value, String> {
                 }
             })
         });
-    let has_update = !tag.is_empty() && parse_ver(&tag) > parse_ver(CURRENT_VERSION);
+    let latest=parse_ver(&tag).ok_or("Некорректная версия релиза.")?;
+    if data["draft"]==true || data["prerelease"]==true {return Err("Недоступен стабильный релиз.".into())}
+    let has_update = latest > parse_ver(CURRENT_VERSION).ok_or("Некорректная локальная версия.")?;
     Ok(json!({
         "current": CURRENT_VERSION,
         "latest": tag,
@@ -81,19 +87,24 @@ pub fn open_release(url: Option<&str>) -> Result<Value, String> {
 }
 
 fn find_payload_root(dir: &Path) -> Option<PathBuf> {
-    let root = dir.join("SandyPascal");
-    ["SandyPascal.exe", "runtime/vodka.exe", "runtime/D3D12/D3D12Core.dll",
-     "runtime/SDL3.dll", "sp-probe.exe"].iter().all(|p| root.join(p).is_file())
-        .then_some(root).filter(|p| p.join("runtime/shader-replace").is_dir())
+    let mut candidates=[dir.to_owned(),dir.join("SandyPascal")].into_iter().filter(|root|
+        ["SandyPascal.exe","runtime/vodka.exe","runtime/D3D12/D3D12Core.dll",
+         "runtime/SDL3.dll","sp-probe.exe"].iter().all(|p| root.join(p).is_file())
+         && root.join("runtime/shader-replace").is_dir());
+    let result=candidates.next()?;
+    candidates.next().is_none().then_some(result)
 }
 
-pub fn install_latest(paths: &Paths) -> Result<Value, String> {
+pub fn install_latest(paths: &Paths, approved:&Value) -> Result<Value, String> {
     if !find_pids("vodka.exe").is_empty() {
         return Err("Сначала закройте игру (vodka.exe), чтобы установить обновление.".into());
     }
     let info = check_latest()?;
     if info["has_update"] != true {
         return Ok(json!({ "updated": false, "message": "У вас уже установлена последняя версия." }));
+    }
+    if approved["version"] != info["latest"] || approved["digest"] != info["asset"]["digest"] {
+        return Err("Релиз изменился. Повторите проверку.".into());
     }
     let asset = info
         .get("asset")
@@ -116,7 +127,7 @@ pub fn install_latest(paths: &Paths) -> Result<Value, String> {
 
     let dl_script = format!(
         "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-         Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing; \
+         $ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing -TimeoutSec 180; \
          if ((Get-FileHash -LiteralPath '{}' -Algorithm SHA256).Hash -ne '{digest}') {{ throw 'SHA256 mismatch' }}; \
          Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
         url.replace('\'', "''"),
@@ -141,15 +152,11 @@ pub fn install_latest(paths: &Paths) -> Result<Value, String> {
         .ok_or("В архиве не найдены SandyPascal.exe или runtime.")?;
     let dst_root = paths.game_root.clone();
     // Pass paths via Unicode environment variables, never interpolated shell commands.
-    let apply = r#"$ErrorActionPreference='Stop'
-        Wait-Process -Id $env:SP_PARENT -ErrorAction SilentlyContinue
-        if (Get-Process -Name vodka -ErrorAction SilentlyContinue) { exit 1 }
-        & robocopy.exe $env:SP_SRC $env:SP_DEST /E /IS /IT /R:5 /W:1 /NP /NFL /NDL /XJ
-        if ($LASTEXITCODE -ge 8) { exit 1 }
-        Start-Process -FilePath (Join-Path $env:SP_DEST 'SandyPascal.exe') -WorkingDirectory $env:SP_DEST"#;
+    let apply = include_str!("apply-update.ps1");
     Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", apply])
         .env("SP_PARENT", std::process::id().to_string())
+        .env("SP_WORK", &upd_dir)
         .env("SP_SRC", &src_root)
         .env("SP_DEST", &dst_root)
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
@@ -162,4 +169,47 @@ pub fn install_latest(paths: &Paths) -> Result<Value, String> {
         "version": info["latest"],
         "message": "Обновление скачано. Лаунчер перезапустится для установки."
     }))
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    #[test]
+    fn release_rules() {
+        assert!(parse_ver("v1.10.0")>parse_ver("v1.9.9"));
+        for tag in ["", "1.2", "2.3.4b","V3.0.0-beta","0.5.4.2","v1.2.3/../"] {
+            assert!(release_info(&json!({"tag_name":tag})).is_err());
+        }
+        let tag="v9.9.9";
+        let file="SandyPascal-v9.9.9-win64.zip";
+        let mut data=json!({"tag_name":tag,"assets":[{"name":file,"browser_download_url":format!("{ALLOWED_PREFIX}{tag}/{file}")}]});
+        assert_eq!(release_info(&data).unwrap()["asset"]["name"],file);
+        data["assets"][0]["browser_download_url"]=json!("https://example.org/a.zip");
+        assert!(release_info(&data).unwrap()["asset"].is_null());
+        data["prerelease"]=json!(true);
+        assert!(release_info(&data).is_err());
+    }
+    #[test]
+    fn package_layouts() {
+        let tmp=std::env::temp_dir().join(format!("sp-layout-{}-{:?}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&tmp).unwrap();
+        let nested=tmp.join("SandyPascal");
+        for root in [&nested,&tmp] {
+            fs::create_dir_all(root.join("runtime/D3D12")).unwrap();
+            for file in ["SandyPascal.exe","runtime/vodka.exe","runtime/D3D12/D3D12Core.dll","runtime/SDL3.dll","sp-probe.exe"] {
+                fs::write(root.join(file),b"fixture").unwrap();
+            }
+            assert!(find_payload_root(root).is_none() || root==&tmp);
+            fs::create_dir_all(root.join("runtime/shader-replace")).unwrap();
+            if root==&nested {assert_eq!(find_payload_root(&tmp),Some(nested.clone()));}
+        }
+        assert_eq!(find_payload_root(&tmp),None);
+        fs::remove_file(nested.join("runtime/SDL3.dll")).unwrap();
+        assert_eq!(find_payload_root(&tmp),Some(tmp.clone()));
+        fs::remove_dir_all(tmp).unwrap();
+        if let Some(real)=std::env::var_os("SP_TEST_RELEASE") {
+            let path=PathBuf::from(real);
+            assert_eq!(find_payload_root(&path),Some(path));
+        }
+    }
 }

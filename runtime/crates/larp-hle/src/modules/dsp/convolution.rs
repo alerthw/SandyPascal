@@ -226,6 +226,18 @@ impl ConvolutionState {
         })
     }
 
+    // A dry block is still part of the input timeline. Keep its spectrum for
+    // delayed partitions, skipping accumulation and the inverse transform.
+    pub(super) fn remember_dry(&mut self, input: &[f32]) {
+        if self.num_partitions == 1 { return; }
+        let input: &[f32; BLOCK_SIZE] = input[..BLOCK_SIZE].try_into().unwrap();
+        let plan = fft_plan();
+        pack_zero_padded_input(input, &mut self.fft_buf, plan);
+        fft1024::<false, true>(&mut self.fft_buf, plan);
+        r2c_unpack(&self.fft_buf, &mut self.ring[self.ring_head], plan);
+        self.ring_head = ring_next(self.ring_head, self.num_partitions);
+    }
+
     pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
         let input: &[f32; BLOCK_SIZE] = input[..BLOCK_SIZE].try_into().unwrap();
         let output: &mut [f32; BLOCK_SIZE] = (&mut output[..BLOCK_SIZE]).try_into().unwrap();

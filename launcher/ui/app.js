@@ -228,7 +228,7 @@
   }
 
   // Frameless window drag & controls
-  document.getElementById('titlebar').addEventListener('mousedown', (e) => {
+  document.querySelector('.shell').addEventListener('mousedown', (e) => {
     if (e.button === 0 && e.target.closest('[data-drag]')) {
       invoke('window_drag').catch(() => {});
     }
@@ -285,9 +285,9 @@
   });
 
   document.getElementById('btn-check').addEventListener('click', async () => {
+    el('tools').close();
     const out = document.getElementById('check-output');
-    out.hidden = false;
-    out.textContent = 'Проверка сборки…';
+    report('Проверить сборку','Проверка сборки…');
     try {
       const res = await invoke('run_check');
       out.textContent = (res.ok ? '[OK]\n' : '[ОШИБКА]\n') + res.output;
@@ -578,9 +578,9 @@
       items: [
         { k: 'audio_lock', t: 'Блокировка аудио-потоков (Audio Lock)', d: 'Защита звука от заиканий при нагрузке CPU', type: 'bool' },
         { k: 'disable_ecoqos', t: 'Отключить Windows EcoQoS', d: 'Запрещает Windows сбрасывать частоты аудио и рендера', type: 'bool' },
-        { k: 'dsp_mode', t: 'Режим DSP-реверберации', d: 'Асинхронная очередь без микрофризов', type: 'select', vals: ['async', 'sync'] },
-        { k: 'audio_buffer_ms', t: 'Буфер звука (мс)', d: 'Оптимально 100–140 мс для нулевого треска', type: 'select', vals: [60, 80, 100, 120, 150, 180] },
-        { k: 'xma_hold_ms', t: 'Запас XMA-декодера (мс)', d: 'Предбуферизация голосовых и мировых потоков', type: 'select', vals: [120, 180, 250, 320] },
+        { k: 'dsp_mode', t: 'Режим DSP-реверберации', d: 'В пользовательском профиле можно выбрать обработку в очереди или в потоке игры', type: 'select', vals: ['async', 'sync'] },
+        { k: 'audio_buffer_ms', t: 'Буфер звука (мс)', d: 'Запас декодированных данных. Автоматический профиль использует 500 мс.', type: 'select', vals: [60, 80, 100, 120, 150, 180, 300, 500] },
+        { k: 'xma_hold_ms', t: 'Запас XMA-декодера (мс)', d: 'Предбуферизация голосовых и мировых потоков', type: 'select', vals: [120, 180, 250, 320, 350, 500, 600] },
         { k: 'title_priority_max', t: 'Потолок приоритета игры', d: 'Ограничивает потоки игры, чтобы звук не голодал', type: 'select', vals: [0, 1, 2] },
       ],
     },
@@ -605,6 +605,7 @@
   }
 
   function renderEngine() {
+    const automatic = state.autoAudio || {};
     const container = document.getElementById('engine-list');
     container.innerHTML = '';
     for (const grp of ENGINE_GROUPS) {
@@ -621,12 +622,14 @@
         textDiv.className = 'row-text';
         textDiv.innerHTML = `<span class="row-title">${esc(item.t)}</span><span class="row-desc">${esc(item.d)}</span>`;
 
+        const fixed = Object.hasOwn(automatic, item.k);
+        const effective = fixed ? automatic[item.k] : state.engine[item.k];
         let ctrl;
         if (item.type === 'bool') {
           ctrl = document.createElement('input');
           ctrl.type = 'checkbox';
           ctrl.className = 'ios-switch';
-          ctrl.checked = Boolean(state.engine[item.k]);
+          ctrl.checked = Boolean(effective);
           ctrl.addEventListener('change', () => {
             state.engine[item.k] = ctrl.checked;
             saveEngine();
@@ -634,11 +637,14 @@
         } else {
           ctrl = document.createElement('select');
           ctrl.className = 'sp-select';
-          for (const v of item.vals) {
+          const values = [...item.vals];
+          const current = effective;
+          if (typeof current === 'number' && !values.includes(current)) values.push(current);
+          for (const v of values) {
             const o = document.createElement('option');
             o.value = String(v);
             o.textContent = RU_VAL[String(v)] || String(v);
-            if (String(state.engine[item.k]) === String(v)) o.selected = true;
+            if (String(effective) === String(v)) o.selected = true;
             ctrl.appendChild(o);
           }
           ctrl.addEventListener('change', () => {
@@ -646,6 +652,10 @@
             state.engine[item.k] = typeof sample === 'number' ? Number(ctrl.value) : ctrl.value;
             saveEngine();
           });
+        }
+        if (fixed) {
+          ctrl.disabled = true;
+          ctrl.title = 'Чтобы изменить, выберите пользовательский профиль';
         }
         row.append(textDiv, ctrl);
         list.appendChild(row);
@@ -674,9 +684,19 @@
 
   // Live Status Application
   function applyStatus(st) {
+    const changedProfile=Boolean(state.status?.save?.cmd)!==Boolean(st.save?.cmd);
     state.status = st || {};
+    if(state.ready && changedProfile && !st.game_running){
+      invoke('get_bootstrap').then(data=>{
+        state.f10=data.f10||[];
+        state.bindings=data.bindings||[];
+        renderF10();renderControls();
+      }).catch(e=>showToast(e.message));
+    }
     const running = Boolean(st.game_running);
-    const missing=st.runtime_present===false?'Нет runtime':st.game_present===false?(st.search?.running?'Поиск игры…':st.search?.found?.length>1?'Выберите игру':'Укажите игру'):null;
+    const busyLabel=st.starting?'Запуск игры…':'Другой сеанс';
+    const stage=st.stage==='Нет игрока'||st.stage==='No player'||!st.stage?(st.total>st.done?'Подготовка шейдеров…':'Загрузка игры…'):st.stage;
+    const missing=st.runtime_present===false?'Нет runtime':!st.attached?(st.search?.running?'Поиск игры…':st.search?.found?.length>1?'Выберите игру':'Укажите игру'):null;
     displaySearch(st);
 
 
@@ -684,21 +704,32 @@
     dot.className = 'dot ' + (running ? 'online' : '');
     document.getElementById('header-status-text').textContent = running
       ? (st.display_fps ? `В игре · ${Math.round(st.display_fps)} FPS` : 'Игра запущена')
-      : missing || 'Готово';
+      : missing || (!st.attached?'Подтвердите путь':'Готово');
 
 
-    document.getElementById('m-stage').textContent = running ? (st.stage || '—') : st.busy ? 'Другой сеанс' : missing || 'Готово к запуску';
-    document.getElementById('m-char').textContent = st.character || '—';
-    document.getElementById('m-mission').textContent = st.mission || (st.on_mission?'В процессе':'—');
-    document.getElementById('m-fps').textContent = running && st.display_fps
-      ? `${Math.round(st.display_fps)} FPS`
-      : '—';
-
-    const sceneLine=document.getElementById('scene-line');
-    sceneLine.textContent=running?[st.location,st.mission,st.story_total?'Сюжет '+st.story_done+' / '+st.story_total:null,st.total>st.done?'PSO '+st.done+' / '+st.total:null].filter(Boolean).join('   ·   '):'';
-    for(const item of [sceneLine,document.getElementById('m-stage'),document.getElementById('m-mission')])item.title=item.textContent;
-    live(st); document.getElementById('btn-launch').disabled = running || !!st.busy || st.runtime_present===false;
-    el('btn-launch-label').textContent=st.attached?'Играть':'Подключить игру';
+    document.getElementById('m-stage').textContent = running ? stage : st.busy ? busyLabel : missing || (!st.attached?'Подтвердите путь':'Готово к запуску');
+    const readyToPlay = st.attached && !st.busy && !missing;
+    el('sun-status').classList.toggle('ok',!!readyToPlay || running);
+    el('sun-indicator').textContent=running?'▶':readyToPlay?'✓':st.search?.running?'…':'!';
+    el('btn-launch').hidden=running;
+    el('btn-stop').hidden=!running;
+    const save=st.save;
+    const story=running && Number.isInteger(st.story_done) && st.story_total>0 && st.story_done>=0 && st.story_done<=st.story_total;
+    const fps=st.display_fps || st.native_fps;
+    el('m-fps').textContent=running && fps>0 ? String(Math.round(fps)) : '—';
+    el('save-kind').textContent=running ? (story?'Сюжет '+st.story_done+' / '+st.story_total:'Текущий сеанс') :
+      (save?.cmd?'Сохранение · CMD':'Сохранение');
+    el('save-title').textContent=running ? (st.mission || st.location || st.character || stage) : (save?.title || 'Нет сохранений');
+    const date=save?.date?new Date(save.date*1000).toLocaleString(document.documentElement.lang,{year:'numeric',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'';
+    el('scene-line').textContent=running ? [st.character,st.location,st.total>st.done?'PSO '+st.done+' / '+st.total:null].filter(x=>x && x!==el('save-title').textContent).join(' · ') :
+        (date || 'После первого сохранения');
+    el('story').hidden=!story;
+    if(story){el('story').max=st.story_total;el('story').value=st.story_done}
+    el('session-card').title=[el('save-title').textContent,el('scene-line').textContent,!running && save?.cmd?'Активный профиль CMD':''].filter(Boolean).join(' · ');
+    el('m-stage').title=el('m-stage').textContent;
+    live(st,busyLabel); document.getElementById('btn-launch').disabled = installing || running || !!st.busy || st.runtime_present===false;
+    el('btn-launch-label').textContent=st.attached?'Играть':st.search?.running?'Выбрать файл…':'Подключить игру';
+    el('btn-launch-label').classList.toggle('long',!st.attached);
     el('link-status').textContent=st.attached?'Игра подключена · Изменить':'Подключить GTA VI';
     document.getElementById('btn-stop').disabled = !running;
 
@@ -707,7 +738,9 @@
   async function refreshStatus() {
     try {
       const st = await invoke('get_status');
+      const detected=st.attached && !state.status?.attached;
       applyStatus(st);
+      if(detected && !el('profile').open && !modified) showPlatform(await invoke('platform'));
     } catch { /* ignore transient poll errors */ }
   }
   // Bootstrap
@@ -719,7 +752,7 @@
       state.engine = data.engine || {};
       if (data.version) {
         const vb = el('ver-badge');
-        if (vb) vb.textContent = 'SP v' + data.version;
+        if (vb) vb.textContent = 'SP v' + data.version + ' · Studio';
         const ud = el('update-desc');
         if (ud) ud.textContent = 'v' + data.version + ' · Проверить на GitHub';
       }
@@ -729,7 +762,9 @@
 
       renderEngine();
       applyStatus(data.status || {});
+      state.ready=true;
       setInterval(refreshStatus, 1500);
+      if(data.update_error) report('Ошибка установки',data.update_error,true);
       setTimeout(() => checkForUpdates(true), 1200);
     } catch (err) {
       showToast('Ошибка загрузки: ' + err.message);
@@ -738,54 +773,68 @@
 
 
   const el=id=>document.getElementById(id),form=el('machine'),fields=form.elements;
-  let updateInfo = null;
+  let updateInfo = null, installing = false;
+  const updBtn = el('btn-update'), desc = el('update-desc'), act = el('update-action');
+  const modal = el('report');
+  function report(title, text, release=false, install=false) {
+    el('report-title').textContent=title;
+    el('check-output').textContent=text;
+    el('release').hidden=!release;
+    el('accept-update').hidden=!install;
+    if(!modal.open) modal.showModal();
+  }
+  el('close-report').onclick=()=>modal.close();
+  el('release').onclick=()=>invoke('open_release').catch(e=>{el('check-output').textContent=e.message});
+  el('discord').onclick=()=>invoke('open_discord').catch(()=>showToast('discord.gg/47FNPnnfDa'));
   async function checkForUpdates(silent) {
-    const title = el('update-title'), desc = el('update-desc'), act = el('update-action');
-    if (!title || !desc || !act) return;
-    if (!silent) { desc.textContent = 'Проверяем GitHub Releases…'; act.textContent = '…'; }
+    if(updBtn.disabled || (silent && updateInfo)) return;
+    updBtn.disabled=true;
+    desc.textContent='Проверяем GitHub Releases…';
+    act.textContent='…';
     try {
-      const info = await invoke('check_update');
-      updateInfo = info;
-      if (info.has_update) {
-        title.textContent = 'Доступно обновление ' + info.latest;
-        desc.textContent = 'Текущая v' + info.current + ' · Нажмите для установки';
-        act.textContent = '↓';
-        if (!silent) showToast('Найдено обновление ' + info.latest);
-      } else {
-        title.textContent = 'Обновления';
-        desc.textContent = 'v' + info.current + ' · Актуальная версия';
-        act.textContent = '✓';
-        if (!silent) showToast('Установлена последняя версия');
-      }
-    } catch (e) {
-      if (!silent) {
-        desc.textContent = 'Ошибка проверки · Открыть вручную';
-        act.textContent = '↻';
-        showToast(e.message || 'Не удалось проверить обновления');
-      }
+      const info=await invoke('check_update');
+      updateInfo=info;
+      el('update-title').textContent=info.has_update?'Доступно обновление '+info.latest:'Обновления';
+      desc.textContent='v'+info.current+(info.has_update?' · Подробнее':' · Актуальная версия');
+      act.textContent=info.has_update?'↓':'✓';
+      if(!silent) showToast(info.has_update?'Найдено обновление '+info.latest:'Установлена последняя версия');
+    } catch(e) {
+      updateInfo=null;
+      el('update-title').textContent='Обновления';
+      desc.textContent='Нет связи · Повторить проверку';
+      act.textContent='↻';
+      if(!silent) report('Ошибка проверки',e.message,true);
+    } finally {updBtn.disabled=false}
+  }
+  updBtn.onclick=()=>{
+    if(!updateInfo?.has_update) return checkForUpdates(false);
+    const ok=/^sha256:[a-f0-9]{64}$/i.test(updateInfo.asset?.digest||'');
+    const warning=ok?'Официальный релиз заменит локальные исправления Studio. Лаунчер перезапустится.':'Нет проверяемого ZIP. Откройте страницу релиза.';
+    report('SandyPascal '+updateInfo.latest,warning+'\n\n'+(updateInfo.notes||'').slice(0,6000),true,ok);
+  };
+  el('accept-update').onclick=async()=>{
+    if(installing || !updateInfo?.asset) return;
+    if(state.status?.game_running || state.status?.busy) return report('Обновления','Сначала закройте игру.',true);
+    modal.close();
+    installing=true;
+    updBtn.disabled=el('btn-launch').disabled=el('btn-close').disabled=el('btn-check').disabled=true;
+    desc.textContent='Скачивание и проверка SHA-256…';
+    act.textContent='…';
+    try {
+      const result=await invoke('install_update',{version:updateInfo.latest,digest:updateInfo.asset.digest});
+      if(result.restart) return;
+      showToast(result.message);
+    } catch(e) {
+      report('Ошибка установки',e.message,true);
     }
-  }
-  const updBtn = el('btn-update');
-  if (updBtn) {
-    updBtn.onclick = async () => {
-      if (updateInfo && updateInfo.has_update) {
-        if (updateInfo.asset) {
-          el('update-desc').textContent = 'Скачивание и установка ' + updateInfo.latest + '…';
-          try {
-            const r = await invoke('install_update');
-            showToast(r.message || 'Обновление запущено');
-          } catch (e) {
-            showToast(e.message);
-            el('update-desc').textContent = 'Ошибка · Попробуйте открыть релиз';
-          }
-        } else {
-          await invoke('open_release', { url: updateInfo.url });
-        }
-      } else {
-        await checkForUpdates(false);
-      }
-    };
-  }
+    installing=false;
+    updateInfo=null;
+    el('update-title').textContent='Обновления';
+    desc.textContent='Повторить проверку';
+    act.textContent='↻';
+    updBtn.disabled=el('btn-close').disabled=el('btn-check').disabled=false;
+    await refreshStatus();
+  };
   const copyBtn = el('btn-copy-logs');
   if (copyBtn) {
     copyBtn.onclick = async () => {
@@ -806,33 +855,37 @@
       catch(e){chooser.value=language;showToast(e.message)}
     };
   }
-  const fit=()=>{const k=Math.min(innerWidth/1563,innerHeight/1006);for(const box of document.querySelectorAll('.shell,.backdrop'))box.style.transform='translate(-50%,-50%) scale('+k+')'};
-  fit();addEventListener('resize',fit);
   el('btn-max').onclick=()=>invoke('window_max');
   for(const key of ['cpu','mesh'])for(const v of ['Auto','Native','Emulated'])fields[key].add(new Option(v,v.toLowerCase()));
-  let modified=false, prompted=false, ready=false;
+  let modified=false;
   const openProfile=()=>{if(!el('profile').open)el('profile').showModal()};
   el('manage-game').onclick=openProfile;
+  el('profile').addEventListener('close',()=>{modified=false});
   fields.game.oninput=()=>{modified=true};
   el('pick-game').onclick=async()=>{try{const path=await invoke('pick_game');if(path){fields.game.value=path;modified=true;el('game-result').textContent='Нажмите «Подтвердить», чтобы проверить выбранную папку.'}}catch(e){el('game-result').textContent=e.message}};
-  for(const node of document.querySelectorAll('.sidebar-footer,.live-strip')){
-    node.tabIndex=0;node.onclick=openProfile;node.onkeydown=e=>{if(e.key==='Enter'||e.key===' ')openProfile()};
-  }
+  el('system-card').onclick=openProfile;
+  el('btn-tools').onclick=()=>el('tools').showModal();
+  el('close-tools').onclick=()=>el('tools').close();
+  el('tools-game').onclick=()=>{el('tools').close();openProfile()};
+  el('session-card').onclick=()=>{
+    const s=state.status||{};
+    if(s.game_running) return report('Текущий сеанс',[s.character,s.mission,s.location,el('save-kind').textContent,el('telemetry').textContent].filter(Boolean).join('\n'));
+    report('Сохранение',[el('save-title').textContent,el('scene-line').textContent,s.save?.cmd?'При запуске будет использован профиль CMD с последним сохранением.':''].filter(Boolean).join('\n'));
+  };
   el('dismiss').onclick=()=>el('profile').close();
   const nums=[];
-  function live(st){
+  function live(st,busyLabel){
     const fmt=k=>Number.isFinite(st[k])?Number(st[k].toFixed(1)):'—';
     el('telemetry').textContent='FPS '+fmt('native_fps')+'  ·  с генерацией '+fmt('display_fps')+'  ·  1% low '+fmt('low')+'  ·  '+fmt('ms')+' мс\nCPU '+fmt('cpu')+'%  ·  GPU '+fmt('gpu')+'%  ·  RAM '+fmt('ram')+' МиБ  ·  VRAM '+fmt('vram')+' МиБ\nPSO '+(st.total?st.done+' / '+st.total:'—')+'  ·  Локация '+(st.location||'—');
     if(!st.game_running)nums.length=0;
-    if(st.display_fps>0)nums.push(st.display_fps);if(nums.length>24)nums.shift();
+    if(st.game_running && (st.display_fps||st.native_fps)>0)nums.push(st.display_fps||st.native_fps);if(nums.length>24)nums.shift();
     const canvas=el('spark'),ctx=canvas.getContext('2d');ctx.clearRect(0,0,100,32);
-    if(nums.length>1){ctx.beginPath();ctx.strokeStyle='#97eb82';ctx.lineWidth=2;nums.forEach((n,i)=>ctx.lineTo(i*99/(nums.length-1),30-n*27/Math.max(...nums)));ctx.stroke()}
-    if(st.busy)el('header-status-text').textContent='Другой сеанс';
+    if(nums.length>1){ctx.beginPath();ctx.strokeStyle='#97eb82';ctx.lineWidth=2;nums.forEach((n,i)=>ctx.lineTo(i*99/(nums.length-1),22-n*19/Math.max(...nums)));ctx.stroke()}
+    if(st.busy)el('header-status-text').textContent=busyLabel;
   }
   function displaySearch(st){
     const hits=st.search?.found||[];
-    if(ready && !prompted && st.attached===false && !st.busy && !st.game_running){prompted=true;openProfile()}
-    if(!modified && !st.attached && st.game_present)fields.game.value=st.game_path;
+    if(!modified && st.game_present && (st.attached || !st.search?.running && hits.length===1))fields.game.value=st.game_path;
     el('profile-title').textContent=st.attached?'Оборудование и профиль':'Первый запуск · Подключите GTA VI';
     el('save-machine').textContent=st.attached?'Сохранить для этого ПК':'Подтвердить и продолжить';
     el('telemetry').hidden=!st.game_running;
@@ -841,7 +894,7 @@
     if(options.dataset.paths!==JSON.stringify(hits)){options.dataset.paths=JSON.stringify(hits);options.replaceChildren(...hits.map(p=>new Option(p,p)))}
     el('find-game').disabled=!!st.search?.running;
     if(modified && !st.search?.running)return;
-    el('game-result').textContent=st.search?.running?'Идёт поиск · '+hits.length:hits.length>1?'Найдено '+hits.length+' · выберите путь в поле выше':st.game_present?'Проверьте путь и подтвердите выбор.':hits[0]||'Укажите путь вручную';
+    el('game-result').textContent=st.search?.running?'Идёт поиск · '+hits.length:hits.length>1?'Найдено '+hits.length+' · выберите путь в поле выше':st.attached?'Игра подключена':hits[0]||'Укажите путь вручную';
     if(st.game_present){fields.game.placeholder=st.game_path;fields.game.title=st.game_path}
     if(!st.search?.running && hits.length===1 && st.game_path!==hits[0])el('game-result').textContent='Найдено · '+hits[0];
   }
@@ -850,25 +903,37 @@
     fields.gpu.replaceChildren(new Option('Автовыбор','auto'));
     for(const g of h.gpus)fields.gpu.add(new Option(g.name+' · '+g.vram+' МиБ'+(g.supported?'':' · несовместима'),g.id));
     for(const k of ['cpu','mesh','gpu','mode','game'])fields[k].value=c[k]||'';
-    ready=true;if(state.status?.search)displaySearch(state.status);
+    if(state.status?.attached)fields.game.value=state.status.game_path;
+    if(state.status?.search)displaySearch(state.status);
     fields.game.placeholder=game||'Автопоиск на локальных дисках';
-    const g=a?.gpu;
+    const g=a?.gpu || h.gpus.find(x=>x.supported) || h.gpus[0];
+    const gpu=(g?.name || '—').replace(/^(NVIDIA (GeForce )?|AMD (Radeon )?)/i,'');
+    const cpu=(h.cpu || '—').replace(/\(R\)|\(TM\)|\bIntel\b|\bCPU\b| @.*/gi,'').replace(/\s+/g,' ').trim().replace(/(Xeon .*-\d+) 0$/i,'$1');
+    el('gpu-name').textContent=gpu;
+    el('gpu-name').title=g?.name || gpu;
+    el('cpu-name').textContent=cpu;
+    el('cpu-name').title=h.cpu || cpu;
     const engine=document.querySelector('#panel-engine .panel-sub');
-    if(engine && c.mode!=='custom')engine.textContent='Для ручной настройки рендера выберите пользовательский профиль внизу слева. Звук и ввод доступны во всех профилях.';
+    state.autoAudio = a && c.mode !== 'custom'
+      ? {audio_lock:true, audio_buffer_ms:500, xma_hold_ms:600, dsp_mode:a.dsp_mode, heap_scatter:false}
+      : null;
+    if (state.engine) renderEngine();
+    if (engine) engine.textContent = c.mode === 'custom'
+      ? 'Ручные настройки применяются при следующем запуске.'
+      : 'Буфер, декодирование и DSP выбирает лаунчер. Для ручной настройки выберите пользовательский профиль.';
     el('hardware').textContent=h.cpu+' · '+h.cores+' ядер / '+h.threads+' потоков · RAM '+h.ram+' МиБ · Windows '+h.os+'\n'+(g?g.name+' · '+g.arch+' · '+g.vram+' МиБ'+(g.bandwidth?' · '+Math.round(g.bandwidth/1000)+' ГБ/с':'')+(g.driver?' · '+g.driver:''):'—')+'\nИгра '+(h.storage[0]?.type||'—')+' · Кэш '+(h.storage[1]?.type||'—')+' · Экран '+h.width+'×'+h.height;
     const tune = a && a.scale !== "F10" ? (' · Subrender ' + (a.subrender || '—') + ' / Thin ' + (a.thin || '—') + ' · Async ' + (a.async_compute === false ? 'off' : 'on') + ' · HS=0') : '';
     el('resolved').textContent=error||('Профиль · CPU '+a.cpu+' · Mesh '+a.mesh+' · '+(a.scale==='F10'?'F10':a.resolution+' · '+a.scale+' ('+(a.scale_num||a.scale)+') · '+a.workers+' PSO')+tune+'\nВозможное ограничение · '+a.limit);
-    const sceneLine = el('scene-line');
-    if (sceneLine && !error && a) {
-      sceneLine.textContent = a.scale === 'F10' ? 'F10' : 'Автонастройка: ' + h.cores + 'C/' + h.threads + 'T · Subrender ' + a.subrender + ' / Thin ' + a.thin + ' · Async ' + (a.async_compute === false ? 'off' : 'on') + (a.scale !== 'F10' ? ' · FSR ' + a.scale + ' (' + a.scale_num + ')' : '') + ' · HS=0';
-    }
-    document.querySelector('.hw-line:last-child .hw-v').textContent=fields.mode.selectedOptions[0]?.text||'Профиль';
-    el('hero-subtitle').textContent='Xbox Series S Recomp · '+(a&&a.scale!=='F10'?a.resolution.replace('x','×'):'F10')+' · Нативный ПК-ввод';
+    el('mode-label').textContent=c.mode==='auto'?'Авто':fields.mode.selectedOptions[0]?.text||'—';
   }
   form.onsubmit=async e=>{e.preventDefault();try{showPlatform(await invoke('profile',Object.fromEntries(new FormData(form))));modified=false;await refreshStatus();el('profile').close();showToast('Игра подключена · Профиль сохранён')}catch(e){el('resolved').textContent=e.message;el('resolved').scrollIntoView({block:'nearest'})}};
-  el('m-fps').insertAdjacentHTML('afterend','<canvas id="spark" width="100" height="32"></canvas>');
 
   const paths={
+   screen:'M3 3H21Q22 3 22 4V16H2V4Q2 3 3 3 M12 16V21M7 21H17',
+   gpu:'M2 5H22V18H2ZM5 18V20H14V18M18 18V20M1 3V19 M18 11.5A4 4 0 1 1 10 11.5A4 4 0 1 1 18 11.5M5 9H7M5 13H7',
+   download:'M12 2V15M6 9L12 15L18 9M3 15V21H21V15',
+   chip:'M5 5H19V19H5Z M9 9H15V15H9Z M9 2V5M15 2V5M9 19V22M15 19V22M2 9H5M2 15H5M19 9H22M19 15H22',
+   ram:'M2 6H22V17H2Z M6 10V13 M10 10V13 M14 10V13 M18 10V13 M5 17V20M10 17V20M15 17V20M20 17V20',
    home:'M2 11L12 3L22 11M5 9V21H10V14H14V21H19V9',
    layers:'M2 7L12 2L22 7L12 12Z M2 12L12 17L22 12M2 17L12 22L22 17',
    user:'M16 7A4 4 0 1 1 8 7A4 4 0 1 1 16 7M4 21V19Q4 14 12 14T20 19V21',
@@ -887,10 +952,18 @@
   };
   function icons(selector,names){document.querySelectorAll(selector).forEach((e,i)=>{if(!names[i])return;e.querySelector('svg')?.remove();e.insertAdjacentHTML('afterbegin','<svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="'+paths[names[i]]+'"/></svg>')})}
   icons('.metric',['layers','user','flag','dial']); icons('.nav-item',['home',null,'pad','audio','file']);
-  icons('.quick-grid h2',['flash','folder']);icons('.quick-grid .row-item',['pad','power']);
-  icons('.shortcut-grid button',['folder','bookmark','gear','folder']);icons('.hero-actions button',[null,'stop','refresh']);
+  icons('#system-card strong',['screen']); icons('.component',['gpu','chip']); icons('.side-row',['gear','user']);icons('#btn-update',['download']);
+  icons('.shortcut-grid button',['folder','bookmark','gear','folder']);icons('#btn-stop',['stop']);
 
-  boot();
+  // A hidden WebView can suspend animation frames. Use load + layout, not rAF.
+  const loaded=new Promise(resolve=>{
+    if(document.readyState==='complete')resolve();
+    else window.addEventListener('load',resolve,{once:true});
+  });
+  Promise.allSettled([loaded,boot()]).then(()=>{
+    document.querySelector('.shell').getBoundingClientRect();
+    invoke('ui_ready').catch(()=>{});
+  });
   invoke('platform').then(showPlatform).catch(e=>{el('hardware').textContent=e.message;openProfile()});
 })();
 

@@ -5,23 +5,31 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="dark" />
   <title>GTA 6 · SandyPascal</title>
+  <script>
+    // Initialize the logical canvas before parsing the UI, including on reload.
+    (() => {
+      const root = document.documentElement;
+      function fit() {
+        const scale = Math.min(window.innerWidth / 1563, window.innerHeight / 1006);
+        if (scale <= 0) return;
+        root.style.setProperty('--canvas-width', (window.innerWidth / scale) + 'px');
+        root.style.setProperty('--canvas-height', (window.innerHeight / scale) + 'px');
+        root.style.setProperty('--canvas-scale', String(scale));
+      }
+      fit();
+      window.addEventListener('resize', fit);
+      window.addEventListener('pageshow', fit);
+    })();
+  </script>
+  <link rel="preload" href="/backdrop.jpg" as="image" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div class="backdrop" aria-hidden="true">
-    <img src="/backdrop.jpg" alt="" class="backdrop-img" />
-    <div class="backdrop-veil"></div>
-  </div>
+  <div class="backdrop" aria-hidden="true"></div>
 
   <div class="shell">
     <!-- Custom frameless titlebar -->
     <header class="titlebar" id="titlebar">
-      <div class="titlebar-brand" data-drag>
-        <div class="brand-mark"></div>
-        <span class="brand-title">GTA VI</span>
-        <span class="brand-sep">·</span>
-        <span class="brand-sub">SandyPascal</span>
-      </div>
       <div class="titlebar-spacer" data-drag></div>
       <select class="language" aria-label="Язык"><option value="auto">Системный</option><option value="en">English</option><option value="ru">Русский</option></select><div class="titlebar-status" id="header-pill" data-drag>
         <span class="dot" id="header-dot"></span>
@@ -39,7 +47,7 @@
 
     <div class="workspace">
       <!-- iOS 27 Liquid Glass Sidebar -->
-      <aside class="sidebar glass">
+      <aside class="sidebar glass"><div class="sun-brand" data-drag><div class="brand-mark"></div><div>SandyPascal</div></div>
         <nav class="nav-list" role="tablist" aria-label="Разделы лаунчера" aria-orientation="vertical">
           <button type="button" class="nav-item" role="tab" id="tab-home" aria-selected="true" data-panel="panel-home">
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 4l14 8-14 8V4z" stroke-linejoin="round"/></svg>
@@ -47,7 +55,7 @@
           </button>
           <button type="button" class="nav-item" role="tab" id="tab-f10" aria-selected="false" data-panel="panel-f10">
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2" fill="var(--bg-void)"/><circle cx="15" cy="12" r="2" fill="var(--bg-void)"/><circle cx="10" cy="17" r="2" fill="var(--bg-void)"/></svg>
-            <span>Графика и F10</span>
+            <span>Графика</span>
             <span class="nav-count" id="f10-count">—</span>
           </button>
           <button type="button" class="nav-item" role="tab" id="tab-controls" aria-selected="false" data-panel="panel-controls">
@@ -56,7 +64,7 @@
           </button>
           <button type="button" class="nav-item" role="tab" id="tab-engine" aria-selected="false" data-panel="panel-engine">
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M3 12h3M18 12h3M4.9 19.1L7 17M17 7l2.1-2.1" stroke-linecap="round"/></svg>
-            <span>Движок и Звук</span>
+            <span>Движок и звук</span>
           </button>
           <button type="button" class="nav-item" role="tab" id="tab-logs" aria-selected="false" data-panel="panel-logs">
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 7h14M5 12h10M5 17h12" stroke-linecap="round"/></svg>
@@ -64,15 +72,11 @@
           </button>
         </nav>
 
-        <div class="sidebar-footer" role="button" tabindex="0" title="Оборудование и профиль">
-          <div class="hw-line">
-            <span class="hw-k">Сборка</span>
-            <span class="hw-v" id="ver-badge">SP v1.0.8</span>
-          </div>
-          <div class="hw-line">
-            <span class="hw-k">Профиль</span>
-            <span class="hw-v">Автоматический</span>
-          </div>
+        <div class="side-bottom">
+          <button id="btn-tools" class="side-row">Инструменты<span>›</span></button>
+          <button id="manage-game" class="side-row"><span>Профиль · <b id="mode-label">Авто</b></span><span>›</span></button>
+          <button class="row-item" type="button" id="btn-update"><span class="row-text"><span class="row-title" id="update-title">Обновления</span><span class="row-desc" id="update-desc">v1.0.9 · Проверить на GitHub</span></span><span id="update-action">↻</span></button>
+          <div id="ver-badge">SP v1.0.9</div>
         </div>
       </aside>
 
@@ -80,80 +84,35 @@
       <main class="stage">
         <!-- HOME -->
         <section class="panel" role="tabpanel" id="panel-home" aria-labelledby="tab-home">
-          <div class="hero-grid">
-            <div class="hero-card glass">
-              <div class="hero-top">
-                <div class="hero-logo"></div>
-                <div class="hero-meta">
-                  <div class="eyebrow">GRAND THEFT AUTO VI</div>
-                  <h1 class="hero-title">SandyPascal Edition</h1>
-                  <p class="hero-sub" id="hero-subtitle">Xbox Series S Recomp · Нативный ПК-ввод</p>
-                </div>
-              </div>
 
-              <div class="live-strip">
-                <div class="metric">
-                  <span class="metric-label">Статус</span>
-                  <span class="metric-value" id="m-stage">Готово к запуску</span>
-                </div>
-                <div class="metric">
-                  <span class="metric-label">Персонаж</span>
-                  <span class="metric-value" id="m-char">—</span>
-                </div>
-                <div class="metric">
-                  <span class="metric-label">Миссия</span>
-                  <span class="metric-value" id="m-mission">—</span>
-                </div>
-                <div class="metric">
-                  <span class="metric-label">Кадры</span>
-                  <span class="metric-value tabular" id="m-fps">—</span>
-                </div>
-              </div>
-
-              <div id="scene-line"></div>
-              <div class="hero-actions">
-                <button type="button" class="btn-primary" id="btn-launch">
+          <div class="sun-title">
+            <h1>Grand Theft<br>Auto <span>VI</span></h1>
+          </div>
+          <div class="sun-status" id="sun-status"><span id="sun-indicator">…</span><span id="m-stage">…</span></div>
+          <div class="sun-actions"><button type="button" class="btn-primary" id="btn-launch" disabled>
                   <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M7 5.2v13.6L18.5 12 7 5.2z"/></svg>
-                  <span id="btn-launch-label">Играть</span>
+                  <span id="btn-launch-label">…</span>
                 </button>
-                <button type="button" class="btn-danger" id="btn-stop" disabled>
+                <button type="button" class="btn-danger" id="btn-stop" hidden disabled>
                   <span>Остановить</span>
                 </button>
-                <button type="button" class="btn-ghost" id="btn-check">Проверить сборку</button>
-              </div>
-            </div>
+                </div>
+          <div class="sun-deck">
+            <button type="button" class="sun-card" id="system-card" title="Оборудование и профиль">
+              <strong>Система</strong>
+              <span class="component"><b id="gpu-name">…</b></span>
+              <span class="component"><b id="cpu-name">…</b></span>
+            </button>
+            <button type="button" class="sun-card" id="session-card">
+              <div class="save-info"><small id="save-kind">Сохранение</small><strong id="save-title">…</strong>
+              <span id="scene-line"></span><progress id="story" hidden></progress></div>
+              <div class="frame-info"><small>FPS</small><strong id="m-fps">—</strong><canvas id="spark" width="100" height="24"></canvas></div>
+            </button>
+            <button type="button" id="discord" title="discord.gg/47FNPnnfDa">
+          <svg width="36" height="36" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M5 5Q7 4 9 4l.8 1.4Q12 5 14.2 5.4L15 4q2 0 4 1 3.6 5 3.6 12-2.5 2-5.5 2.6L16 18l2-1.5Q12 19 6 16.5L8 18l-1.1 1.6Q4 19 1.4 17 1.4 10 5 5M10 12.5a1.8 2.2 0 1 0-3.6 0 1.8 2.2 0 1 0 3.6 0M17.6 12.5a1.8 2.2 0 1 0-3.6 0 1.8 2.2 0 1 0 3.6 0"/></svg>
+          <span>Вступить в Discord</span><span>→</span>
+        </button>
 
-            <div class="quick-grid">
-              <div class="card glass">
-                <div class="card-head">
-                  <h2>Быстрые параметры</h2>
-                </div>
-                <div class="row-list">
-                  <button class="row-item" type="button" id="manage-game"><span class="row-text"><span class="row-title">Папка игры и профиль</span><span class="row-desc" id="link-status">Подключить GTA VI</span></span><span>›</span></button>
-                  <button class="row-item" type="button" id="btn-update"><span class="row-text"><span class="row-title" id="update-title">Обновления</span><span class="row-desc" id="update-desc">v1.0.8 · Проверить на GitHub</span></span><span id="update-action">↻</span></button>
-                  <label class="row-item">
-                    <div class="row-text">
-                      <span class="row-title">Закрывать лаунчер после запуска</span>
-                      <span class="row-desc">Закрывает окно после успешного запуска процесса</span>
-                    </div>
-                    <input type="checkbox" class="ios-switch" id="quick-close-launch" />
-                  </label>
-                </div>
-              </div>
-
-              <div class="card glass">
-                <div class="card-head">
-                  <h2>Папки и инструменты</h2>
-                </div>
-                <div class="shortcut-grid">
-                  <button type="button" class="chip-btn" data-open="logs">Логи</button>
-                  <button type="button" class="chip-btn" data-open="saves">Сохранения</button>
-                  <button type="button" class="chip-btn" data-open="data">Конфиги INI</button>
-                  <button type="button" class="chip-btn" data-open="game">Папка игры</button>
-                </div>
-                <pre class="check-out" id="check-output" hidden></pre>
-              </div>
-            </div>
           </div>
         </section>
 
@@ -249,7 +208,31 @@
 <output id="resolved">—</output>
 <div id="telemetry"></div>
 <button id="save-machine" class="btn-primary full" type="submit">Сохранить для этого ПК</button>
-</form></dialog><script src="/app.js"></script>
+</form></dialog>
+<dialog id="report" aria-labelledby="report-title">
+  <header><strong id="report-title"></strong><button type="button" id="close-report" aria-label="Закрыть">×</button></header>
+  <pre id="check-output"></pre>
+  <footer><button type="button" id="release">GitHub Releases ↗</button>
+  <button type="button" id="accept-update">Установить и перезапустить</button></footer>
+</dialog>
+<dialog id="tools" aria-labelledby="tools-title">
+  <header><strong id="tools-title">Инструменты</strong><button id="close-tools" aria-label="Закрыть">×</button></header>
+  <button id="tools-game"><span>Папка игры и профиль</span><span id="link-status"></span></button>
+  <div class="shortcut-grid">
+                  <button type="button" class="chip-btn" data-open="logs">Логи</button>
+                  <button type="button" class="chip-btn" data-open="saves">Сохранения</button>
+                  <button type="button" class="chip-btn" data-open="data">Конфиги INI</button>
+                  <button type="button" class="chip-btn" data-open="game">Папка игры</button>
+                </div>
+  <label class="row-item">
+                    <div class="row-text">
+                      <span class="row-title">Закрывать лаунчер после запуска</span>
+                      <span class="row-desc">Закрывает окно после успешного запуска процесса</span>
+                    </div>
+                    <input type="checkbox" class="ios-switch" id="quick-close-launch" />
+                  </label>
+  <button type="button" id="btn-check">Проверить сборку</button>
+</dialog>
+<script src="/app.js"></script>
 </body>
 </html>
-

@@ -50,11 +50,10 @@ fn config(p: &Paths) -> Value {
     }
     v
 }
-pub fn attached(p:&Paths)->bool{
-    let cfg=config(p);
-    let path=discovery::input(text(&cfg["game"]));
-    cfg["confirmed"]==true && path.is_absolute() && path.join(discovery::EXE).is_file()
+pub fn discover(p:&Paths,deep:bool){
+    discovery::start(&p.game_root,text(&config(p)["game"]),p.local_root.join(format!("found-{}.txt",machine())),deep);
 }
+pub fn attached(_p:&Paths)->bool{discovery::attached()}
 pub fn game(p: &Paths) -> PathBuf {
     discovery::resolve(&p.game_root,text(&config(p)["game"]))
 }
@@ -62,8 +61,8 @@ fn supported(g: &Value) -> bool {
     g["dx12"] == true
         && g["wave"] == true
         && number(&g["sm"]) >= 102
-        && number(&g["lanes"]) <= 32
-        && g["max_lanes"].as_u64().is_none_or(|n| n >= 32)
+        && (1..=32).contains(&number(&g["lanes"]))
+        && number(&g["max_lanes"]) >= 32
         && (g["uma"] == true || g["vram"].as_u64().is_none_or(|v| v >= 1024))
 }
 fn architecture(s: &str) -> &'static str {
@@ -133,7 +132,7 @@ fn tune_threads(cores: u64, threads: u64, _emulated_cpu: bool) -> (u64, u64) {
     } else if cores <= 7 || threads <= 12 {
         (5, 5)
     } else if cores <= 9 || threads <= 16 {
-        // Hybrid 37: 7 thin workers (+16% thin throughput) balanced by 2 XMA workers.
+        // This tier uses seven translation workers.
         (6, 7)
     } else {
         (7, 8)
@@ -179,11 +178,17 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
             )
         })
         .ok_or_else(|| {
-            let polaris = list.iter().any(|g| architecture(text(&g["name"])) == "Polaris" && g["dx12"] != true);
-            let no_eb = list.iter().any(|g| g["dx12"] != true);
-            let wave64_only = list.iter().any(|g| number(&g["lanes"]) > 32);
-            if polaris {
-                "AMD Polaris (RX 400/500) на Windows не поддерживается драйвером Adrenalin: нет D3D12 Enhanced Barriers и аппаратного Wave32 (нужен Linux/Mesa RADV+Proton, либо видеокарта NVIDIA GTX 10xx+ / AMD RX 5000+ / Intel Arc)".to_string()
+            let relevant = |g: &&Value| automatic || c["gpu"] == g["id"];
+            if !list.iter().any(|g| relevant(&g)) {
+                return "Выбранный GPU не найден. Выберите доступный адаптер или режим Auto.".to_string();
+            }
+            let polaris = list.iter().filter(relevant).any(|g| architecture(text(&g["name"])) == "Polaris" && g["dx12"] != true);
+            let no_eb = list.iter().filter(relevant).any(|g| g["dx12"] != true);
+            let wave64_only = list.iter().filter(relevant).any(|g| number(&g["lanes"]) > 32);
+            if automatic && list.len() > 1 {
+                "Ни один GPU не прошёл проверку. Выберите отдельный адаптер для диагностики SM 6.6, Wave32 и Enhanced Barriers.".to_string()
+            } else if polaris {
+                "AMD Polaris не прошёл проверку D3D12 и Enhanced Barriers. Требуется также Wave32. Проверьте выбранный GPU и драйвер.".to_string()
             } else if no_eb && wave64_only {
                 "GPU/драйвер не поддерживает D3D12 Enhanced Barriers и аппаратный Wave32 (обновите драйвер или используйте GPU с SM 6.6 + Wave32 + Enhanced Barriers)".to_string()
             } else if no_eb {
@@ -383,6 +388,7 @@ pub fn save(p: &Paths, c: &Value) -> Res<Value> {
     fs::write(&t, c.to_string())
         .and_then(|_| fs::rename(t, f))
         .map_err(|e| e.to_string())?;
+    discovery::select(path);
     platform(p)
 }
 // An older updater overlays ZIPs, leaving obsolete .views files behind.
@@ -418,6 +424,7 @@ fn shader_pack(src: PathBuf, root: &std::path::Path) -> Res<PathBuf> {
 pub fn plan(p: &Paths) -> Res<Plan> {
     let v = platform(p)?;
     let a = derive(&v["hardware"], &v["config"])?;
+    check_mesh_files(&p.vodka_dir, &a)?;
     if !p.vodka_dir.join("shader-replace").is_dir() {
         return Err("В runtime отсутствует shader-replace".into());
     }
@@ -432,8 +439,18 @@ pub fn plan(p: &Paths) -> Res<Plan> {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("runtime · {e}"))?;
-    if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != env!("CARGO_PKG_VERSION") {
+    if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "1.0.8" {
         return Err("Версия runtime не совпадает с лаунчером. Распакуйте полный ZIP в новую папку.".into());
+    }
+    // The Studio runtime keeps its own 1.0.8 protocol version. Pin official bundles.
+    if let Some(expected) = option_env!("SP_RUNTIME_SHA256") {
+        use sha2::{Digest, Sha256};
+        let mut file = fs::File::open(p.vodka_dir.join("vodka.exe")).map_err(|e| e.to_string())?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+        if format!("{:x}", hash.finalize()) != expected {
+            return Err("Runtime mismatch. Extract the complete SandyPascal ZIP.".into());
+        }
     }
     Ok(Plan(a))
 }
@@ -446,14 +463,56 @@ pub fn cache(p: &Paths, plan: &Plan) -> PathBuf {
         text(&v["cpu"]),
         text(&v["mesh"])
     );
-    // Preserve the existing cache search order and v105 namespace.
-    for prefix in ["v103", "v104"] {
-        let prev = p.local_root.join("cache").join(format!("{prefix}-{suffix}"));
-        if prev.is_dir() {
-            return prev;
-        }
+    select_cache(&p.local_root, &suffix)
+}
+
+fn select_cache(root: &Path, suffix: &str) -> PathBuf {
+    let studio = |prefix: &str| root.join("cache").join(format!("{prefix}-{suffix}"));
+    let mut best = studio("v105");
+    let mut score = (false, 0u64, false);
+    for dir in [best.clone(), studio("v103"), studio("v104"),
+                root.with_file_name("Vodka-SandyPascal").join("cache")] {
+        if !dir.is_dir() { continue; }
+        let len = |file: &str| fs::metadata(dir.join("pipelines").join(file))
+            .ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
+        let psos = len("created-pipelines.bin");
+        let shaders = len("created-shaders.bin");
+        let complete = psos > 0 && shaders > 0 && dir.join("shaders").is_dir()
+            && dir.join("pipelines/blobs").is_dir();
+        // Index size is a cheap proxy for coverage. Never merge or delete caches.
+        let weight = (complete, psos.saturating_add(shaders), dir.join("shaders").is_dir());
+        if weight > score { best = dir; score = weight; }
     }
-    p.local_root.join("cache").join(format!("v105-{suffix}"))
+    best
+}
+
+#[test]
+fn upgrade_reuses_populated_cache_without_modifying_it() {
+    let tmp = std::env::temp_dir().join(format!("sp-cache-test-{}", std::process::id()));
+    fs::create_dir(&tmp).unwrap();
+    let root = tmp.join("SandyPascalEdition");
+    let old = tmp.join("Vodka-SandyPascal/cache");
+    let current = root.join("cache/v105-test");
+    assert_eq!(select_cache(&root,"test"), current);
+    let seed = |dir: &Path, size: usize| {
+        fs::create_dir_all(dir.join("pipelines/blobs")).unwrap();
+        fs::create_dir_all(dir.join("shaders")).unwrap();
+        for name in ["created-pipelines.bin","created-shaders.bin"] {
+            fs::write(dir.join("pipelines").join(name), vec![1u8;size]).unwrap();
+        }
+    };
+    for (prefix,n) in [("v103",1),("v104",2)] {
+        let dir=root.join(format!("cache/{prefix}-test"));
+        seed(&dir,n);
+        assert_eq!(select_cache(&root,"test"),dir);
+    }
+    seed(&old,10);
+    seed(&current,3);
+    assert_eq!(select_cache(&root,"test"),old);
+    seed(&current,20);
+    assert_eq!(select_cache(&root,"test"),current);
+    assert_eq!(fs::read(old.join("pipelines/created-shaders.bin")).unwrap(),vec![1u8;10]);
+    fs::remove_dir_all(tmp).unwrap();
 }
 fn sync_meshemu_shadows(vodka_dir: &Path, settings_ini: &Path, use_meshemu: bool) {
     let dir = vodka_dir.join("meshemu");
@@ -475,9 +534,25 @@ fn sync_meshemu_shadows(vodka_dir: &Path, settings_ini: &Path, use_meshemu: bool
     }
 }
 
+fn check_mesh_files(dir: &Path, plan: &Value) -> Res<bool> {
+    if text(&plan["mesh"]) != "emulated" { return Ok(false); }
+    for name in ["d3d12.dll", "meshemu/tools/meshemu-conv.exe", "meshemu/corner.txt"] {
+        if !dir.join(name).is_file() {
+            return Err(format!("Эмуляция Mesh требует runtime/{name}. Распакуйте весь ZIP в отдельную папку."));
+        }
+    }
+    Ok(true)
+}
+
+fn apply_audio_plan(cmd: &mut Command, a: &Value) {
+    cmd.env("LARP_XMA_WORKERS", a["xma_workers"].to_string())
+        .env("LARP_AUDIO_DEDICATED_CORE", if a["audio_dedicated_core"] == true { "1" } else { "0" });
+}
+
 pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
     let a = &plan.0;
-    let use_meshemu = text(&a["mesh"]) == "emulated" && p.vodka_dir.join("d3d12.dll").is_file();
+    let use_meshemu = check_mesh_files(&p.vodka_dir, a)?;
+    apply_audio_plan(cmd, a);
     sync_meshemu_shadows(&p.vodka_dir, &p.settings_ini, use_meshemu);
     cmd.env("LARP_SHADER_REPLACE", shader_pack(p.vodka_dir.join("shader-replace"), &p.local_root)?)
         .env("SP_CPU", text(&a["cpu"]))
@@ -575,26 +650,50 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             .env("LARP_PINGPONG_SCRATCH", "1")
             .env("LARP_ASYNC_COMPUTE", if a["async_compute"] == true { "1" } else { "0" })
             .env("LARP_AUDIO_LOCK", "1")
-            .env("LARP_AUDIO_MMCSS", "1")
+            .env("LARP_AUDIO_MMCSS", "0")
             .env("LARP_AUDIO_PRIORITY", "1")
             .env("LARP_AUDIO_BUFFER_MS", "500")
-            .env("LARP_XMA_WORKERS", a["xma_workers"].to_string())
+            .env("LARP_READY_PCM", "1")
             .env("LARP_XMA_HOLD_MS", "600")
-            .env("LARP_XMA_PRIORITY", "2")
+            .env("LARP_XMA_PRIORITY", "15")
             .env("LARP_XMA_REFILL", "1")
-            .env("LARP_AUDIO_DEDICATED_CORE", if a["audio_dedicated_core"] == true { "1" } else { "0" })
             .env("LARP_DSP_MODE", text(&a["dsp_mode"]))
             .env("LARP_DSP_PRIORITY", "15")
+            .env("LARP_USEM_SPIN", "128")
+            .env("LARP_TC_SPIN_US", "35")
+            .env("LARP_TC_TARGET_SPIN_US", "25")
+            .env("LARP_HOT_EVT_SPIN_US", "0")
+            .env("LARP_TRANSIENT_KEEP_ON_STREAM", "1")
             .env("LARP_DRIVER_CACHE_TRIM", if a["driver_cache_trim"] == true { "1" } else { "0" })
             .env("LARP_DISABLE_ECOQOS", "1")
             .env("LARP_HEAP_SCATTER", "0")
             .env("LARP_HEAP_GAP", "4096")
-            .env("LARP_ENTRY_BUSY_DIRECT", "1")
-            .env("LARP_DSTORAGE_CACHE_GB", a["disk"].to_string())
-            .env("LARP_RESOLUTION", text(&a["resolution"]));
+            .env("LARP_ENTRY_BUSY_DIRECT", "1");
+        if a["driver_cache_trim"] == true {
+            cmd.env("LARP_INFLATE_CACHE_MB", "96")
+                .env("LARP_PIPELINE_BLOBS_MEMORY_MB", "128");
+        }
+        if a["pascal"] == true {
+            cmd.env("LARP_SLAB_1070", "1");
+        }
+        let cache_gb = a["disk"].as_u64().unwrap_or(16).max(24);
+        cmd.env("LARP_DSTORAGE_CACHE_GB", cache_gb.to_string());
+        let ini_rows = ini::parse_settings_ini(&p.settings_ini);
+        let ini_has = |k: &str| {
+            ini_rows
+                .iter()
+                .any(|r| r.key == k && !r.value.eq_ignore_ascii_case("default"))
+        };
+        if !ini_has("resolution") {
+            cmd.env("LARP_RESOLUTION", text(&a["resolution"]));
+        }
         if p.vodka_dir.join("fsr").is_dir() {
-            cmd.env("LARP_UPSCALER", "fsr")
-                .env("LARP_UPSCALER_SCALE", scale_env(text(&a["scale"])));
+            if !ini_has("upscaler") {
+                cmd.env("LARP_UPSCALER", "fsr");
+            }
+            if !ini_has("upscaler_mode") {
+                cmd.env("LARP_UPSCALER_SCALE", scale_env(text(&a["scale"])));
+            }
         }
     }
     Ok(())
@@ -616,7 +715,9 @@ pub fn snapshot(p: &Paths) -> Value {
         v["game_running"] = json!(true);
         v
     } else {
-        json!({"game_running":false,"busy":!ids.is_empty()})
+        let session = json_file(p.local_root.join("session.json"));
+        let own = session.as_u64().is_some_and(|pid| ids.contains(&(pid as u32)));
+        json!({"game_running":false,"busy":!ids.is_empty(),"starting":own})
     }
 }
 pub fn close(p: &Paths) -> Res<Value> {
@@ -646,7 +747,7 @@ pub fn close(p: &Paths) -> Res<Value> {
 fn modes() {
     for cpu in [true, false] {
         for mesh in [true, false] {
-            let h = json!({"avx":true,"native":cpu,"gpus":[{"dx12":true,"wave":true,"sm":102,"mesh":mesh}]});
+            let h = json!({"avx":true,"native":cpu,"gpus":[{"dx12":true,"wave":true,"lanes":32,"max_lanes":32,"sm":102,"mesh":mesh}]});
             let mut c = json!({"mode":"auto","cpu":"auto","mesh":"auto","gpu":"auto"});
             let a = derive(&h, &c).unwrap();
             assert_eq!(a["cpu"] == "native", cpu);
@@ -662,7 +763,7 @@ fn modes() {
 
 #[test]
 fn rejects_unsupported_choices() {
-    let mut h = json!({"native":false,"avx":true,"gpus":[{"id":"a","dx12":true,"wave":true,"sm":102,"mesh":false,"vram":4096},{"id":"b","dx12":true,"wave":true,"sm":103,"mesh":true,"vram":8192}]});
+    let mut h = json!({"native":false,"avx":true,"gpus":[{"id":"a","dx12":true,"wave":true,"lanes":32,"max_lanes":32,"sm":102,"mesh":false,"vram":4096},{"id":"b","dx12":true,"wave":true,"lanes":32,"max_lanes":64,"sm":103,"mesh":true,"vram":8192}]});
     let mut c = json!({"mode":"auto","gpu":"auto","cpu":"auto","mesh":"auto"});
     assert_eq!(derive(&h, &c).unwrap()["gpu"]["id"], "b");
     c["gpu"] = json!("a");
@@ -677,6 +778,41 @@ fn rejects_unsupported_choices() {
 pub fn custom(p:&Paths)->bool{ config(p)["mode"]=="custom" }
 
 #[test]
+fn selected_gpu_errors_and_audio_settings_follow_the_actual_plan() {
+    let mut h = json!({"native":false,"avx":true,"ram":16384,"gpus":[
+        {"id":"amd","name":"Radeon RX 580 2048SP","dx12":false,"lanes":64},
+        {"id":"nvidia","name":"GTX 1070 Ti","vendor":4318,"dx12":true,"wave":true,"sm":104,"mesh":false,"lanes":32,"max_lanes":32,"vram":8059}
+    ]});
+    let mut c = json!({"gpu":"nvidia","cpu":"auto","mode":"custom","mesh":"auto"});
+    for (cores,threads,xma,dedicated) in [(4,4,"2","0"),(4,8,"3","0"),(6,12,"4","1"),(8,16,"4","1")] {
+        h["cores"]=json!(cores);
+        h["threads"]=json!(threads);
+        for mode in ["auto","custom"] {
+            c["mode"]=json!(mode);
+            let a=derive(&h,&c).unwrap();
+            let mut cmd=Command::new("unused");
+            apply_audio_plan(&mut cmd,&a);
+            let env: std::collections::HashMap<_,_> = cmd.get_envs().map(|(k,v)|
+                (k.to_str().unwrap().to_ascii_uppercase(),v.unwrap().to_str().unwrap())).collect();
+            assert_eq!(env["LARP_XMA_WORKERS"],xma);
+            assert_eq!(env["LARP_AUDIO_DEDICATED_CORE"],dedicated);
+        }
+    }
+    let mut incomplete=h["gpus"][1].clone();
+    incomplete["max_lanes"]=Value::Null;
+    assert!(!supported(&incomplete));
+    incomplete["max_lanes"]=json!(32);
+    incomplete["lanes"]=json!(0);
+    assert!(!supported(&incomplete));
+    h["gpus"][1]["sm"]=json!(101);
+    let error=derive(&h,&c).unwrap_err();
+    assert!(!error.contains("Polaris") && error.contains("6.6"));
+    let absent=std::env::temp_dir().join("sp-absent-mesh-fixture");
+    assert!(check_mesh_files(&absent,&json!({"mesh":"emulated"})).is_err());
+    assert_eq!(check_mesh_files(&absent,&json!({"mesh":"native"})).unwrap(), false);
+}
+
+#[test]
 fn profiles_by_vendor_and_capabilities() {
     let c = json!({"mode":"auto","gpu":"auto","cpu":"auto","mesh":"auto"});
     for (vendor, mesh, async_ok, pascal) in [
@@ -687,8 +823,8 @@ fn profiles_by_vendor_and_capabilities() {
         let mut h = json!({"avx":true,"native":false,"cores":4,"threads":4,"ram":16384,
             "storage":[{"free":40000},{"free":40000}],
             "gpus":[
-                {"id":"virt","name":"SudoMaker Virtual Display Adapter","vendor":0,"dx12":true,"sm":102,"wave":true,"mesh":true,"vram":0,"uma":false},
-                {"id":"real","name":"NVIDIA GeForce GTX 1060","vendor":vendor,"dx12":true,"sm":102,"wave":true,"mesh":mesh,"vram":6144,"uma":false}
+                {"id":"virt","name":"SudoMaker Virtual Display Adapter","vendor":0,"dx12":true,"sm":102,"wave":true,"lanes":32,"max_lanes":32,"mesh":true,"vram":0,"uma":false},
+                {"id":"real","name":"NVIDIA GeForce GTX 1060","vendor":vendor,"dx12":true,"sm":102,"wave":true,"lanes":32,"max_lanes":32,"mesh":mesh,"vram":6144,"uma":false}
             ]});
         let a = derive(&h,&c).unwrap();
         assert_eq!(a["gpu"]["id"], "real");
@@ -719,7 +855,7 @@ fn profiles_by_vendor_and_capabilities() {
     // must enable lazy startup, drawn-only preload, and cap startup workers to 2.
     let arc = json!({"avx":true,"native":true,"cores":6,"threads":12,"ram":16384,
         "storage":[{"free":80000},{"free":80000}],
-        "gpus":[{"id":"arc","name":"Intel(R) Arc(TM) A380 Graphics","vendor":0x8086,"dx12":true,"sm":102,"wave":true,"mesh":true,"vram":6144,"uma":false}]});
+        "gpus":[{"id":"arc","name":"Intel(R) Arc(TM) A380 Graphics","vendor":0x8086,"dx12":true,"sm":102,"wave":true,"lanes":32,"max_lanes":32,"mesh":true,"vram":6144,"uma":false}]});
     let arc_plan = derive(&arc, &c).unwrap();
     assert_eq!(arc_plan["arch"], "Alchemist");
     assert_eq!(arc_plan["arc_safe"], true);
@@ -739,7 +875,7 @@ fn profiles_by_vendor_and_capabilities() {
     // Ivy Bridge 4C/8T + RTX 5050 8 GB + 16 GB RAM (GitHub Issue #7):
     let ivy = json!({"avx":true,"native":false,"cores":4,"threads":8,"ram":16384,
         "storage":[{"free":80000},{"free":80000}],
-        "gpus":[{"id":"rtx5050","name":"NVIDIA GeForce RTX 5050","vendor":0x10de,"dx12":true,"sm":102,"wave":true,"mesh":true,"vram":8192,"uma":false}]});
+        "gpus":[{"id":"rtx5050","name":"NVIDIA GeForce RTX 5050","vendor":0x10de,"dx12":true,"sm":102,"wave":true,"lanes":32,"max_lanes":32,"mesh":true,"vram":8192,"uma":false}]});
     let ivy_plan = derive(&ivy, &c).unwrap();
     assert_eq!(ivy_plan["arch"], "Blackwell");
     assert_eq!(ivy_plan["mesh"], "native");
@@ -748,10 +884,10 @@ fn profiles_by_vendor_and_capabilities() {
     assert_eq!(ivy_plan["world"], 2);
     assert_eq!(ivy_plan["thin"], 4);
 
-    // AMD Polaris RX 570 4 GB on Linux/Proton (where Mesa RADV exposes Enhanced Barriers + Wave32):
+    // Synthetic Wave32 capability test. No physical Polaris or Proton validation.
     let rx570 = json!({"avx":true,"native":false,"cores":4,"threads":8,"ram":16384,
         "storage":[{"free":80000},{"free":80000}],
-        "gpus":[{"id":"rx570","name":"Radeon RX 570 Series","vendor":0x1002,"dx12":true,"sm":102,"wave":true,"mesh":false,"vram":4096,"uma":false}]});
+        "gpus":[{"id":"rx570","name":"Radeon RX 570 Series","vendor":0x1002,"dx12":true,"sm":102,"wave":true,"lanes":32,"max_lanes":32,"mesh":false,"vram":4096,"uma":false}]});
     let rx570_plan = derive(&rx570, &c).unwrap();
     assert_eq!(rx570_plan["arch"], "Polaris");
     assert_eq!(rx570_plan["mesh"], "emulated");
@@ -767,10 +903,10 @@ fn profiles_by_vendor_and_capabilities() {
     assert!(rx580_err.contains("Polaris") && rx580_err.contains("Enhanced Barriers"), "got: {rx580_err}");
 
     // 8C/16T Sandy Bridge Xeon + GTX 1070 Ti 8 GB + 16 GB RAM:
-    // Hybrid 38: keep in-world pipeline workers at 2, xma_workers=2, thin=7, heap_scatter=0.
+    // Keep two in-world pipeline workers, four XMA decoders and seven translation workers.
     let xeon = json!({"avx":true,"native":false,"cores":8,"threads":16,"ram":16384,
         "storage":[{"free":80000},{"free":80000}],
-        "gpus":[{"id":"gtx1070ti","name":"NVIDIA GeForce GTX 1070 Ti","vendor":0x10de,"dx12":true,"sm":102,"wave":true,"mesh":false,"vram":8192,"uma":false}]});
+        "gpus":[{"id":"gtx1070ti","name":"NVIDIA GeForce GTX 1070 Ti","vendor":0x10de,"dx12":true,"sm":102,"wave":true,"lanes":32,"max_lanes":32,"mesh":false,"vram":8192,"uma":false}]});
     let xeon_plan = derive(&xeon, &c).unwrap();
     assert_eq!(xeon_plan["world"], 2);
     assert_eq!(xeon_plan["xma_workers"], 4);
@@ -788,11 +924,11 @@ fn profiles_by_vendor_and_capabilities() {
     // 21:9 ultrawide monitors auto-select matching 21:9 resolution.
     let uw = json!({"avx":true,"native":false,"cores":8,"threads":16,"ram":16384,"width":3440,"height":1440,
         "storage":[{"free":80000},{"free":80000}],
-        "gpus":[{"id":"gtx1070ti","name":"NVIDIA GeForce GTX 1070 Ti","vendor":0x10de,"dx12":true,"sm":102,"wave":true,"mesh":false,"vram":8192,"uma":false}]});
+        "gpus":[{"id":"gtx1070ti","name":"NVIDIA GeForce GTX 1070 Ti","vendor":0x10de,"dx12":true,"sm":102,"wave":true,"lanes":32,"max_lanes":32,"mesh":false,"vram":8192,"uma":false}]});
     assert_eq!(derive(&uw, &c).unwrap()["resolution"], "3440x1440");
     let uw1080 = json!({"avx":true,"native":false,"cores":8,"threads":16,"ram":16384,"width":2560,"height":1080,
         "storage":[{"free":80000},{"free":80000}],
-        "gpus":[{"id":"gtx1070ti","name":"NVIDIA GeForce GTX 1070 Ti","vendor":0x10de,"dx12":true,"sm":102,"wave":true,"mesh":false,"vram":8192,"uma":false}]});
+        "gpus":[{"id":"gtx1070ti","name":"NVIDIA GeForce GTX 1070 Ti","vendor":0x10de,"dx12":true,"sm":102,"wave":true,"lanes":32,"max_lanes":32,"mesh":false,"vram":8192,"uma":false}]});
     assert_eq!(derive(&uw1080, &c).unwrap()["resolution"], "2560x1080");
 }
 

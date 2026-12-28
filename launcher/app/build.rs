@@ -9,8 +9,8 @@ fn main() {
     let defaults = file::default_text();
     std::fs::write(std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("f10.ini"),defaults).unwrap();
     println!("cargo:rerun-if-changed=../assets/icon.ico");
-    println!("cargo:rerun-if-changed=../assets/logo.jpg");
-    println!("cargo:rerun-if-changed=../assets/reference.png");
+    println!("cargo:rerun-if-changed=../assets/sunset-mark.png");
+    println!("cargo:rerun-if-changed=../assets/sunset.png");
     println!("cargo:rerun-if-changed=../ui/index.html");
     println!("cargo:rerun-if-changed=../ui/styles.css");
     println!("cargo:rerun-if-changed=../ui/app.js");

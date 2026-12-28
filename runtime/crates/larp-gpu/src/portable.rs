@@ -111,8 +111,10 @@ pub fn start() {
         let threads=std::thread::available_parallelism().map_or(1,usize::from) as f64;
         let tmp=path.with_extension(format!("{pid}.tmp"));
         let(mut last,mut base,mut shown,mut cpu)=(now(),0,0,usage().0);
+        let mut pdh_tick: u32 = 0;
+        let mut last_engine = String::from("null");
         loop {
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::sleep(Duration::from_secs(2));
             let t=now();let dt=(t-last) as f64;
             let n=FRAMES.load(Acquire);let o=OUTPUT.load(Relaxed);
             let mut spans:Vec<_>=(n.saturating_sub(512)+1..n).filter_map(|i|{
@@ -123,18 +125,23 @@ pub fn start() {
             let p=WORK.load(Relaxed);let (done,total)=(p>>32,p&0xffff_ffff);
             let m=MENU.load(Relaxed);let tick=TICK.load(Relaxed);
             let flag=MISSION.load(Relaxed);
-            let active=flag>0 && t.saturating_sub(flag>>1)<2_000_000;
+            let active=flag>0 && t.saturating_sub(flag>>1)<3_000_000;
             let mission=if !active{"null"}else if flag&1==1{"true"}else{"false"};
-            let stage=match if t.saturating_sub(m>>8)<2_000_000 {m&255}else{0}{
+            let stage=match if t.saturating_sub(m>>8)<3_000_000 {m&255}else{0}{
                 1=>"Меню",2=>"Карта",3=>"Пауза",4=>"Нет игрока",5=>"Магазин",6=>"Диалог",
                 _ if done<total && tick==0=>"Компиляция PSO",
                 _ if active && flag&1==1=>"Миссия",
-                _ if tick!=0 && t.saturating_sub(tick)<2_000_000=>"В игре",
+                _ if tick!=0 && t.saturating_sub(tick)<3_000_000=>"В игре",
                 _ if n==0=>"Запуск",_=>"Активно"
             };
             let (used,ram)=usage();
             let cpu_pct=(100.0*used.saturating_sub(cpu) as f64/dt/threads).min(100.0);
-            let engine=num(engines.as_ref().and_then(GpuUsage::read));let gpu=num(Some(f64::from_bits(BUSY.swap(u64::MAX,Relaxed))));
+            if pdh_tick.is_multiple_of(4) {
+                last_engine = num(engines.as_ref().and_then(GpuUsage::read));
+            }
+            pdh_tick = pdh_tick.wrapping_add(1);
+            let engine = last_engine.as_str();
+            let gpu=num(Some(f64::from_bits(BUSY.swap(u64::MAX,Relaxed))));
             let vram=num(crate::host::host().and_then(|h|h.video_memory()).map(|m|(m[1]>>20)as f64));
             let fps=num((n>base).then(||(n-base)as f64*1e6/dt));
             let display=num((o>shown).then(||(o-shown)as f64*1e6/dt));

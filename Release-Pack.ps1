@@ -9,8 +9,8 @@
   via streaming Windows Schannel curl.exe --http1.1 with starter-asset cleanup.
 #>
 param(
-    [string]$Version = "1.0.7",
-    [string]$Tag = "v1.0.7",
+    [string]$Version = "1.0.9",
+    [string]$Tag = "v$Version",
     [string]$Dependencies = "d:\Games\GTA.6.Recomp-InsaneRamZes\.vodka-sandypascal\dist\v0.5.5-sandypascal",
     [string]$ViceHookDll = "d:\Games\GTA.6.Recomp-InsaneRamZes\Release-1.0.6\SandyPascal\runtime\mods\ViceHook.dll",
     [string]$FixNvScript = "d:\Games\GTA.6.Recomp-InsaneRamZes\Fix-Nvidia-Shader-Heap-Admin.cmd",

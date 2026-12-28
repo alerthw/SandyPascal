@@ -505,21 +505,17 @@ impl AudioCores {
     }
 }
 
-/// Computes `(audio_mask, worker_mask)` by reserving the top 2 logical processors
-/// (1 physical core + SMT sibling) when `proc_mask` has at least 8 logical threads.
-fn select_dedicated_masks(proc_mask: usize) -> Option<(usize, usize)> {
-    if proc_mask.count_ones() < 8 {
+/// Reserve a complete fast SMT core, never two arbitrary logical processors.
+/// Unknown or restricted topology leaves scheduling to Windows.
+fn select_dedicated_masks(proc_mask: usize, cores: &[(u8, u64)]) -> Option<(usize, usize)> {
+    if proc_mask.count_ones() < 12 || cores.iter().filter(|(_, m)| *m & proc_mask as u64 != 0).count() < 6 {
         return None;
     }
-    let mut rem = proc_mask;
-    let mut audio_mask = 0usize;
-    for _ in 0..2 {
-        let bit = 1usize << (usize::BITS - 1 - rem.leading_zeros());
-        audio_mask |= bit;
-        rem &= !bit;
-    }
-    let worker_mask = proc_mask & !audio_mask;
-    (audio_mask != 0 && worker_mask != 0).then_some((audio_mask, worker_mask))
+    let fastest = fastest_mask(cores)?;
+    let audio = cores.iter().map(|&(_, m)| m as usize).filter(|&m| {
+        m.count_ones() == 2 && m & proc_mask == m && m & fastest as usize == m
+    }).max()?;
+    Some((audio, proc_mask & !audio))
 }
 
 fn combine_worker_mask(bound: Option<usize>, dedicated_worker: Option<usize>) -> Option<usize> {
@@ -534,11 +530,7 @@ fn combine_worker_mask(bound: Option<usize>, dedicated_worker: Option<usize>) ->
     }
 }
 
-/// Opt-in (`LARP_AUDIO_DEDICATED_CORE=1`): reserves the top 2 logical processors
-/// (1 physical core + its SMT sibling on Intel/AMD CPUs with >= 8 logical threads)
-/// exclusively for the real audio mixer thread(s) identified via DSP/XMA calls,
-/// while all non-audio title threads (`title-main`, render, job workers) and
-/// layer threads (`thin`, `submit-ahead`, XMA/APU workers) stay on `worker_mask`.
+/// Reserve one verified SMT pair when the profile requests it.
 fn dedicated_core_masks() -> Option<(usize, usize)> {
     static MASKS: OnceLock<Option<(usize, usize)>> = OnceLock::new();
     *MASKS.get_or_init(|| {
@@ -562,7 +554,7 @@ fn dedicated_core_masks() -> Option<(usize, usize)> {
         if !ok {
             return None;
         }
-        let (audio_mask, worker_mask) = select_dedicated_masks(proc_mask)?;
+        let (audio_mask, worker_mask) = select_dedicated_masks(proc_mask, &classed_cores().ok()?)?;
         tracing::info!(
             audio_mask = format_args!("{audio_mask:#x}"),
             worker_mask = format_args!("{worker_mask:#x}"),
@@ -623,19 +615,15 @@ fn mark_audio_mixer_thread_slow(source: &'static str) {
     AUDIO_MIXER_THREAD.set(true);
     AUDIO_MIXER_PINNED.set(true);
     let eco_qos_disabled = disable_thread_power_throttling(thread);
-    // v1.0.8 bulletproof audio: register Windows MMCSS "Pro Audio" ONLY on the
-    // real title mixer (and lightweight DSP workers), lifting them to true RT
-    // priority above GPU drivers/OS jitter even at 1 FPS. Must run BEFORE
-    // SetThreadAffinityMask because MMCSS resets thread affinity to process mask.
-    let mmcss_on = !std::env::var("LARP_AUDIO_MMCSS")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-    let mmcss = if mmcss_on {
+    if audio_mmcss() {
         ensure_title_audio(priority, register_pro_audio);
-        true
-    } else {
-        false
-    };
+    }
+    let mmcss = TITLE_AUDIO.with(|slot| {
+        let guard = slot.take();
+        let registered = guard.is_some();
+        slot.set(guard);
+        registered
+    });
     if let Some(audio_mask) = dedicated_audio_core_mask() {
         // SAFETY: pseudo-handle and validated subset of process affinity mask.
         let prev = unsafe { SetThreadAffinityMask(thread, audio_mask) };
@@ -722,17 +710,13 @@ fn register_pro_audio() -> Option<ProAudio> {
     None
 }
 
-// v1.0.8 bulletproof audio: enable Windows MMCSS "Pro Audio" by default ONLY for
-// lightweight RT audio threads (`DSP` and real title mixer — NOT heavy `XMA`
-// decoders, which stay on `THREAD_PRIORITY_HIGHEST` without MMCSS throttling).
-// Set `LARP_AUDIO_MMCSS=0` to opt out.
+// Opt-in (`LARP_AUDIO_MMCSS=1`, default OFF): Windows MMCSS "Pro Audio" has a
+// SystemResponsiveness throttle that demotes busy threads to Priority 1 for
+// 20-60 ms (seen in logs as 49-63 ms DSP queue_us spikes). Keep default OFF so
+// raw TIME_CRITICAL + EcoQoS-off delivers deterministic <50 us scheduling.
 pub(crate) fn audio_mmcss() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_AUDIO_MMCSS")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
+    *ON.get_or_init(|| priority_opt_in(std::env::var("LARP_AUDIO_MMCSS").ok().as_deref()))
 }
 
 /// Keep the returned guard for the whole worker loop. XMA can opt out of
@@ -742,23 +726,13 @@ pub(crate) fn audio_thread(priority: Option<i32>, role: &'static str, mmcss: boo
     console_float_mode();
     let thread = current_thread();
     let policy = AudioCores::get();
-    // v1.0.8 bulletproof audio island:
-    // - Lightweight `DSP` workers (~4-6% CPU, strict 5.33 ms deadline) share the
-    //   dedicated physical audio core (`0xc000`) with the title's audio mixer on
-    //   >=6C/12T CPUs so heavy render/list/RAGE/compiler threads on cores 0..6 can
-    //   NEVER stall DSP wakeups (`queue_us` drops from 20.6 ms -> <0.05 ms).
-    // - Heavy `XMA` decoders run on the general worker pool (`bind_audio`) at
-    //   `HIGHEST` (priority 2) without MMCSS so they never preempt `TIME_CRITICAL`
-    //   DSP or mixer threads.
-    let use_dedicated_core = role == "DSP";
+    // Lightweight `DSP` (~2-4% CPU, 24 us/job) runs UNPINNED at TIME_CRITICAL so
+    // Windows schedules it immediately on any free core without fighting the two
+    // title audio mixer threads pinned on `0xc000` or getting trapped behind busy
+    // render/thin threads on `0x3fff`. Heavy `XMA`/`apu` workers stay on `bind_audio`.
     let apply_affinity = || -> Option<usize> {
-        if use_dedicated_core
-            && let Some(audio_mask) = dedicated_audio_core_mask()
-        {
-            // SAFETY: pseudo-handle and validated subset of process affinity mask.
-            if unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(thread, audio_mask) } != 0 {
-                return Some(audio_mask);
-            }
+        if role == "DSP" {
+            return None;
         }
         bind_audio(thread, policy)
     };
@@ -1410,14 +1384,13 @@ pub(crate) mod tests {
             u32::from(super::TITLE_ATTEMPTED.get())
         }
 
-        // Each process reads the MMCSS setting once (default ON since v1.0.8,
-        // opt-out via LARP_AUDIO_MMCSS=0). Exercise all settings without
-        // changing the environment under other tests.
+        // Each process reads the opt-in once (default OFF; LARP_AUDIO_MMCSS=1 opts in).
+        // Exercise all settings without changing the environment under other tests.
         let Ok(expected) = std::env::var("VODKA_TEST_AUDIO_MMCSS") else {
             for value in [None, Some("0"), Some("1")] {
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap());
                 child.args(["--exact", std::thread::current().name().unwrap()])
-                    .env("VODKA_TEST_AUDIO_MMCSS", value.unwrap_or("1"))
+                    .env("VODKA_TEST_AUDIO_MMCSS", value.unwrap_or("0"))
                     .env_remove("LARP_AUDIO_MMCSS");
                 if let Some(value) = value {
                     child.env("LARP_AUDIO_MMCSS", value);
@@ -1617,11 +1590,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn dedicated_audio_masks_reserve_top_physical_core_for_8plus_threads() {
+    fn dedicated_audio_masks_require_verified_fast_siblings() {
         use super::{combine_worker_mask, select_dedicated_masks};
-        assert_eq!(select_dedicated_masks(0x003F), None); // 6T < 8T: disabled
-        assert_eq!(select_dedicated_masks(0x00FF), Some((0x00C0, 0x003F))); // 8T -> top 2
-        assert_eq!(select_dedicated_masks(0xFFFF), Some((0xC000, 0x3FFF))); // 16T Xeon -> CPUs 14-15 vs 0-13
+        let smt: Vec<_> = (0..8).map(|n| (0, 3u64 << (2*n))).collect();
+        assert_eq!(select_dedicated_masks(0xff, &smt), None);
+        assert_eq!(select_dedicated_masks(0xffff, &smt), Some((0xc000, 0x3fff)));
+        assert_eq!(select_dedicated_masks(0xffff, &[]), None);
+        let split: Vec<_> = (0..8).map(|n| (1, 0x101u64 << n)).collect();
+        assert_eq!(select_dedicated_masks(0xffff, &split), Some((0x8080, 0x7f7f)));
+        assert_eq!(select_dedicated_masks(0x7fff, &split), Some((0x4040, 0x3fbf)));
+        let hybrid: Vec<_> = (0..6).map(|n| (1, 3u64 << (2*n)))
+            .chain((12..16).map(|n| (0, 1u64 << n))).collect();
+        assert_eq!(select_dedicated_masks(0xffff, &hybrid), Some((0x0c00, 0xf3ff)));
+        let single: Vec<_> = (0..16).map(|n| (0, 1u64 << n)).collect();
+        assert_eq!(select_dedicated_masks(0xffff, &single), None);
         assert_eq!(combine_worker_mask(None, Some(0x3FFF)), Some(0x3FFF));
         assert_eq!(combine_worker_mask(Some(0x0FFF), Some(0x3FFF)), Some(0x0FFF));
         assert_eq!(combine_worker_mask(Some(0xC000), Some(0x3FFF)), Some(0xC000)); // never collapses to 0

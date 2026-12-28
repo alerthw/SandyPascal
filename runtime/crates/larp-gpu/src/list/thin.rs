@@ -541,7 +541,7 @@ impl Front {
 static WORDS: Mutex<Pool> = Mutex::new(Pool::new());
 
 /// The most bytes of streams [`WORDS`] keeps: a stream is usually made with
-/// `chunk() + 256` words (10 KiB at CHUNK=1024), so 1,024 of them are 10 MiB.
+/// `chunk() + 256` words (18 KiB at CHUNK=2048), so 910 fit the byte limit.
 const POOL_BYTES: usize = 16 << 20;
 
 /// Streams kept to use again, at most 1,024 and [`POOL_BYTES`].
@@ -3286,16 +3286,19 @@ mod pool_tests {
     }
 
     #[test]
-    fn streams_of_the_usual_size_are_kept_as_before() {
-        let mut pool = Pool::new();
-        for _ in 0..2000 {
-            pool.keep(Vec::with_capacity(chunk() + 256));
+    fn streams_respect_both_count_and_byte_limits() {
+        // Small buffers hit the count limit. The default hits the byte limit.
+        for (words, expected) in [(128, 1024), (1024, 1024), (2048, 910), (8192, 248)] {
+            let mut pool = Pool::new();
+            for _ in 0..expected + 1 {
+                pool.keep(Vec::with_capacity(words + 256));
+            }
+            assert_eq!(pool.streams.len(), expected, "chunk={words}");
+            assert_eq!(pool.bytes, expected * (words + 256) * size_of::<u64>());
+            assert!(pool.bytes <= POOL_BYTES);
+            while pool.take().is_some() {}
+            assert_eq!(pool.bytes, 0);
         }
-        // The count, not the bytes, is what stops them (5 MiB < 8 MiB).
-        assert_eq!(pool.streams.len(), 1024);
-        assert!(pool.bytes <= POOL_BYTES);
-        while pool.take().is_some() {}
-        assert_eq!(pool.bytes, 0);
     }
 }
 

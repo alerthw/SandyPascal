@@ -8,7 +8,8 @@
 //! from the previous version), flushed to disk, and one directory rename
 //! commits it (`v<N>`); the highest committed version is the container.
 //! A crash leaves the old version or the new one, never a mix; leftovers
-//! are removed on sight. Deleting a container renames it away first.
+//! are removed once a counted version is readable. Deleting a container
+//! renames it away first.
 //!
 //! Names are exact: a version's `manifest` holds the container's name, its
 //! display name and the blob names (blob `i` is the file `i`), so case,
@@ -191,11 +192,16 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     committed.sort_unstable_by(|a, b| b.cmp(a));
     for (i, number) in committed.iter().enumerate() {
         let path = dir.join(format!("v{number}"));
-        let Some(layout::Manifest { name, display, blobs, blob_sizes }) = layout::complete_manifest(&path)? else {
+        let Some(layout::Manifest { name, display, blobs, blob_sizes, counted }) = layout::complete_manifest(&path)? else {
             continue;
         };
-        for old in &committed[i + 1..] {
-            let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+        // Without a count, losing both the last files and their names looks
+        // like an intentional deletion. Read it, but keep the older versions
+        // until a counted commit establishes a new cleanup point.
+        if counted {
+            for old in &committed[i + 1..] {
+                let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+            }
         }
         return Ok(Some(Version { dir: path, highest, name, display, blobs, blob_sizes }));
     }
@@ -594,6 +600,100 @@ mod legacy_tests {
 
     fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         summaries(root).into_iter().map(|v| (v.name, v.dir.parent().unwrap().to_owned())).collect()
+    }
+
+    #[test]
+    fn a_torn_uncounted_manifest_cannot_prune_the_last_save_or_seed_the_next_update() {
+        for kept in 0..2 {
+            let fixture = Fixture::new();
+            let dir = container_dir(&fixture.0, "slot");
+            let old = [
+                ("meta", Source::Data(b"old")),
+                ("story", Source::Data(b"progress")),
+            ];
+            let new = [
+                ("meta", Source::Data(b"new")),
+                ("story", Source::Data(b"partial")),
+            ];
+            commit(&dir, 1, "slot", "", &old).unwrap();
+            commit(&dir, 2, "slot", "", &new).unwrap();
+            // Both versions predate the count. The newer manifest ends cleanly
+            // after the display name or the first blob name, with both files intact.
+            fs::remove_file(dir.join("v1/blobs")).unwrap();
+            fs::remove_file(dir.join("v2/blobs")).unwrap();
+            let names = ["meta", "story"];
+            fs::write(
+                dir.join("v2/manifest"),
+                manifest("slot", "", &names[..kept]),
+            )
+            .unwrap();
+
+            let c = Container {
+                dir: dir.clone(),
+                name: "slot".into(),
+            };
+            let recovered = read(&c, None).unwrap();
+            assert!(dir.join("v1").is_dir(), "pruned v1 with {kept} names left");
+            assert_eq!(
+                recovered,
+                [
+                    ("meta".into(), b"old".to_vec()),
+                    ("story".into(), b"progress".to_vec())
+                ]
+            );
+            assert_eq!(used_bytes(&fixture.0), 11);
+
+            let update = Update {
+                dir: dir.clone(),
+                name: "slot".into(),
+                display: None,
+                changes: vec![("meta".into(), Some(b"next".to_vec()))],
+            };
+            assert_eq!(update.submit(), S_OK);
+            assert!(dir.join("v3/manifest").is_file());
+            assert_eq!(read(&c, None).unwrap()[1].1, b"progress");
+        }
+    }
+
+    #[test]
+    fn an_uncounted_prefix_is_readable_but_cannot_prune_an_older_version() {
+        for kept in 0..2 {
+            let fixture = Fixture::new();
+            let dir = container_dir(&fixture.0, "slot");
+            let old = [("meta", Source::Data(b"old")), ("story", Source::Data(b"progress"))];
+            let new = [("meta", Source::Data(b"new")), ("story", Source::Data(b"partial"))];
+            commit(&dir, 1, "slot", "", &old).unwrap();
+            commit(&dir, 2, "slot", "", &new).unwrap();
+            fs::remove_file(dir.join("v2/blobs")).unwrap();
+            for i in kept..new.len() {
+                fs::remove_file(dir.join("v2").join(i.to_string())).unwrap();
+            }
+            // Indistinguishable from intentionally deleting the last blob(s).
+            let names = ["meta", "story"];
+            fs::write(dir.join("v2/manifest"), manifest("slot", "", &names[..kept])).unwrap();
+            let current = current(&dir).unwrap().unwrap();
+            assert_eq!(current.dir, dir.join("v2"));
+            assert_eq!(current.blobs, names[..kept]);
+            assert_eq!(used_bytes(&fixture.0), kept as u64 * 3);
+            assert_eq!(fs::read(dir.join("v1/1")).unwrap(), b"progress");
+
+            // A subsequent counted commit can clean up normally.
+            commit(&dir, 3, "slot", "", &new).unwrap();
+            assert_eq!(used_bytes(&fixture.0), 10);
+            assert!(!dir.join("v1").exists());
+            assert!(!dir.join("v2").exists());
+        }
+    }
+
+    #[test]
+    fn an_uncounted_version_with_a_gap_before_a_surviving_blob_is_torn() {
+        let fixture = Fixture::new();
+        let dir = container_dir(&fixture.0, "slot");
+        commit(&dir, 1, "slot", "", &[("story", Source::Data(b"progress"))]).unwrap();
+        commit(&dir, 2, "slot", "", &[]).unwrap();
+        fs::remove_file(dir.join("v2/blobs")).unwrap();
+        fs::write(dir.join("v2/1"), b"orphan").unwrap();
+        assert_eq!(current(&dir).unwrap().unwrap().dir, dir.join("v1"));
     }
 
     #[test]

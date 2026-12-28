@@ -1079,15 +1079,16 @@ impl Xma {
     fn pump_partition(&self, busy: &mut Vec<u32>, worker: usize, workers: usize) -> u32 {
         let start = Instant::now();
         busy.clear();
+        // Filter ownership before walking bits. Keep the same ordering and the
+        // same index % workers routing that unpark_decoder_slot uses.
         let workers = workers.max(1);
+        let masks = &XMA_PARTITIONS[workers - 1][worker];
         for (i, mask) in self.active_mask.iter().enumerate() {
-            let mut word = mask.load(Ordering::Acquire);
+            // Only three workers have a non-constant phase (64 % 3 == 1).
+            let phase = if workers == 3 { i % 3 } else { 0 };
+            let mut word = mask.load(Ordering::Acquire) & masks[phase];
             while word != 0 {
-                let bit = word.trailing_zeros();
-                let index = i as u32 * 64 + bit;
-                if index as usize % workers == worker {
-                    busy.push(index);
-                }
+                busy.push(i as u32 * 64 + word.trailing_zeros());
                 word &= word - 1;
             }
         }
@@ -1631,6 +1632,34 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
 
 const MAX_XMA_WORKERS: usize = 4;
 
+// [worker count - 1][worker][word phase]. Built at compile time.
+const XMA_PARTITIONS: [[[u64; 3]; MAX_XMA_WORKERS]; MAX_XMA_WORKERS] = {
+    let mut table = [[[0u64; 3]; MAX_XMA_WORKERS]; MAX_XMA_WORKERS];
+    let mut n = 1;
+    while n <= MAX_XMA_WORKERS {
+        let mut i = 0;
+        while i < 192 {
+            table[n-1][i % n][i / 64] |= 1u64 << (i % 64);
+            i += 1;
+        }
+        n += 1;
+    }
+    table
+};
+
+#[test]
+fn decoder_masks_match_every_wake_owner_and_never_duplicate_a_slot() {
+    for n in 1..=MAX_XMA_WORKERS {
+        for idx in 0..4096 {
+            let phase = if n == 3 { (idx/64) % 3 } else { 0 };
+            for w in 0..n {
+                let owns = XMA_PARTITIONS[n-1][w][phase] & (1u64 << (idx%64)) != 0;
+                assert_eq!(owns, idx % n == w);
+            }
+        }
+    }
+}
+
 fn xma_worker_count() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
@@ -1647,13 +1676,13 @@ fn xma_worker_count() -> usize {
 }
 
 fn xma_worker_priority() -> i32 {
-    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_TIME_CRITICAL;
     static PRIO: OnceLock<i32> = OnceLock::new();
     *PRIO.get_or_init(|| {
         std::env::var("LARP_XMA_PRIORITY")
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(THREAD_PRIORITY_HIGHEST, |v| v.clamp(-2, 15))
+            .map_or(THREAD_PRIORITY_TIME_CRITICAL, |v| v.clamp(-2, 15))
     })
 }
 

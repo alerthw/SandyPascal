@@ -6,6 +6,7 @@ mod portable;
 mod discovery;
 mod language;
 mod updater;
+mod saves;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -36,8 +37,8 @@ const DETACHED_PROCESS: u32 = 0x0000_0008;
 const HTML_INDEX: &[u8] = include_bytes!("../../ui/index.html");
 const CSS_STYLES: &[u8] = include_bytes!("../../ui/styles.css");
 const JS_APP: &[u8] = include_bytes!("../../ui/app.js");
-const IMG_LOGO: &[u8] = include_bytes!("../../assets/logo.jpg");
-const IMG_BACKDROP: &[u8] = include_bytes!("../../assets/reference.png");
+const IMG_LOGO: &[u8] = include_bytes!("../../assets/sunset-mark.png");
+const IMG_BACKDROP: &[u8] = include_bytes!("../../assets/sunset.png");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -73,12 +74,12 @@ impl Default for EngineConfig {
             submit_ahead: true,
             defer_lists: true,
             thin_submit_ahead: true,
-            heap_scatter: true,
+            heap_scatter: false,
             smart_barriers: true,
             pingpong_scratch: true,
             audio_lock: true,
-            audio_buffer_ms: 300,
-            xma_hold_ms: 350,
+            audio_buffer_ms: 500,
+            xma_hold_ms: 600,
             dsp_mode: "async".to_owned(),
             title_priority_max: 0,
             disable_ecoqos: true,
@@ -105,6 +106,17 @@ struct Paths {
 }
 
 impl Paths {
+    fn active(&self,refresh:bool)->Self {
+        let save=if refresh {saves::refresh(&self.local_root)} else {saves::read(&self.local_root)};
+        let title=saves::data(&self.local_root,&save).join("7952987A");
+        let mut p=self.clone();
+        p.settings_ini=title.join("settings.ini");
+        p.bindings_ini=title.join("bindings-gtav.ini");
+        p
+    }
+    fn data_dir(&self)->PathBuf{
+        self.settings_ini.parent().unwrap().parent().unwrap().to_owned()
+    }
     fn detect() -> Self {
         let exe_dir = std::env::current_exe()
             .ok()
@@ -172,6 +184,9 @@ fn find_pids(exe_name: &str) -> Vec<u32> {
 
 fn read_snapshot(paths:&Paths)->Value {
     let mut v=portable::snapshot(paths);
+    if v["game_running"] != true {
+        v["save"]=saves::read(&paths.local_root);
+    }
     v["runtime_present"]=json!(paths.vodka_dir.join("vodka.exe").is_file()&&paths.vodka_dir.join("D3D12/D3D12Core.dll").is_file()&&paths.vodka_dir.join("shader-replace").is_dir());
     let dir=portable::game(paths);
     v["game_present"]=json!(dir.join(discovery::EXE).is_file());
@@ -216,7 +231,10 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
         return Err(format!("Не найден образ игры: {}", title_exe.display()));
     }
     let cache_dir = portable::cache(paths,&plan);
-    let data_dir = paths.local_root.join("data");
+    let data_dir=paths.data_dir();
+    saves::backup(&paths.local_root,&data_dir).map_err(|e|format!("Не удалось создать копию сохранений. {e}"))?;
+    if !find_pids("vodka.exe").is_empty(){return Err("Игра уже запущена.".into())}
+    portable::init(paths);
     let logs_dir = paths.local_root.join("logs");
     for d in [&cache_dir, &data_dir, &logs_dir] {
         fs::create_dir_all(d).map_err(|e| format!("Cannot create {}: {e}", d.display()))?;
@@ -224,16 +242,13 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
 
     let eng = load_engine(paths);
 
-    // Clean up any orphaned meshemu-conv helper left by a crashed run so
-    // it cannot hold an inherited write handle on latest.log.
-    if !find_pids("meshemu-conv.exe").is_empty() {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/IM", "meshemu-conv.exe"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+    // Preserve one prior run, including crashes. Never kill helpers by image name.
+    if paths.latest_log.is_file() {
+        let previous = paths.latest_log.with_file_name("previous.log");
+        fs::rename(&paths.latest_log, previous)
+            .map_err(|e| format!("Не удалось сохранить предыдущий лог. Проверьте, завершился ли предыдущий запуск. {e}"))?;
     }
-
-    let log_file = File::create(&paths.latest_log)
+    let log_file = File::create_new(&paths.latest_log)
         .map_err(|e| format!("Не удалось создать latest.log: {e}"))?;
     let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
 
@@ -259,7 +274,6 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
         .env("LARP_AUDIO_LOCK", b(eng.audio_lock))
         .env("LARP_AUDIO_PRIORITY", "1")
         .env("LARP_AUDIO_BUFFER_MS", eng.audio_buffer_ms.to_string())
-        .env("LARP_XMA_WORKERS", "4")
         .env("LARP_XMA_HOLD_MS", eng.xma_hold_ms.to_string())
         .env("LARP_XMA_REFILL", "1")
         .env("LARP_DSP_MODE", &eng.dsp_mode)
@@ -288,7 +302,7 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
     cmd.env("LARP_SKIP_UNBUILT_RT", "0")
         .env("LARP_SKIP_RT_SHADOW_PREP", "0")
         .env("LARP_SKIP_DEAD_RT", "0")
-        .env("LARP_HEAP_GAP", "8192")
+        .env("LARP_HEAP_GAP", "4096")
         .env("LARP_ENTRY_BUSY_DIRECT", "1");
     portable::configure(&mut cmd,paths,&plan)?;
     let child=cmd.spawn().map_err(|e| format!("Ошибка запуска vodka.exe: {e}"))?;
@@ -306,7 +320,7 @@ fn run_check(paths: &Paths) -> Result<Value, String> {
         .current_dir(&paths.vodka_dir)
         .env("LARP_GAME_DIR", &dir)
         .env("LARP_CACHE_DIR", portable::cache(paths,&plan))
-        .env("LARP_DATA_DIR", paths.local_root.join("data"))
+        .env("LARP_DATA_DIR", paths.data_dir())
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| e.to_string())?;
@@ -320,9 +334,10 @@ fn run_check(paths: &Paths) -> Result<Value, String> {
 
 fn open_target(paths: &Paths, target: &str) -> Result<(), String> {
     let arg = match target {
+        "discord" => "https://discord.gg/47FNPnnfDa".to_owned(),
         "logs" => paths.local_root.join("logs").to_string_lossy().into_owned(),
-        "saves" => paths.local_root.join("data").join("7952987A").join("saves").to_string_lossy().into_owned(),
-        "data" => paths.local_root.join("data").join("7952987A").to_string_lossy().into_owned(),
+        "saves" => paths.data_dir().join("7952987A").join("saves").to_string_lossy().into_owned(),
+        "data" => paths.data_dir().join("7952987A").to_string_lossy().into_owned(),
         "game" => portable::game(paths).to_string_lossy().into_owned(),
         _ => return Err("Неизвестная цель".into()),
     };
@@ -337,6 +352,8 @@ fn open_target(paths: &Paths, target: &str) -> Result<(), String> {
 #[derive(Debug)]
 enum UserEvent {
     Ipc(String),
+    Reveal,
+    UpdateDone(u64, &'static str, Result<Value, String>),
 }
 
 fn handle_api(
@@ -346,6 +363,11 @@ fn handle_api(
     window: &tao::window::Window,
     control_flow: &mut ControlFlow,
 ) -> Result<Value, String> {
+    let selected;
+    let paths = if matches!(cmd,"get_bootstrap"|"save_f10"|"save_binding"|"open_path"|"run_check"|"launch_game") {
+        selected=paths.active(matches!(cmd,"get_bootstrap"|"run_check"|"launch_game"|"open_path"));
+        &selected
+    } else {paths};
     match cmd {
         "language" => language::save(paths,payload),
         "pick_game" => {
@@ -364,7 +386,7 @@ fn handle_api(
             if !file.file_name().is_some_and(|n|n.eq_ignore_ascii_case(discovery::EXE)){return Err("Выберите game_scarlett_master.exe".into())}
             Ok(json!(file.parent()))
         },
-        "search_game" => {discovery::start();Ok(discovery::status())},
+        "search_game" => {portable::discover(paths,true);Ok(discovery::status())},
         "platform" => portable::platform(paths),
         "profile" => portable::save(paths,payload),
         "window_max" => {window.set_maximized(!window.is_maximized());Ok(json!(true))}
@@ -388,6 +410,7 @@ fn handle_api(
             let status = read_snapshot(paths);
             Ok(json!({
                 "version": updater::CURRENT_VERSION,
+                "update_error": fs::read_to_string(paths.local_root.join("update/last-error.txt")).unwrap_or_default(),
                 "f10": f10,
                 "bindings": bindings,
                 "engine": engine,
@@ -401,14 +424,7 @@ fn handle_api(
                 }
             }))
         }
-        "check_update" => updater::check_latest(),
-        "install_update" => {
-            let res = updater::install_latest(paths)?;
-            if res["restart"] == true {
-                *control_flow = ControlFlow::Exit;
-            }
-            Ok(res)
-        }
+        "open_discord" => open_target(paths,"discord").map(|_|json!(true)),
         "open_release" => {
             let url = payload.get("url").and_then(|v| v.as_str());
             updater::open_release(url)
@@ -445,7 +461,10 @@ fn handle_api(
                 serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
             let _ = fs::create_dir_all(&paths.local_root);
             let json_str = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-            fs::write(&paths.engine_cfg, json_str).map_err(|e| e.to_string())?;
+            let pending = paths.engine_cfg.with_extension("json.tmp");
+            fs::write(&pending, json_str)
+                .and_then(|_| fs::rename(&pending, &paths.engine_cfg))
+                .map_err(|e| e.to_string())?;
             Ok(json!({ "ok": true }))
         }
         "launch_game" => launch_game(paths),
@@ -483,10 +502,32 @@ fn apply_win11_obsidian_frame(window: &tao::window::Window) {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--find-game")){
+        let p=Paths::detect();
+        let start=std::time::Instant::now();
+        portable::discover(&p,false);
+        while discovery::status()["running"]==true {std::thread::sleep(std::time::Duration::from_millis(1))}
+        println!("{}",json!({"ms":start.elapsed().as_millis(),"attached":portable::attached(&p),"search":discovery::status()}));
+        return;
+    }
+    if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--save-preview")) {
+        println!("{}",saves::read(&Paths::detect().local_root)); return;
+    }
+    if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--check-updates")) {
+        match updater::check_latest() {
+            Ok(v)=>println!("{v}"),
+            Err(e)=>{eprintln!("{e}");std::process::exit(1)}
+        }
+        return;
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--preflight")) {
-        let p = Paths::detect();
+        let p = Paths::detect().active(true);
         let mut cmd = Command::new(p.vodka_dir.join("vodka.exe"));
-        match portable::plan(&p).and_then(|plan| portable::configure(&mut cmd, &p, &plan)) {
+        cmd.env("LARP_DATA_DIR",p.data_dir()).env("LARP_MNK_BINDINGS",&p.bindings_ini);
+        match portable::plan(&p).and_then(|plan| {
+            cmd.env("LARP_CACHE_DIR",portable::cache(&p,&plan));
+            portable::configure(&mut cmd, &p, &plan)
+        }) {
             Ok(()) => {
                 for (key, value) in cmd.get_envs() {
                     if let Some(v) = value {
@@ -508,7 +549,7 @@ fn main() {
     }
     let paths = Paths::detect();
     portable::init(&paths);
-    if !portable::game(&paths).join(discovery::EXE).is_file(){discovery::start();}
+    portable::discover(&paths,false);
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -517,6 +558,7 @@ fn main() {
         .with_title("GTA 6 · SandyPascal")
         .with_inner_size({let screen=event_loop.primary_monitor();let k=screen.map_or(0.70,|m|{let d=m.size().to_logical::<f64>(m.scale_factor());(d.width*0.90/1563.0).min(d.height*0.83/1006.0).clamp(0.42,0.70)});LogicalSize::new(1563.0*k,1006.0*k)})
         .with_min_inner_size(LogicalSize::new(650.0, 418.0))
+        .with_visible(false)
         .with_decorations(false)
         .with_resizable(true)
         .build(&event_loop)
@@ -526,7 +568,7 @@ fn main() {
 
     let ui_root=paths.local_root.clone();
     let webview = WebViewBuilder::new()
-        .with_background_color((7, 7, 9, 255))
+        .with_background_color((16, 12, 32, 255))
         .with_custom_protocol("sandypascal".into(), move |_id, request| {
             let path = request.uri().path();
             let localized=language::asset(&ui_root,path);
@@ -534,7 +576,7 @@ fn main() {
                 "/" | "/index.html" => ("text/html; charset=utf-8", localized.as_bytes()),
                 "/styles.css" => ("text/css; charset=utf-8", CSS_STYLES),
                 "/app.js" => ("application/javascript; charset=utf-8", localized.as_bytes()),
-                "/logo.jpg" => ("image/jpeg", IMG_LOGO),
+                "/mark.png" => ("image/png", IMG_LOGO),
                 "/backdrop.jpg" => ("image/png", IMG_BACKDROP),
                 _ => ("text/plain; charset=utf-8", b"Not Found"),
             };
@@ -551,28 +593,65 @@ fn main() {
         .build(&window)
         .expect("webview");
 
+    let updates = event_loop.create_proxy();
+    // WebView2 can paint the native window white before navigation. Reveal it once,
+    // with a fallback if the web UI fails to initialize.
+    let fallback=updates.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        let _=fallback.send_event(UserEvent::Reveal);
+    });
+    let mut shown=false;
+    let mut active = None;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
+        let reply = |id:u64,cmd:&str,result| {
+            let response = match language::localized(&paths.local_root,cmd,result) {
+                Ok(data) => json!({ "id": id, "ok": true, "data": data }),
+                Err(err) => json!({ "id": id, "ok": false, "error": err }),
+            };
+            let _=webview.evaluate_script(&format!("window.__spResolve && window.__spResolve({response});"));
+        };
         match event {
-            Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            } => {
-                *control_flow = ControlFlow::Exit;
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                if active != Some("install_update") { *control_flow = ControlFlow::Exit; }
+            }
+            Event::UserEvent(UserEvent::Reveal) => {
+                if !shown { shown=true; window.set_visible(true); }
+            }
+            Event::UserEvent(UserEvent::UpdateDone(id,cmd,result)) => {
+                active=None;
+                if result.as_ref().is_ok_and(|v| v["restart"]==true) { *control_flow=ControlFlow::Exit; }
+                reply(id,cmd,result);
             }
             Event::UserEvent(UserEvent::Ipc(raw)) => {
                 if let Ok(req) = serde_json::from_str::<Value>(&raw) {
-                    let id = req.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let cmd = req.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
-                    let payload = req.get("payload").cloned().unwrap_or(Value::Null);
-                    let result=handle_api(cmd, &payload, &paths, &window, control_flow);
-                    let response = match language::localized(&paths.local_root,cmd,result) {
-                        Ok(data) => json!({ "id": id, "ok": true, "data": data }),
-                        Err(err) => json!({ "id": id, "ok": false, "error": err }),
-                    };
-                    if let Ok(encoded) = serde_json::to_string(&response) {
-                        let script = format!("window.__spResolve && window.__spResolve({encoded});");
-                        let _ = webview.evaluate_script(&script);
+                    let id = req["id"].as_u64().unwrap_or(0);
+                    let cmd = req["cmd"].as_str().unwrap_or("");
+                    let payload = &req["payload"];
+                    if cmd=="ui_ready" {
+                        if !shown { shown=true; window.set_visible(true); }
+                        reply(id,cmd,Ok(json!(true)));
+                    } else if matches!(cmd,"check_update"|"install_update") {
+                        if active.is_some() {
+                            reply(id,cmd,Err("Дождитесь завершения обновления.".into()));
+                            return;
+                        }
+                        let job=if cmd=="install_update" {"install_update"} else {"check_update"};
+                        let approved=payload.clone();
+                        let proxy=updates.clone();
+                        let p=paths.clone();
+                        match std::thread::Builder::new().spawn(move || {
+                            let r=if job=="install_update" {updater::install_latest(&p,&approved)} else {updater::check_latest()};
+                            let _=proxy.send_event(UserEvent::UpdateDone(id,job,r));
+                        }) {
+                            Ok(_)=>active=Some(job),
+                            Err(e)=>reply(id,cmd,Err(e.to_string())),
+                        }
+                    } else if active==Some("install_update") && matches!(cmd,"launch_game"|"window_close"|"run_check"|"language") {
+                        reply(id,cmd,Err("Дождитесь завершения обновления.".into()));
+                    } else {
+                        reply(id,cmd,handle_api(cmd,payload,&paths,&window,control_flow));
                     }
                 }
             }

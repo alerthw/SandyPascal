@@ -7546,11 +7546,15 @@ impl Host {
                         )
                         .is_ok()
             };
+            let meshemu_loaded = crate::meshemu::patch();
             let mesh = ok
                 && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
                 && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
-            let mesh = mesh && std::env::var("SP_MESH").as_deref() != Ok("emulated");
-            let meshemu_loaded = crate::meshemu::patch();
+            // When `meshemu` (`d3d12.dll` proxy) is loaded, it handles `DispatchMesh`
+            // directly via fast single-step corner shaders. Only force the slow
+            // software `draw::pascal` / `mesh_batch` fallback when `SP_MESH=emulated`
+            // is requested WITHOUT `meshemu` (e.g. `LARP_MESHEMU=0` or Wine/Proton).
+            let mesh = mesh && (meshemu_loaded || std::env::var("SP_MESH").as_deref() != Ok("emulated"));
             tracing::info!(supported = mesh, meshemu = meshemu_loaded, "host device: mesh shaders");
             mesh
         })

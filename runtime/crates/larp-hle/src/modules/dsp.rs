@@ -142,54 +142,21 @@ fn run_worker(q: &DspQueue, worker: usize) {
         "DSP",
         super::placement::audio_mmcss(),
     );
-    let dedicated_core = super::placement::dedicated_audio_core_mask().is_some();
-    let mut last_job_at: Option<Instant> = None;
     let mut next_job = None;
     loop {
         let job = if let Some(next) = next_job.take() {
             next
         } else {
-            // v1.0.8: on CPUs with a dedicated audio core, brief 120 us spin
-            // while audio is active avoids kernel Condvar wakeup jitter (<2 us
-            // wake latency, 0% idle burn in menus when >25 ms since last job).
-            let mut claimed = None;
-            if dedicated_core
-                && last_job_at.is_some_and(|t| t.elapsed() < Duration::from_millis(25))
-            {
-                let spin_start = Instant::now();
-                while spin_start.elapsed() < Duration::from_micros(120) {
-                    if let Ok(mut guard) = q.backlog.try_lock()
-                        && let Some(job) = guard.claim(worker)
-                    {
-                        claimed = Some(job);
-                        break;
-                    }
-                    std::hint::spin_loop();
+            let mut guard = q.backlog.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = guard.claim(worker) {
+                    break job;
                 }
-            }
-            if let Some(job) = claimed {
-                job
-            } else {
-                let mut guard = q.backlog.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if let Some(job) = guard.claim(worker) {
-                        break job;
-                    }
-                    guard = q.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
-                }
+                guard = q.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
         };
         let started = Instant::now();
-        last_job_at = Some(started);
         let active = larp_gpu::hybrid16::active();
-        let queue_wait = started.duration_since(job.submitted_at);
-        // v1.0.8 emergency deadline shield: if OS scheduling ever stalled this
-        // job >= 5.0 ms (at the edge of the 5.33 ms audio quantum deadline), emit
-        // instant dry passthrough for this 5.33 ms block instead of running FFT
-        // convolution and starving the title mixer into an audible click/dropout.
-        // Disabled under `#[cfg(test)]` so deterministic burst tests verify exact
-        // bit-for-bit convolution even on unoptimized debug builds.
-        let deadline_bypass = cfg!(not(test)) && queue_wait >= Duration::from_micros(5000);
         let published;
         // SAFETY: deactivation waits for completion. The title keeps both buffers
         // valid through completion and only one worker owns this stream.
@@ -199,11 +166,10 @@ fn run_worker(q: &DspQueue, worker: usize) {
             if let Some(conv) = state.as_mut() {
                 let input = std::slice::from_raw_parts(job.input as *const f32, BLOCK_SIZE);
                 let output = std::slice::from_raw_parts_mut(job.output as *mut f32, BLOCK_SIZE);
-                if reverb_enabled() && !deadline_bypass {
-                    conv.process(input, output, job.gains);
-                } else {
-                    dry_passthrough(input, output, job.gains);
-                }
+                // Include time waiting for the stream lock. Deterministic burst
+                // tests supply zero elapsed time, deadline tests inject delays.
+                let age = if cfg!(test) { Duration::ZERO } else { job.submitted_at.elapsed() };
+                render_async(conv, input, output, job.gains, age, reverb_enabled());
             }
             drop(state);
             let mut guard = q.backlog.lock().unwrap_or_else(|e| e.into_inner());
@@ -353,6 +319,16 @@ fn reverb_enabled() -> bool {
         }
         enabled
     })
+}
+
+fn render_async(conv: &mut ConvolutionState, input: &[f32], output: &mut [f32],
+                gains: [f32; 2], age: Duration, reverb: bool) {
+    if reverb && age < Duration::from_micros(5000) {
+        conv.process(input, output, gains);
+    } else {
+        if reverb { conv.remember_dry(input); }
+        dry_passthrough(input, output, gains);
+    }
 }
 
 /// Dry bypass for a convolution stream, preserving the DSP command's gain ramp.
@@ -708,6 +684,26 @@ mod tests {
         assert!(!reverb_enabled_value(Some("0")));
         assert!(!reverb_enabled_value(Some("off")));
         assert!(!reverb_enabled_value(Some(" false ")));
+    }
+
+    #[test]
+    fn late_audio_keeps_history_across_consecutive_bypasses_and_wrap() {
+        for n in [1, 2, 5] {
+            let ir: Vec<_> = (0..n*FFT_SIZE).map(|i| (i%13) as f32 / 64.0).collect();
+            let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+            let mut reference = ConvolutionState::from_desc(&desc).unwrap();
+            let mut live = ConvolutionState::from_desc(&desc).unwrap();
+            let mut expected = vec![0.0; BLOCK_SIZE];
+            let mut actual = vec![0.0; BLOCK_SIZE];
+            for (i, us) in [0,4999,5000,20000,100,5000,4999,0,0,0,0,0].into_iter().enumerate() {
+                let input: Vec<_> = (0..BLOCK_SIZE).map(|j| ((i*7+j)%19) as f32 / 32.0).collect();
+                let gains = [0.25,0.75];
+                reference.process(&input, &mut expected, gains);
+                if us >= 5000 { dry_passthrough(&input, &mut expected, gains); }
+                render_async(&mut live,&input,&mut actual,gains,Duration::from_micros(us),true);
+                assert_eq!(actual, expected, "partitions={n}, block={i}");
+            }
+        }
     }
 
     #[test]

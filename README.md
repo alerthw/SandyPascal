@@ -9,7 +9,7 @@ Windows x64 &nbsp; · &nbsp; v1.0.8 Beta &nbsp; · &nbsp; English / Русски
 
 ### [Download Portable ZIP (v1.0.8)](https://github.com/alerthw/SandyPascal/releases/download/v1.0.8/SandyPascal-v1.0.8-win64.zip)
 
-[Release notes](https://github.com/alerthw/SandyPascal/releases/tag/v1.0.8) &nbsp; · &nbsp; [Русская инструкция](README.ru.md) &nbsp; · &nbsp; [Discord](https://discord.gg/r9uCb43Rk7)
+[Release notes](https://github.com/alerthw/SandyPascal/releases/tag/v1.0.8) &nbsp; · &nbsp; [Русская инструкция](README.ru.md) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
 </div>
 
 ![SandyPascal home screen](docs/home-en.png)
@@ -32,10 +32,10 @@ Extract the full portable ZIP into a fresh folder (or use the launcher's built-i
 ## Play in three steps
 
 1. **[Download and extract SandyPascal-v1.0.8-win64.zip](https://github.com/alerthw/SandyPascal/releases/download/v1.0.8/SandyPascal-v1.0.8-win64.zip), then open SandyPascal.exe.** Keep the extracted runtime and shader pack alongside the launcher. No administrator setup is required.
-2. **Connect your game.** Check the folder found by the launcher. To skip the search, click **Choose file…** and select **game_scarlett_master.exe**. Leave the hardware options on **Auto** and click **Confirm and continue**.
+2. **Check the home screen.** Studio connects a valid local installation automatically. To select another copy, click Profile and choose game_scarlett_master.exe.
 3. **Click Play.** The launcher remembers your selection on this PC. The first run can take longer while shaders and pipelines are prepared.
 
-Use the language menu in the title bar or setup window to switch between **System**, **English** and **Русский**. System follows the Windows display language and falls back to English. This now updates **both** the launcher UI and the in-game **F10** settings menu.
+Use the language menu in Profile to switch between **System**, **English** and **Русский**. System follows the Windows display language and falls back to English. This now updates **both** the launcher UI and the in-game **F10** settings menu.
 
 <details>
 <summary><b>See the first launch screen</b></summary>
