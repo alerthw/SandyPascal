@@ -5,11 +5,11 @@
 
 **A Windows launcher for GTA VI with support for older CPUs and GPUs**
 
-Windows x64 &nbsp; · &nbsp; v1.0.8 Beta &nbsp; · &nbsp; English / Русский
+Windows x64 &nbsp; · &nbsp; v1.0.9 Beta &nbsp; · &nbsp; English / Русский
 
-### [Download Portable ZIP (v1.0.8)](https://github.com/alerthw/SandyPascal/releases/download/v1.0.8/SandyPascal-v1.0.8-win64.zip)
+### [Download Portable ZIP (v1.0.9)](https://github.com/alerthw/SandyPascal/releases/download/v1.0.9/SandyPascal-v1.0.9-win64.zip)
 
-[Release notes](https://github.com/alerthw/SandyPascal/releases/tag/v1.0.8) &nbsp; · &nbsp; [Русская инструкция](README.ru.md) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
+[Release notes](https://github.com/alerthw/SandyPascal/releases/tag/v1.0.9) &nbsp; · &nbsp; [Русская инструкция](README.ru.md) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
 </div>
 
 ![SandyPascal home screen](docs/home-en.png)
@@ -18,20 +18,19 @@ SandyPascal pairs a graphical launcher with an adapted VODKA runtime. It can tra
 
 **Bring your own game files.** The supported target is the Series S build **1.0.2.1** with accessible game files. This unofficial project is independent of Rockstar Games and Take-Two.
 
-## Updating to 1.0.8
+## Updating to 1.0.9
 
 Extract the full portable ZIP into a fresh folder (or use the launcher's built-in auto-updater). Keep the launcher, runtime, and shader pack together. Existing shader and DirectStorage caches are reused automatically with **0% rebuild**.
 
-**What's new in v1.0.8:**
-- **Bulletproof zero-dropout audio (even at 1 FPS):** Isolates `audEngine` + `larp-dsp` under Windows MMCSS `"Pro Audio"` + `TIME_CRITICAL` on the dedicated audio core (`6C+`, unpinned on `4C`), keeps XMA decoders (`2/3/4` workers by CPU) and `larp-frame-pacer` at `HIGHEST` so they never preempt real-time audio, raises ring/hold buffers to `500 ms`, and adds a `5.0 ms` DSP dry-passthrough deadline guard.
-- **Fixed v1.0.7 loading crash on GTX 1060 / 4C CPUs:** Resolved the `heapfeed.rs` `single_overlap` slice bounds panic on unaligned upload spans and replaced `heap_scatter=1 / heap_gap=8192` with `heap_scatter=0 / heap_gap=4096` + `is_sorted_by_key` fast path.
-- **RAGE active-worker cap (`LARP_RAGE_WORKERS=auto`, Issue #7):** Automatically caps RAGE's 14-thread shared worker pool (`2` on 4T, `3` on 8T, `4` on 12T, `5` on 16T, `8` on 17T+) to eliminate CPU starvation, cache-line thrashing, and 1–2s micro-freezes on 4C/8T Ivy Bridge and 8C/16T Sandy Bridge CPUs.
-- **Eliminated `40–79 ms` WDDM `copy_queue.Signal()` hitches & sparse unmap spikes:** Removed duplicate per-submission `signal_copies()` calls (`tile_sig_us` dropped `8.7 ms → 0.13 ms`), added strict prelude-to-copy-queue ordering, and tightened calm-paced sparse unmaps during urgent map bursts.
-- **GPU & Launcher polish:** Auto-syncs `meshemu/skip-shadows.txt` when `shadow_rendering = off`, adds the live-safe `Boost FPS` F10 preset, and adds accurate Windows GPU diagnostics (note: **AMD Polaris RX 400/500** lacks D3D12 Enhanced Barriers and Wave32 on Windows Adrenalin; supported Windows GPUs are NVIDIA GTX 10xx+/RTX, AMD RX 5000+, and Intel Arc; Polaris requires Linux Mesa RADV + `vkd3d-proton`).
+**What's new in v1.0.9:**
+- **Fixed GUI launcher double mesh-emulation bug (`host.rs`):** Loaded `meshemu` (`d3d12.dll`) now always uses fast single-step `DispatchMesh` corner shaders instead of falling back to software `draw::pascal` / `mesh_batch` when `SP_MESH=emulated` is set (cuts `Bind` memory from `310 MB` to `23 MB`, removes `46 ms` CPU flush overhead, and restores full FPS).
+- **Fixed audio stuttering & MMCSS throttling:** Disabled Windows MMCSS `"Pro Audio"` by default (`LARP_AUDIO_MMCSS=0`) to eliminate `49–63 ms` DSP wake stalls, removed the `120 µs` DSP spin-loop, kept unpinned `TIME_CRITICAL` DSP + `TIME_CRITICAL` XMA (`XMA_PARTITIONS` 6× faster voice scan, `500/600 ms` buffers), and kept reverb history in sync on deadline bypass.
+- **Fixed F10 overrides, 16 GB RAM hitches & DirectStorage cap:** Launcher respects non-`default` `settings.ini` resolution/upscaler values, stops freezing existing DirectStorage caches at 4 GB, caps zlib/blob RAM on 16 GB PCs, and throttles background WDDM PDH / save polling while playing.
+- **Studio Sunset Launcher & F10 UI + Auto-Updater & Save Guard:** New Sunset UI & SP logo, automatic game/cache/save detection with pre-launch backup, Vodka Is Better torn-manifest save protection, and fixed root-level ZIP auto-updater with rollback.
 
 ## Play in three steps
 
-1. **[Download and extract SandyPascal-v1.0.8-win64.zip](https://github.com/alerthw/SandyPascal/releases/download/v1.0.8/SandyPascal-v1.0.8-win64.zip), then open SandyPascal.exe.** Keep the extracted runtime and shader pack alongside the launcher. No administrator setup is required.
+1. **[Download and extract SandyPascal-v1.0.9-win64.zip](https://github.com/alerthw/SandyPascal/releases/download/v1.0.9/SandyPascal-v1.0.9-win64.zip), then open SandyPascal.exe.** Keep the extracted runtime and shader pack alongside the launcher. No administrator setup is required.
 2. **Check the home screen.** Studio connects a valid local installation automatically. To select another copy, click Profile and choose game_scarlett_master.exe.
 3. **Click Play.** The launcher remembers your selection on this PC. The first run can take longer while shaders and pipelines are prepared.
 

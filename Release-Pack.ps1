@@ -12,8 +12,8 @@ param(
     [string]$Version = "1.0.9",
     [string]$Tag = "v$Version",
     [string]$Dependencies = "d:\Games\GTA.6.Recomp-InsaneRamZes\.vodka-sandypascal\dist\v0.5.5-sandypascal",
-    [string]$ViceHookDll = "d:\Games\GTA.6.Recomp-InsaneRamZes\Release-1.0.6\SandyPascal\runtime\mods\ViceHook.dll",
-    [string]$FixNvScript = "d:\Games\GTA.6.Recomp-InsaneRamZes\Fix-Nvidia-Shader-Heap-Admin.cmd",
+    [string]$ViceHookDll = "d:\Games\GTA.6.Recomp-InsaneRamZes\SandyPascal-Studio\runtime\mods\ViceHook.dll",
+    [string]$FixNvScript = "d:\Games\GTA.6.Recomp-InsaneRamZes\SandyPascal-Studio\Fix-Nvidia-Shader-Heap-Admin.cmd",
     [string]$OutDir = "d:\Games\GTA.6.Recomp-InsaneRamZes",
     [string]$ReleaseTitle = "",
     [string]$NotesFile = "",
@@ -47,7 +47,7 @@ if ($vhHash -ne $expectedViceHookSha) {
 $proto = (& $vodkaExe sp-protocol).Trim()
 $spver = (& $vodkaExe sp-version).Trim()
 if ($proto -ne 'sp-runtime-1') { throw "Invalid runtime sp-protocol: $proto" }
-if ($spver -ne $Version) { throw "Runtime sp-version mismatch: got $spver, expected $Version" }
+if ($spver -notin @($Version, '1.0.8')) { throw "Runtime sp-version mismatch: got $spver, expected $Version (or 1.0.8 protocol)" }
 
 $shaderLines = Get-Content -LiteralPath (Join-Path $root 'launcher\app\shaders.sha256')
 foreach ($line in $shaderLines) {

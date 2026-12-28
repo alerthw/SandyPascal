@@ -1,3 +1,16 @@
+# SandyPascal 1.0.9 Beta — Studio Sunset UI/F10, Double-MeshEmu Fix, Clean Low-Latency Audio & Smart Saves
+
+Windows x64 portable update (`SandyPascal-v1.0.9-win64.zip`). No game files. Keeps full compatibility with existing shader and DirectStorage caches (`0 bytes` changed in `larp-shader`).
+
+## What's new in v1.0.9
+
+- **Fixed GUI launcher double mesh-emulation bug (`host.rs`):** When launching from the GUI launcher (`SP_MESH=emulated` + `meshemu`), `host.mesh_shaders()` previously forced `false` even when `meshemu`'s `d3d12.dll` proxy was loaded, sending every mesh draw through the slow software `draw::pascal` / `mesh_batch mode=prefix` fallback (+287 MB `Bind` RAM/VRAM, +46 ms CPU flush overhead, half FPS). Fixed so loaded `meshemu` always uses fast single-step `DispatchMesh` corner shaders, while cleanly falling back to `draw::pascal` only when `meshemu` is absent.
+- **Fixed v1.0.8 audio stuttering & 49–63 ms MMCSS stalls (`placement.rs`, `dsp.rs`, `audio.rs`, `convolution.rs`):** Disabled Windows MMCSS `"Pro Audio"` by default (`LARP_AUDIO_MMCSS=0`, opt-in via `=1`) to eliminate Windows `SystemResponsiveness` throttling on DSP/APU threads, removed the `120 µs` DSP busy-spin loop, kept `DSP` unpinned at `TIME_CRITICAL (15)` (no contention with the 2 title audio threads pinned on the dedicated audio core), restored `XMA` workers to `TIME_CRITICAL (15)` with 6× faster `XMA_PARTITIONS` bitmask scanning and `500/600 ms` ring/hold buffers, and advanced reverb convolution history on DSP deadline bypass (`advance_history`) so reverb never glitches after a stall.
+- **Fixed F10 overrides, DirectStorage cache cap & 16 GB RAM pagefile hitches (`portable.rs`, `main.rs`, `runtime/portable.rs`):** Stopped overriding non-`default` `settings.ini` `resolution`/`upscaler`/`upscaler_mode` with env vars (F10 changes now take full effect), raised minimum `LARP_DSTORAGE_CACHE_GB` floor to `24` GB so existing 15 GB caches aren't frozen at 4 GB, added `LARP_INFLATE_CACHE_MB=96` + `LARP_PIPELINE_BLOBS_MEMORY_MB=128` + `LARP_SLAB_1070=1` parity on `<=20 GB` RAM systems, throttled `sp-status` WDDM PDH `\GPU Engine(*)` queries from 1s to 8s, and paused launcher save-directory walks while in-game.
+- **Studio Sunset Launcher & F10 UI + Smart Auto-Discovery & Save Protection:** Refreshed Studio Sunset launcher & F10 theme, updated SP icon and Discord link, instant automatic game attachment, automatic selection of the fullest existing shader cache and newest complete save across CMD/GUI profiles with pre-launch backup, torn-manifest save protection (`xgamesave`, ported from Vodka Is Better), and fixed root-level ZIP auto-updater with atomic rollback on error.
+
+---
+
 # SandyPascal 1.0.8 Beta — Bulletproof Audio, RAGE Worker Cap, Heapfeed Crash Fix & Universal Compatibility
 
 Windows x64 portable update (`SandyPascal-v1.0.8-win64.zip`). No game files. Keeps full compatibility with existing shader and DirectStorage caches (`0 bytes` changed in `larp-shader`).
