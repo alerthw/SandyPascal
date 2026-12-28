@@ -2585,15 +2585,15 @@ impl PacerTimer {
 
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
-    // Hybrid 34.1: do not trap the lightweight pacer inside the 98%-loaded
-    // render affinity mask (`frame_thread`); let Windows schedule it on any
-    // free core at TIME_CRITICAL priority without power throttling.
+    // Hybrid 34.1 / v1.0.8: run lightweight pacer at HIGHEST (priority 10),
+    // strictly above all render/game/RAGE threads while NEVER preempting
+    // TIME_CRITICAL (priority 15) + Pro Audio real-time audio mixer / DSP.
     crate::host::disable_thread_power_throttling();
     let Some(host) = crate::host::host() else { return };
     // SAFETY: only adjust this worker's priority.
     unsafe {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     let mut timer = if fsr_pacer_timer_on() {
         PACER_TIMER.get_or_init(PacerTimer::new).as_ref()

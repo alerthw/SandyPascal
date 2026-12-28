@@ -58,9 +58,9 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 /// Words after which a stream is handed to the translating threads.
-/// Larger chunks (1024 words = 8 KiB) cut `READY` mutex locks and
-/// `NtWaitForAlertByThreadId` wake/sleep thrashing ~2.7x vs 384.
-const CHUNK: usize = 1024;
+/// Hybrid 37: 2048 words (16 KiB) cuts multi-chunk flushes that previously escaped
+/// `LARP_CARRIER_HOLD` (`skipped_busy`), collapsing host command lists per frame.
+const CHUNK: usize = 2048;
 
 fn chunk() -> usize {
     static VAL: OnceLock<usize> = OnceLock::new();

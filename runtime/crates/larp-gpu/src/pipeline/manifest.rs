@@ -194,6 +194,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MESHEMU",
     "LARP_MESH_CORNER",
     "LARP_PASCAL_HANGS",
+    "LARP_RAGE_WORKERS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -951,6 +952,7 @@ mod tests {
             "LARP_MESHEMU",
             "LARP_MESH_CORNER",
             "LARP_PASCAL_HANGS",
+            "LARP_RAGE_WORKERS",
         ] {
             assert!(RUNTIME_ONLY.contains(&key), "{key}");
             assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))), "{key}");

@@ -331,6 +331,8 @@ extern "C" int sandy_install() noexcept {
     return cookie != nullptr;
 }
 
+static char last_isa_summary[512]{};
+
 extern "C" int sandy_prepare(uint8_t* base, uint32_t size) noexcept {
     try {
         std::unique_lock lock(mappings_mutex);
@@ -384,10 +386,19 @@ extern "C" int sandy_prepare(uint8_t* base, uint32_t size) noexcept {
             mapping.count_stubs = counts.stubs;
             const bool restored = code.restore();
             ready = restored && FlushInstructionCache(GetCurrentProcess(), base, size);
-            std::fprintf(stderr, "guest ISA: %zu in-place, %zu BMI, %zu AVX2 (%zu 4B), %zu FMA3 (%zu zero-spill, %zu fused/%zu zsp), %zu F16C, %zu CNT4B; %zu TZCNT, %zu LZCNT\n",
+            char summary[512]{};
+            std::snprintf(summary, sizeof(summary),
+                "guest ISA: %zu in-place, %zu BMI, %zu AVX2 (%zu 4B), %zu FMA3 (%zu zero-spill, %zu fused/%zu zsp), %zu F16C, %zu CNT4B; %zu TZCNT, %zu LZCNT",
                 isa.inplace_sites, isa.bmi_stubs, isa.avx2_stubs, isa.avx2_fused_4b, isa.fma3_stubs,
                 isa.fma3_zero_spill, isa.fma3_leaf_funcs, isa.fma3_runs_zero_spill,
                 isa.f16c_stubs, isa.cnt_fused_4b, counts.tzcnt_sites, counts.lzcnt_sites);
+            std::fprintf(stderr, "%s\n", summary);
+            {
+                std::size_t n = std::strlen(summary);
+                if (n >= sizeof(last_isa_summary)) n = sizeof(last_isa_summary) - 1;
+                std::memcpy(last_isa_summary, summary, n);
+                last_isa_summary[n] = '\0';
+            }
         } catch (...) {
             ready = false;
         }
@@ -412,6 +423,16 @@ extern "C" void sandy_register_range(uint8_t* base, uint32_t size) noexcept {
 
 extern "C" uint64_t sandy_veh_hits() noexcept {
     return veh_hits.load(std::memory_order_relaxed);
+}
+
+extern "C" std::size_t sandy_isa_summary(char* out, std::size_t cap) noexcept {
+    if (!out || cap == 0) return 0;
+    std::unique_lock lock(mappings_mutex);
+    std::size_t n = std::strlen(last_isa_summary);
+    if (n >= cap) n = cap - 1;
+    std::memcpy(out, last_isa_summary, n);
+    out[n] = '\0';
+    return n;
 }
 
 extern "C" void sandy_unmap(uint8_t* base) noexcept {

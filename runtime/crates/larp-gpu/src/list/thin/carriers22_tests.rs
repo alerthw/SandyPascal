@@ -94,8 +94,9 @@ fn absorb_runs_merges_queued_siblings_and_multi_chunk_within_cap() {
     absorb_runs(&mut queue, &recs, &meta);
 
     assert_eq!(max_segments_for(6), 2);
-    assert_eq!(max_segments_for(26), 5);
-    assert_eq!(max_segments_for(48), 8);
+    assert_eq!(max_segments_for(26), 4);
+    assert_eq!(max_segments_for(48), 7);
+    assert_eq!(max_segments_for(84), 12);
 
     assert!(!r0.carried.load(Acquire));
     assert!(r1.carried.load(Acquire));

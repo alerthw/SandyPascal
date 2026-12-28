@@ -568,8 +568,17 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        // Hybrid 39: when calm-paced (no VRAM pressure) and this submission is
+        // already performing urgent streaming `map`s, tighten idle `unmap` budget
+        // to at most 4 so WDDM page-table unmaps don't compound a streaming burst
+        // into a 25 ms `tile_sparse_us` hitch.
+        let effective_unmap_limit = if calm_paced && !maps.is_empty() {
+            unmap_limit.min(4)
+        } else {
+            unmap_limit
+        };
         while let Some(&(at, id, c)) = idle.front() {
-            if cutoff.is_none_or(|last| at > last) || unmaps.len() >= unmap_limit {
+            if cutoff.is_none_or(|last| at > last) || unmaps.len() >= effective_unmap_limit {
                 break;
             }
             idle.pop_front();

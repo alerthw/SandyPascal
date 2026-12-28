@@ -148,6 +148,7 @@ pub mod sharpen;
 mod memory;
 mod shadow;
 pub mod shadow_rendering;
+pub use draw::set_live_dead_rt_skip;
 mod safecopy;
 mod staging;
 #[cfg(feature = "diagnostics")]

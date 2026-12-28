@@ -265,6 +265,7 @@ pub fn run(
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
+    crate::hooks::rage_worker_cap(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     // SAFETY: this is the mapped image for this hash, before the title runs.
     unsafe { crate::hooks::range_allocator(&hash, image.base()) };

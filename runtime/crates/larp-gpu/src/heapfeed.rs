@@ -421,15 +421,41 @@ fn hybrid18_gap_respects_explicit_limits() {
     for g in [0, 1, 64, 512, 1024] { assert_eq!(burst_gap(g, 65536, true), g); }
 }
 
+fn effective_gap(explicit: Option<u64>, scatter: bool, force: bool) -> u64 {
+    match explicit {
+        // Hybrid 37: scatter entries are cheap; clamping legacy LARP_HEAP_GAP=8192
+        // to 64B (cacheline) avoids staging tens of MB of unwritten gap bytes
+        // per frame on both CPU (heapfeed::send) and GPU (unified prelude).
+        Some(g) if scatter && !force => g.min(64),
+        Some(g) => g,
+        None => default_gap(scatter),
+    }
+}
+
+#[test]
+fn hybrid37_scatter_clamps_excessive_explicit_gap_unless_forced() {
+    assert_eq!(effective_gap(Some(8192), true, false), 64);
+    assert_eq!(effective_gap(Some(32), true, false), 32);
+    assert_eq!(effective_gap(Some(0), true, false), 0);
+    assert_eq!(effective_gap(Some(8192), true, true), 8192);
+    assert_eq!(effective_gap(Some(8192), false, false), 8192);
+    assert_eq!(effective_gap(None, true, false), 0);
+    assert_eq!(effective_gap(None, false, false), 2048);
+}
+
 fn coalesce_gap() -> u64 {
-    static EXPLICIT: OnceLock<Option<u64>> = OnceLock::new();
-    let explicit = *EXPLICIT.get_or_init(|| {
-        std::env::var("LARP_HEAP_GAP")
+    static EXPLICIT: OnceLock<(Option<u64>, bool)> = OnceLock::new();
+    let (explicit, force) = *EXPLICIT.get_or_init(|| {
+        let gap = std::env::var("LARP_HEAP_GAP")
             .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let force = std::env::var("LARP_HEAP_GAP_FORCE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        (gap, force)
     });
     // Scatter entries are cheap. Avoid reading and staging unwritten bytes.
-    explicit.unwrap_or_else(|| default_gap(heap_scatter_enabled()))
+    effective_gap(explicit, heap_scatter_enabled(), force)
 }
 
 fn coalesce_on() -> bool {
@@ -540,7 +566,10 @@ fn coalesce_spans_into<W: SmallEntry>(
     max_total_gap: u64,
     out: &mut Vec<CoalescedBlock>,
 ) {
-    writes.sort_unstable_by_key(|w| (w.at(), w.order_key()));
+    // Hybrid 39: fast-path linear scan skips pdqsort when writes are already ordered.
+    if writes.len() > 1 && !writes.is_sorted_by_key(|w| (w.at(), w.order_key())) {
+        writes.sort_unstable_by_key(|w| (w.at(), w.order_key()));
+    }
     coalesce_spans_sorted_into(writes, heap_start, cards_own, max_gap, max_span, max_total_gap, out);
 }
 
@@ -1766,7 +1795,12 @@ fn flush_sharded_batch(
             });
             rel += room;
         }
-        let src = borrowed.unwrap_or_else(|| &block_buf[..bytes]);
+        let copy_len = if single_overlap {
+            (chunk[0].end - chunk[0].start) as usize
+        } else {
+            bytes
+        };
+        let src = borrowed.unwrap_or_else(|| &block_buf[..copy_len]);
         let dst = &mut data[..src.len()];
         // SAFETY: src is either the one snapshot or the complete assembled
         // chunk. The separate mapped cut has room for all padded blocks.
@@ -4583,6 +4617,29 @@ mod coalesce_tests {
             assert_eq!(queued[0].seq, 2);
             assert_eq!(buf.capacity(), if len == 32 { before } else { SMALL_MAX });
         }
+    }
+
+    #[test]
+    fn hybrid38_single_overlap_unaligned_span_does_not_panic() {
+        // Reproduces the exact v1.0.7 GTX 1060 / H37 crash: a lone overlapping
+        // block whose byte length is not a multiple of 16 (e.g. 20 bytes -> padded 32).
+        let scratches = [vec![0xAAu8; 16], vec![0xBBu8; 12]];
+        let mut writes = [
+            ShardedSmallWrite { at: 0, len: 16, seq: 1, shard: 0, scratch_off: 0 },
+            ShardedSmallWrite { at: 8, len: 12, seq: 2, shard: 1, scratch_off: 0 },
+        ];
+        let mut arena = TestArena::default();
+        let mut queued = Vec::new();
+        let mut buf = Vec::new();
+        flush_sharded_batch(
+            &mut writes, false, &scratches, 0, &[], 0, 7, &mut arena, &mut Vec::new(), &mut buf, &mut queued,
+        );
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].len, 20);
+        assert_eq!(queued[0].room, 32);
+        let mut expected = vec![0xAAu8; 8];
+        expected.extend_from_slice(&[0xBBu8; 12]);
+        assert_eq!(arena.contents(&queued[0]), expected);
     }
 
     #[test]

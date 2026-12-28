@@ -110,13 +110,15 @@ pub(super) enum GraphicsPreset {
     PrettyLow,
     /// Balanced signature profile tuned specifically for Xeon E5-2689 + GTX 1070 Ti 8GB.
     SandyPascalPc,
+    /// Hybrid 37 high-FPS profile tuned for GTX 1060/1070/1070 Ti (15% draw, close shadows, crisp -1 textures).
+    SandyPascalBoost,
     /// User's custom profile, always persisted independently in settings-custom.ini.
     #[default]
     Custom,
 }
 
 impl GraphicsPreset {
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 10] = [
         Self::UltraLow,
         Self::VeryLow,
         Self::Low,
@@ -125,6 +127,7 @@ impl GraphicsPreset {
         Self::Ultra,
         Self::PrettyLow,
         Self::SandyPascalPc,
+        Self::SandyPascalBoost,
         Self::Custom,
     ];
 
@@ -138,6 +141,7 @@ impl GraphicsPreset {
             Self::Ultra => "ultra",
             Self::PrettyLow => "pretty_low",
             Self::SandyPascalPc => "sandypascal_pc",
+            Self::SandyPascalBoost => "sandypascal_boost",
             Self::Custom => "custom",
         }
     }
@@ -152,6 +156,7 @@ impl GraphicsPreset {
             "ultra" => Some(Self::Ultra),
             "pretty_low" => Some(Self::PrettyLow),
             "sandypascal_pc" => Some(Self::SandyPascalPc),
+            "sandypascal_boost" => Some(Self::SandyPascalBoost),
             "custom" => Some(Self::Custom),
             _ => None,
         }
@@ -168,6 +173,7 @@ impl GraphicsPreset {
                 Self::Ultra => "Ultra",
                 Self::PrettyLow => "Pretty Low",
                 Self::SandyPascalPc => "Xeon + 1070 Ti",
+                Self::SandyPascalBoost => "Boost FPS",
                 Self::Custom => "Custom",
             }
         } else {
@@ -180,13 +186,14 @@ impl GraphicsPreset {
                 Self::Ultra => "Ультра",
                 Self::PrettyLow => "Красивый Low",
                 Self::SandyPascalPc => "Xeon + 1070 Ti",
+                Self::SandyPascalBoost => "Буст FPS",
                 Self::Custom => "Свои настройки",
             }
         }
     }
 
     fn is_special(self) -> bool {
-        matches!(self, Self::PrettyLow | Self::SandyPascalPc | Self::Custom)
+        matches!(self, Self::PrettyLow | Self::SandyPascalPc | Self::SandyPascalBoost | Self::Custom)
     }
 
     fn title_text(self, en: bool) -> &'static str {
@@ -200,6 +207,7 @@ impl GraphicsPreset {
                 Self::Ultra => "Preset: Ultra (Safe 8 GB)",
                 Self::PrettyLow => "Preset: Pretty Low",
                 Self::SandyPascalPc => "Preset: Xeon + GTX 1070 Ti",
+                Self::SandyPascalBoost => "Preset: SandyPascal Boost (22-25+ FPS)",
                 Self::Custom => "Preset: Custom",
             }
         } else {
@@ -212,6 +220,7 @@ impl GraphicsPreset {
                 Self::Ultra => "Пресет: Ультра (безопасный 8 ГБ)",
                 Self::PrettyLow => "Пресет: Красивый Low",
                 Self::SandyPascalPc => "Пресет: Для Xeon + GTX 1070 Ti",
+                Self::SandyPascalBoost => "Пресет: Буст FPS (22-25+ FPS)",
                 Self::Custom => "Пресет: Свои настройки",
             }
         }
@@ -228,6 +237,7 @@ impl GraphicsPreset {
                 Self::Ultra => "Maximum OOM-safe settings for 8 GB+ VRAM: full textures, all shadows, 100% draw/crowd/traffic, high volumetrics, 8 SSRO samples, and 1024x512 water (no unsafe RT fields).",
                 Self::PrettyLow => "Very Low CPU/draw-call footprint (10% draw distance) with crisp visuals: full sharp textures (mip -1), medium GI, soft shadows, 2 cascades, and SSR water.",
                 Self::SandyPascalPc => "Balanced signature profile for Xeon E5-2689 + GTX 1070 Ti: trims CPU-heavy distant shadows (30% draw, 2 cascades, 25% traffic) while keeping sharp textures (-1, mip -1), medium GI, and SSR water within 8 GB VRAM.",
+                Self::SandyPascalBoost => "Hybrid 37 performance profile for GTX 1060/1070/1070 Ti: 20% draw distance, 1 close shadow cascade, 10% crowd/traffic, low GI/volumetrics, sharp -1 textures (mip -0.5). Pair with FSR Performance for 22-25+ real FPS (66-75+ MVFG 3x).",
                 Self::Custom => "Your personal profile stored in settings-custom.ini. Always saved separately and never overwritten by built-in presets.",
             }
         } else {
@@ -240,6 +250,7 @@ impl GraphicsPreset {
                 Self::Ultra => "Максимум OOM-безопасных настроек для 8+ ГБ VRAM: полные текстуры, все тени, дальность/толпа/трафик 100%, высокий туман, 8 сэмплов SSRO и вода 1024×512 (без опасных RT-полей).",
                 Self::PrettyLow => "Нагрузка CPU как на «Очень низком» (дальность 10%, минимум draw calls), но красивая картинка: полные чёткие текстуры (mip -1), среднее GI, мягкие тени, 2 каскада и SSR воды.",
                 Self::SandyPascalPc => "Добротный пресет под Xeon E5-2689 + GTX 1070 Ti: режет CPU-тяжёлые дальние тени и лишние draw calls (дальность 30%, 2 каскада, трафик 25%), но держит чёткие текстуры (-1, mip -1), среднее GI, мягкие тени и SSR воды в рамках 8 ГБ VRAM.",
+                Self::SandyPascalBoost => "Гибрид 37 профиль под 22-25+ реальных FPS на GTX 1060/1070/1070 Ti: дальность 20%, 1 ближний каскад теней, толпа/трафик 10%, низкий GI/туман, но чёткие текстуры (-1, mip -0.5). В паре с FSR Производительность даёт 66-75+ FPS с MVFG 3x.",
                 Self::Custom => "Твой личный профиль из settings-custom.ini. Всегда сохраняется отдельно и никогда не перезаписывается другими пресетами.",
             }
         }
@@ -325,13 +336,14 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         "texture_detail" => match preset {
             UltraLow => "3 levels down",
             VeryLow => "2 levels down",
-            Low | SandyPascalPc => "1 level down",
+            Low | SandyPascalPc | SandyPascalBoost => "1 level down",
             PrettyLow | Medium | High | Ultra => "full",
             Custom => "default",
         },
         "draw_scale" => match preset {
             UltraLow => "5%",
             VeryLow | PrettyLow => "10%",
+            SandyPascalBoost => "20%",
             Low | SandyPascalPc => "30%",
             Medium => "60%",
             High => "80%",
@@ -340,7 +352,7 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         },
         "crowd_density" => match preset {
             UltraLow => "2%",
-            VeryLow | PrettyLow => "10%",
+            VeryLow | PrettyLow | SandyPascalBoost => "10%",
             Low | SandyPascalPc => "25%",
             Medium => "65%",
             High => "85%",
@@ -349,7 +361,7 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         },
         "traffic_density" => match preset {
             UltraLow => "2%",
-            VeryLow | PrettyLow => "10%",
+            VeryLow | PrettyLow | SandyPascalBoost => "10%",
             Low | SandyPascalPc => "25%",
             Medium => "65%",
             High => "85%",
@@ -359,7 +371,7 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         "motion_blur" => "off",
         "shadow_rendering" => match preset {
             UltraLow => "off",
-            VeryLow => "close",
+            VeryLow | SandyPascalBoost => "close",
             PrettyLow | Low | SandyPascalPc | Medium => "near",
             High | Ultra => "all",
             Custom => "default",
@@ -368,7 +380,7 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         | "shadow_soft_shadows"
         | "volumetrics_quality"
         | "volumetrics_lighting_quality" => match preset {
-            UltraLow | VeryLow | Low => "low",
+            UltraLow | VeryLow | Low | SandyPascalBoost => "low",
             PrettyLow | SandyPascalPc | Medium => "medium",
             High | Ultra => "high",
             Custom => "default",
@@ -382,6 +394,7 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         | "water_simulation_quality"
         | "water_surface_wave_sim_quality"
         | "water_tessellation_quality"
+        | "tessellation"
         | "tree_quality"
         | "decal_quality"
         | "imposter_quality"
@@ -390,21 +403,21 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         | "deepsurface_quality"
         | "alpha_transmission"
         | "timecycle_quality" => match preset {
-            UltraLow | VeryLow | Low => "low",
+            UltraLow | VeryLow | Low | SandyPascalBoost => "low",
             PrettyLow | SandyPascalPc | Medium => "medium",
             High => "high",
             Ultra => "ultra",
             Custom => "default",
         },
         "mirror_quality" => match preset {
-            UltraLow | VeryLow | Low | SandyPascalPc => "low",
+            UltraLow | VeryLow | Low | SandyPascalPc | SandyPascalBoost => "low",
             PrettyLow | Medium => "medium",
             High => "high",
             Ultra => "ultra",
             Custom => "default",
         },
         "shadow_alpha_shadow_quality" | "shadow_grass_shadows" => match preset {
-            UltraLow | VeryLow | Low | PrettyLow | SandyPascalPc => "low",
+            UltraLow | VeryLow | Low | PrettyLow | SandyPascalPc | SandyPascalBoost => "low",
             Medium => "medium",
             High => "high",
             Ultra => "ultra",
@@ -415,46 +428,46 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
             _ => "off",
         },
         "max_tex_upgrades_per_frame" => match preset {
-            UltraLow | VeryLow | Low => "10",
+            UltraLow | VeryLow | Low | SandyPascalBoost => "10",
             PrettyLow | SandyPascalPc | Medium | High | Ultra => "20",
             Custom => "default",
         },
         "texture_streaming_quality" => match preset {
             UltraLow | VeryLow => "low",
-            Low | SandyPascalPc | Medium => "medium",
+            Low | SandyPascalPc | SandyPascalBoost | Medium => "medium",
             PrettyLow | High | Ultra => "high",
             Custom => "default",
         },
         "tex_lod_scale_global" => match preset {
             UltraLow => "0.25",
             VeryLow => "0.5",
-            Low => "0.75",
+            Low | SandyPascalBoost => "0.75",
             PrettyLow | SandyPascalPc | Medium | High | Ultra => "1",
             Custom => "default",
         },
         "tex_lod_scale_lod" => match preset {
             UltraLow => "0.5",
-            VeryLow | Low => "1",
+            VeryLow | Low | SandyPascalBoost => "1",
             _ => "default",
         },
         "tex_lod_scale_slod1" => match preset {
             UltraLow => "1",
-            VeryLow | Low => "2",
+            VeryLow | Low | SandyPascalBoost => "2",
             _ => "default",
         },
         "tex_lod_scale_slod2" => match preset {
             UltraLow => "2",
-            VeryLow | Low => "4",
+            VeryLow | Low | SandyPascalBoost => "4",
             _ => "default",
         },
         "tex_lod_scale_slod3" => match preset {
             UltraLow => "4",
-            VeryLow | Low => "8",
+            VeryLow | Low | SandyPascalBoost => "8",
             _ => "default",
         },
         "tex_lod_scale_slod4" => match preset {
             UltraLow => "8",
-            VeryLow | Low => "16",
+            VeryLow | Low | SandyPascalBoost => "16",
             _ => "default",
         },
         "ped_max_texture_quality"
@@ -462,14 +475,14 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         | "vehicle_max_texture_quality"
         | "weapon_max_texture_quality" => match preset {
             UltraLow | VeryLow => "low",
-            Low => "medium",
+            Low | SandyPascalBoost => "medium",
             SandyPascalPc | Medium => "high",
             PrettyLow | High | Ultra => "ultra",
             Custom => "default",
         },
         "grass_lod" => match preset {
             UltraLow => "0.0625",
-            VeryLow | PrettyLow => "0.125",
+            VeryLow | PrettyLow | SandyPascalBoost => "0.125",
             Low | SandyPascalPc => "0.25",
             Medium => "0.5",
             High => "0.75",
@@ -478,7 +491,7 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         },
         "lod_scale" => match preset {
             UltraLow => "0.0625",
-            VeryLow | PrettyLow => "0.125",
+            VeryLow | PrettyLow | SandyPascalBoost => "0.125",
             Low | SandyPascalPc => "0.25",
             Medium => "0.5",
             High => "0.75",
@@ -487,6 +500,7 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         },
         "small_cull_threshold" => match preset {
             UltraLow | VeryLow | PrettyLow => "16",
+            SandyPascalBoost => "12",
             Low | SandyPascalPc => "8",
             Medium => "4",
             High => "2",
@@ -494,7 +508,7 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
             Custom => "default",
         },
         "ssro_sample_count" => match preset {
-            UltraLow | VeryLow | Low => "1",
+            UltraLow | VeryLow | Low | SandyPascalBoost => "1",
             PrettyLow | SandyPascalPc | Medium => "2",
             High => "4",
             Ultra => "8",
@@ -502,26 +516,26 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         },
         "water_reflection_res_x" => match preset {
             UltraLow => "64",
-            VeryLow => "256",
+            VeryLow | SandyPascalBoost => "256",
             PrettyLow | Low | SandyPascalPc | Medium | High => "512",
             Ultra => "1024",
             Custom => "default",
         },
         "water_reflection_res_y" => match preset {
             UltraLow => "32",
-            VeryLow => "128",
+            VeryLow | SandyPascalBoost => "128",
             PrettyLow | Low | SandyPascalPc | Medium | High => "256",
             Ultra => "512",
             Custom => "default",
         },
         "water_reflection_ssr" => match preset {
-            UltraLow | VeryLow => "off",
+            UltraLow | VeryLow | SandyPascalBoost => "off",
             _ => "on",
         },
         "manual_mip_bias" => match preset {
             UltraLow => "0.5",
             VeryLow | Low => "0",
-            Medium => "-0.5",
+            Medium | SandyPascalBoost => "-0.5",
             PrettyLow | SandyPascalPc | High | Ultra => "-1",
             Custom => "default",
         },
@@ -772,6 +786,7 @@ fn label_ru(key: &str, fallback: &'static str) -> &'static str {
         "gamma" => "Гамма",
         "sync_interval" => "Интервал VSync",
         "shadow_rendering" => "Отрисовка теней",
+        "dead_rt_skip" => "Пропуск мёртвых RT-пасов (без DXR)",
         "sun_shadow_tile_cap" => "Тайл теней солнца",
         "mirror_render_scale_cap" => "Лимит зеркал",
         "rain_fix" => "Фикс дождя (F10)",

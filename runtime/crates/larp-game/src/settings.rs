@@ -60,6 +60,8 @@ pub enum Target {
     MirrorScale,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
+    /// Hybrid 37: live toggle for audited non-DXR dead-RT compute pass skipping (0 off, 1 on).
+    DeadRtSkip,
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
     /// title's own look).
     ScreenEffect(ScreenEffect),
@@ -107,6 +109,7 @@ impl Target {
             Target::SunShadowTile => Some("1024"),
             Target::MirrorScale => Some("35%"),
             Target::FirstPerson => Some("off"),
+            Target::DeadRtSkip => Some("off"),
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
@@ -134,6 +137,7 @@ impl Target {
             | Target::MirrorScale
             | Target::TextureDetail
             | Target::FirstPerson
+            | Target::DeadRtSkip
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
@@ -589,6 +593,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "dead_rt_skip",
+        page: Page::Picture,
+        label: "Skip dead RT passes (non-DXR)",
+        about: "Experimental (Pascal/Polaris/non-DXR GPUs only): skips audited dead ray-tracing compute passes (RayBudgeting, GenerateRayBins/Coords, SortRayTiles) live to save CPU and GPU time. Toggle off instantly if any visual glitch appears.",
+        target: Target::DeadRtSkip,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_DEAD_RT_SKIP"),
     },
     Setting {
         key: "vignette",

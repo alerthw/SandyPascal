@@ -614,6 +614,10 @@ pub(crate) struct Stage {
 pub(crate) struct Plan {
     pub(crate) constant_span: Option<(u8, u32, u32, usize)>,
     pub(crate) constant_prefix: Option<(u8, u32, u32, usize)>,
+    /// Hybrid 37: longest contiguous `RootType::Constants` run of length >= 2
+    /// anywhere in `user_data` whose destination indices are not overwritten by
+    /// later entries: `(ud_start, slot, src_dword, dst_index, len)`.
+    pub(crate) constant_mid_span: Option<(usize, u8, u32, u32, usize)>,
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
@@ -694,6 +698,62 @@ fn constant_span(words: &[larp_shader::emit::UserData]) -> Option<(u8, u32, u32,
         && first.index.checked_add(i as u32) == Some(w.index)
         && first.dword.checked_add(i as u32) == Some(w.dword)
     })).then_some((first.slot, first.dword, first.index, words.len()))
+}
+
+/// Hybrid 37: finds the longest contiguous `RootType::Constants` run (`len >= 2`)
+/// starting anywhere in `words`, provided no later entry writes into the same
+/// destination range (preserves exact last-write-wins semantics).
+fn constant_mid_span(words: &[larp_shader::emit::UserData]) -> Option<(usize, u8, u32, u32, usize)> {
+    let mut best: Option<(usize, u8, u32, u32, usize)> = None;
+    let mut i = 0usize;
+    while i < words.len() {
+        let first = words[i];
+        if first.root != larp_shader::RootType::Constants {
+            i += 1;
+            continue;
+        }
+        let mut len = 1usize;
+        while i + len < words.len() {
+            let w = words[i + len];
+            if w.root == larp_shader::RootType::Constants
+                && w.slot == first.slot
+                && first.index.checked_add(len as u32) == Some(w.index)
+                && first.dword.checked_add(len as u32) == Some(w.dword)
+            {
+                len += 1;
+            } else {
+                break;
+            }
+        }
+        if len >= 2 {
+            let dst_lo = first.index;
+            let dst_hi = dst_lo + len as u32;
+            // Must not overlap ANY other entry (earlier OR later) since
+            // `copy_from_slice` runs ahead of the remaining loop.
+            let overwritten = words[..i]
+                .iter()
+                .chain(&words[i + len..])
+                .any(|w| w.index >= dst_lo && w.index < dst_hi);
+            if !overwritten && best.is_none_or(|b| len > b.4) {
+                best = Some((i, first.slot, first.dword, first.index, len));
+            }
+        }
+        i += len;
+    }
+    best
+}
+
+#[test]
+fn hybrid37_mid_span_finds_constants_after_table_prefix() {
+    use larp_shader::{RootType, emit::UserData};
+    let tbl = UserData { slot: 0, index: 0, root: RootType::Table, dword: 0 };
+    let c0 = UserData { slot: 3, index: 1, root: RootType::Constants, dword: 4 };
+    let c1 = UserData { slot: 3, index: 2, root: RootType::Constants, dword: 5 };
+    let c2 = UserData { slot: 3, index: 3, root: RootType::Constants, dword: 6 };
+    assert_eq!(constant_mid_span(&[tbl, c0, c1, c2]), Some((1, 3, 4, 1, 3)));
+    let ov = UserData { slot: 1, index: 2, root: RootType::Table, dword: 0 };
+    assert_eq!(constant_mid_span(&[tbl, c0, c1, c2, ov]), None);
+    assert_eq!(constant_mid_span(&[ov, c0, c1, c2]), None);
 }
 
 #[test]
@@ -788,6 +848,7 @@ impl Plan {
         Plan {
             constant_span: constant_span(&host.user_data),
             constant_prefix: constant_prefix(&host.user_data),
+            constant_mid_span: constant_mid_span(&host.user_data),
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
@@ -983,6 +1044,57 @@ pub(crate) struct HostPipeline {
     /// eliminates cross-DLL FFI + internal C++ mutex per indirect mesh draw.
     pub(crate) corner_vertices: std::sync::atomic::AtomicU32,
     pub(crate) first_bind: FirstBind,
+    /// Hybrid 37: for multi-stage graphics pipelines, union of read-only stages'
+    /// `named_bits` per shared table slot so Stage 0 marks Stage 1 (PS) entries
+    /// readable during initial table build, letting PS hit the zero-copy fast path.
+    pub(crate) merged_table_bits: Vec<(u8, Vec<u64>)>,
+}
+
+impl HostPipeline {
+    #[inline]
+    pub(crate) fn merged_bits_for(&self, slot: u8) -> Option<&[u64]> {
+        self.merged_table_bits
+            .iter()
+            .find(|(s, _)| *s == slot)
+            .map(|(_, bits)| bits.as_slice())
+    }
+}
+
+/// Hybrid 37: precomputes per-slot union of `named_bits` across read-only stages
+/// (`!stores`) of a multi-stage pipeline so initial table builds satisfy later
+/// stages in one pass without triggering a second `stand()` + `read_entry()` walk.
+pub(super) fn precompute_merged_table_bits(stages: &[Stage]) -> Vec<(u8, Vec<u64>)> {
+    if stages.len() < 2 {
+        return Vec::new();
+    }
+    let mut out: Vec<(u8, Vec<u64>, u32)> = Vec::new();
+    for s in stages {
+        // Never pre-mark a writing stage's UAV reads under an earlier stage's
+        // `STORES=false` context; only fold read-only stages (`!stores`).
+        if s.translated().stores {
+            continue;
+        }
+        for tp in &s.plan.tables {
+            if tp.named_bits.is_empty() {
+                continue;
+            }
+            if let Some((_, bits, count)) = out.iter_mut().find(|(slot, _, _)| *slot == tp.slot) {
+                if bits.len() < tp.named_bits.len() {
+                    bits.resize(tp.named_bits.len(), 0);
+                }
+                for (dst, &src) in bits.iter_mut().zip(&tp.named_bits) {
+                    *dst |= src;
+                }
+                *count += 1;
+            } else {
+                out.push((tp.slot, tp.named_bits.clone(), 1));
+            }
+        }
+    }
+    out.into_iter()
+        .filter(|(_, _, count)| *count >= 2)
+        .map(|(slot, bits, _)| (slot, bits))
+        .collect()
 }
 
 pub(super) fn precompute_stage_masks(stages: &[Stage]) -> (u64, u64) {
@@ -1516,6 +1628,7 @@ impl HostPipeline {
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             let (writes_buffers, stores_buffers, rr_view, rr_hit_distance) = precompute_stage_flags(&bound);
             let (used_root_mask, used_table_mask) = precompute_stage_masks(&bound);
+            let merged_table_bits = precompute_merged_table_bits(&bound);
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -1545,6 +1658,7 @@ impl HostPipeline {
                 used_table_mask,
                 corner_vertices: std::sync::atomic::AtomicU32::new(0),
                 first_bind: FirstBind::default(),
+                merged_table_bits,
             });
         }
         let Some(g) = g else {
@@ -1609,6 +1723,7 @@ impl HostPipeline {
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             let (writes_buffers, stores_buffers, rr_view, rr_hit_distance) = precompute_stage_flags(&bound);
             let (used_root_mask, used_table_mask) = precompute_stage_masks(&bound);
+            let merged_table_bits = precompute_merged_table_bits(&bound);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -1638,6 +1753,7 @@ impl HostPipeline {
                 used_table_mask,
                 corner_vertices: std::sync::atomic::AtomicU32::new(0),
                 first_bind: FirstBind::default(),
+                merged_table_bits,
             });
         }
 
@@ -1804,6 +1920,7 @@ impl HostPipeline {
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         let (writes_buffers, stores_buffers, rr_view, rr_hit_distance) = precompute_stage_flags(&bound);
         let (used_root_mask, used_table_mask) = precompute_stage_masks(&bound);
+        let merged_table_bits = precompute_merged_table_bits(&bound);
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -1838,6 +1955,7 @@ impl HostPipeline {
             used_table_mask,
             corner_vertices: std::sync::atomic::AtomicU32::new(0),
             first_bind: FirstBind::default(),
+            merged_table_bits,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

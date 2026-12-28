@@ -1,6 +1,6 @@
-# SandyPascal Edition · v1.0.7 Beta
+# SandyPascal Edition · v1.0.8 Beta
 
-[English](README.md) · **[Скачать ZIP (v1.0.7)](https://github.com/alerthw/SandyPascal/releases/download/v1.0.7/SandyPascal-v1.0.7-win64.zip)** · [Описание релиза](https://github.com/alerthw/SandyPascal/releases/tag/v1.0.7)
+[English](README.md) · **[Скачать ZIP (v1.0.8)](https://github.com/alerthw/SandyPascal/releases/download/v1.0.8/SandyPascal-v1.0.8-win64.zip)** · [Описание релиза](https://github.com/alerthw/SandyPascal/releases/tag/v1.0.8)
 
 Неофициальный лаунчер и адаптированный runtime VODKA для Windows x64. Помогает выбрать видеокарту и режим совместимости для процессоров без AVX2 и видеокарт без Mesh Shaders. Проект не связан с Rockstar Games или Take-Two.
 
@@ -9,20 +9,20 @@
 
 ![Главное окно](docs/home-ru.png)
 
-## Обновление до 1.0.7
+## Обновление до 1.0.8
 
 Распакуйте полный ZIP в новую папку (или воспользуйтесь автообновлением в лаунчере). Лаунчер, runtime и шейдеры должны быть одной версии. Существующий кэш шейдеров и DirectStorage подхватывается автоматически с **0% перекомпиляции**.
 
-**Что нового в 1.0.7 (Hybrid 32 Universal):**
-- **Универсальный автоподбор Mesh Shaders под любые GPU:** В комплект входит single-step corner `meshemu` для видеокарт без аппаратных Mesh Shaders (NVIDIA Pascal GTX 10 / P106, AMD Polaris RX 400–500, RDNA 1 RX 5000), при этом на современных картах с нативными Mesh Shaders (RTX 20–50, GTX 16, RX 6000–9000, Intel Arc A/B) и под Wine/Proton (`vkd3d-proton`) прокси автоматически отключается по аппаратной проверке `D3D12_OPTIONS7`.
-- **Исправлена утечка `+75 МБ/мин` в `Pool::Bind` и вылет на пресете Ultra:** Ограниченные пулы `CardConstPool` (32 МБ) и `IndirectSparePool` (32 МБ) сразу возвращают неиспользуемые буферы `HostList`, устраняя линейный рост VRAM/commit и OOM-вылеты на системах с 16 ГБ RAM и 6–8 ГБ VRAM.
-- **Двуязычное меню F10 (EN / RU) и OOM-безопасные пресеты:** Внутриигровое меню **F10** теперь следует языку лаунчера (`LARP_LANG=en|ru`) или локали Windows, а пресеты High/Ultra безопасно укладываются в 8 ГБ VRAM с мгновенным пересчётом мипов.
-- **Чистые отражения и предзагрузка пайплайнов без провалов геометрии:** Убраны кубические 8×8 и кислотные/радужные отражения (фильтрация `RayMiss`, `chroma_scrub`, живой переключатель День/Ночь в F10), снижен порог RAM для предзагрузки `drawn-pipelines.txt` до 1 ГБ, а небезопасный пропуск depth-prepass PSO выключен по умолчанию.
-- **Стабильность CPU, Intel Arc 6 ГБ и 4C/8T:** Включены `LARP_USER_EVENT=1`, `LARP_USER_SEMAPHORE=1`, `LARP_TEXTURE_AT_CACHE=1`, `LARP_ADAPTIVE_MIP_LIMITS=1`, `LARP_PSO_PREBIND=1`, лимит `LARP_KEPT_MIPS_MB=64` на всех картах `<= 6 ГБ` VRAM (включая Intel Arc A380 и P106-100) и `128` на `<= 16 ГБ` RAM, плюс исправлен случайный стартовый краш `int3` (`view_constants_written`).
+**Что нового в 1.0.8:**
+- **Железобетонный звук без прерываний (даже при 1 FPS):** Изолирует `audEngine` и `larp-dsp` через Windows MMCSS `"Pro Audio"` + `TIME_CRITICAL` на выделенном аудио-ядре (`6C+`, без жёсткой привязки на `4C`), держит XMA-декодеры (`2/3/4` воркера по CPU) и `larp-frame-pacer` на `HIGHEST` (не вытесняют реалтайм-звук), увеличивает буферы кольца/XMA до `500 мс` и добавляет аварийный обход DSP по дедлайну `5.0 мс`.
+- **Исправлен вылет на загрузке из v1.0.7 на GTX 1060 / 4-ядерных CPU:** Устранена паника `heapfeed.rs` (`single_overlap` на невыровненных чанках) и заменена схема `heap_scatter=1 / heap_gap=8192` на стабильную `heap_scatter=0 / heap_gap=4096` + быстрый проход `is_sorted_by_key`.
+- **Ограничитель воркеров RAGE (`LARP_RAGE_WORKERS=auto`, фикс Issue #7):** Автоматически ограничивает 14-поточный пул RAGE (`2` на 4T, `3` на 8T, `4` на 12T, `5` на 16T, `8` на 17T+), убирая голодание CPU, борьбу за кэш-линию и периодические 1–2-секундные микрофризы на 4C/8T (i7-3770K) и 8C/16T (Xeon).
+- **Убраны `40–79 мс` WDDM-фризы `copy_queue.Signal()` и спайки `sparse`:** Удалён дублирующий вызов `signal_copies()` (`tile_sig_us` упал с `8.7 мс` до `0.13 мс`), гарантирован строгий порядок `prelude -> copy_queue` без мерцания моделей, ограничен фоновый `unmap` во время стриминга.
+- **Улучшения GPU и лаунчера:** Автосинхронизация `meshemu/skip-shadows.txt` при `shadow_rendering = off`, добавлен безопасный live-пресет `Буст FPS` в меню F10, уточнена диагностика GPU на Windows (**AMD Polaris RX 400/500** на Windows Adrenalin не поддерживает D3D12 Enhanced Barriers и аппаратный Wave32 — на Windows поддерживаются NVIDIA GTX 10xx+/RTX/P106, AMD RX 5000+ и Intel Arc; Polaris требует Linux Mesa RADV + `vkd3d-proton`).
 
 ## Первый запуск
 
-1. **Скачайте и откройте SandyPascal.exe.** Внутри уже есть runtime. При первом запуске программа распакует его в %LOCALAPPDATA%\SandyPascalEdition\versions\1.0.5. Для одиночного EXE нужен .NET Framework 4.8.
+1. **Скачайте и распакуйте `SandyPascal-v1.0.8-win64.zip`, затем откройте `SandyPascal.exe`.** Держите папки `runtime` и `sp-probe.exe` рядом с лаунчером. Права администратора не требуются.
 2. **Проверьте найденную папку** или нажмите «Выбрать файл…» и укажите game_scarlett_master.exe. Оставьте автоматические настройки и нажмите «Подтвердить и продолжить».
 3. **Нажмите «Играть».** Папка сохранится для этого ПК. Первая подготовка шейдеров и графических конвейеров может занять время. F9 показывает статистику, F10 открывает настройки.
 

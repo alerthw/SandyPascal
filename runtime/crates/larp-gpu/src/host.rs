@@ -4769,6 +4769,9 @@ struct Sent {
     layers: Vec<crate::cardzones::Layer>,
     /// How its lists were sent (`crate::cardzones::sent_at`).
     sent_at: crate::cardzones::Sending,
+    /// Hybrid 37: frame-end coalesced copy-backs flushed with an `own` (Present) flight.
+    deferred_texture_backs: Vec<crate::copyback::Back>,
+    deferred_readback_backs: Vec<crate::copyback::readbacks::Back>,
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -4792,6 +4795,9 @@ struct Flight {
     layers: Vec<crate::cardzones::Layer>,
     /// As [`Sent`]'s.
     sent_at: crate::cardzones::Sending,
+    /// Hybrid 37: frame-end coalesced copy-backs landed when this flight completes.
+    deferred_texture_backs: Vec<crate::copyback::Back>,
+    deferred_readback_backs: Vec<crate::copyback::readbacks::Back>,
 }
 
 impl Flight {
@@ -7232,32 +7238,46 @@ fn unified_prelude_on() -> bool {
     })
 }
 
-/// Hybrid 24 (`LARP_PRELUDE_UPLOADS=0/1/all`, default `all`): folds small
-/// `copy_send` buffer uploads (`small_send`, `heap_send` fallback, and in
-/// `all` mode `pieces_send`) directly onto `PreludeSends::active` on the
-/// `GRAPHICS` queue — eliminating `copy_queue` round-trips, `copy_fence`
-/// signals, and `tiles_fence`/`copy_fence` waits during gameplay.
+/// Hybrid 24 / v1.0.8 (`LARP_PRELUDE_UPLOADS=0/small/medium/all/<kb>`, default `small` = 256 KB):
+/// folds small coalesced `copy_send` buffer uploads (`<= 256 KB` by default) directly
+/// onto `PreludeSends::active` on the `GRAPHICS` queue using hardware `CopyBufferRegion`
+/// while routing larger uploads onto the async DMA Copy Engine (with strict prelude
+/// flush ordering on spillover so writes never reorder).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreludeUploads {
     Off,
     Small,
+    Medium,
     All,
+    CustomKb(u64),
 }
 
 impl PreludeUploads {
     fn parse(raw: Option<&str>) -> Self {
-        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-            Some("0" | "off" | "false" | "no") => Self::Off,
-            Some("1" | "small") => Self::Small,
-            _ => Self::All,
+        let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Small;
+        };
+        let lower = s.to_ascii_lowercase();
+        match lower.as_str() {
+            "0" | "off" | "false" | "no" => Self::Off,
+            "1" | "on" | "true" | "small" => Self::Small,
+            "medium" | "med" => Self::Medium,
+            "all" => Self::All,
+            other => match other.parse::<u64>() {
+                Ok(0) => Self::Off,
+                Ok(kb) => Self::CustomKb(kb.min(32 * 1024)),
+                Err(_) => Self::Small,
+            },
         }
     }
 
     fn max_bytes(self) -> u64 {
         match self {
             Self::Off => 0,
-            Self::Small => 2 * 1024 * 1024,
+            Self::Small => 256 * 1024,
+            Self::Medium => 2048 * 1024,
             Self::All => 16 * 1024 * 1024,
+            Self::CustomKb(kb) => kb.saturating_mul(1024),
         }
     }
 }
@@ -7266,7 +7286,7 @@ fn prelude_uploads_mode() -> PreludeUploads {
     static MODE: OnceLock<PreludeUploads> = OnceLock::new();
     *MODE.get_or_init(|| {
         let mode = PreludeUploads::parse(std::env::var("LARP_PRELUDE_UPLOADS").ok().as_deref());
-        tracing::info!(?mode, max_mb = mode.max_bytes() / (1024 * 1024), "Hybrid24 prelude_uploads initialized");
+        tracing::info!(?mode, max_kb = mode.max_bytes() / 1024, "Hybrid39.1 prelude_uploads initialized");
         mode
     })
 }
@@ -7281,6 +7301,11 @@ struct PreludeSends {
     /// once right before `ExecuteCommandLists` or before any externally-closed
     /// list is pushed.
     active: Option<(Small, u64, Vec<std::sync::Arc<crate::shadow::Shadow>>)>,
+    /// True once `copy_uploads()` has folded at least one copy onto `active`.
+    /// Any later spillover onto `copy_queue` must flush `PreludeSends` first so
+    /// chronological write order between graphics-folded copies and copy-queue
+    /// copies is strictly preserved.
+    has_folded_copies: bool,
     /// At least one mip `Shows` awaits publication after `ExecuteCommandLists`.
     mips_pending: bool,
     heap_scatter: Option<&'static HeapScatter>,
@@ -7331,11 +7356,9 @@ impl PreludeSends {
         self.lists.push(Some(list));
     }
 
-    /// Hybrid 24 (`LARP_PRELUDE_UPLOADS`): records a coalesced `CopyUp` batch
-    /// directly onto the open `GRAPHICS` prelude list, transitioning every
-    /// destination buffer back from `COPY_DEST` to `COMMON` so subsequent
-    /// prelude helpers and title command lists observe the copied bytes.
-    /// Returns `false` if the batch is too large or unified prelude is off.
+    /// Hybrid 24 / Hybrid 39.1 (`LARP_PRELUDE_UPLOADS`): records a coalesced `CopyUp`
+    /// batch directly onto the open `GRAPHICS` prelude list, transitioning every
+    /// destination buffer back from `COPY_DEST` to `COMMON` immediately.
     fn copy_uploads<R: std::borrow::Borrow<ID3D12Resource>>(
         &mut self,
         host: &Host,
@@ -7368,8 +7391,15 @@ impl PreludeSends {
             return false;
         };
         let mut counts = [0u64; 2 * COPY_CLASSES];
-        let mut seen: FastSet<usize> = FastSet::with_capacity_and_hasher(copies.len().min(64), Default::default());
-        let mut to_common: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+        thread_local! {
+            static PRELUDE_SEEN: std::cell::RefCell<FastSet<usize>> = std::cell::RefCell::new(FastSet::default());
+            static PRELUDE_BARRIERS: std::cell::RefCell<Vec<D3D12_RESOURCE_BARRIER>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut seen = PRELUDE_SEEN.take();
+        seen.clear();
+        let mut to_common = PRELUDE_BARRIERS.take();
+        to_common.clear();
         // SAFETY: `list` is an open graphics command list held by `PreludeSends`;
         // callers retire source and destination buffers under submission `number`.
         let recorded = unsafe {
@@ -7394,9 +7424,14 @@ impl PreludeSends {
                 Ok(())
             })
         };
+        seen.reuse();
+        PRELUDE_SEEN.set(seen);
+        to_common.clear();
+        PRELUDE_BARRIERS.set(to_common);
         if let Err(e) = recorded {
             fail(format_args!("prelude uploads could not be recorded on the graphics queue ({e})"));
         }
+        self.has_folded_copies = true;
         host.sends_made.store(true, Ordering::Relaxed);
         for (counter, count) in COPY_COUNTS.iter().zip(counts) {
             if count != 0 {
@@ -7411,7 +7446,7 @@ impl PreludeSends {
             tracing::info!(
                 calls = 120,
                 avg_kb = (bytes / 1024) as f64 / 120.0,
-                "Hybrid24 prelude uploads folded onto graphics"
+                "Hybrid39.1 prelude uploads folded onto graphics"
             );
         }
         true
@@ -7921,10 +7956,25 @@ impl Host {
                         } else {
                             D3D12_RESOURCE_STATE_GENERIC_READ
                         };
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            ..Default::default()
-                        }]);
+                        // Hybrid 37: targeted per-buffer UAV barriers instead of global NULL UAV stall.
+                        let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(fills.len());
+                        for (_, _, shadow, _, _) in &fills {
+                            if chunks.insert(shadow.buffer.as_raw() as usize) {
+                                uav_barriers.push(D3D12_RESOURCE_BARRIER {
+                                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                            pResource: std::mem::ManuallyDrop::new(std::mem::transmute_copy(&shadow.buffer)),
+                                        }),
+                                    },
+                                });
+                            }
+                        }
+                        if !uav_barriers.is_empty() {
+                            list.ResourceBarrier(&uav_barriers);
+                        }
+                        chunks.clear();
                         for (chunk, at, shadow, from, len) in fills {
                             list.CopyBufferRegion(&chunk, at, &shadow.buffer, from, len);
                             if chunks.insert(chunk.as_raw() as usize) {
@@ -8004,6 +8054,12 @@ impl Host {
                     .as_deref_mut()
                     .is_some_and(|p| p.copy_uploads(self, number, &copies, mode.max_bytes()));
             if !folded {
+                if let Some(batch) = coalesce.as_deref_mut()
+                    && batch.has_folded_copies
+                {
+                    batch.has_folded_copies = false;
+                    self.flush_prelude_sends(batch);
+                }
                 self.copies_behind_tiles();
                 self.copy_send(number, &copies);
             }
@@ -8054,11 +8110,24 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                // What shaders of submissions before wrote, first.
-                list_ref.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                // What shaders of submissions before wrote, first (targeted per-buffer UAV barriers).
+                let mut uav_seen: FastSet<usize> = FastSet::with_capacity_and_hasher(owned.len(), Default::default());
+                let uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = owned
+                    .iter()
+                    .filter(|send| uav_seen.insert(send.copy.buffer.as_raw() as usize))
+                    .map(|send| D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(std::mem::transmute_copy(&send.copy.buffer)),
+                            }),
+                        },
+                    })
+                    .collect();
+                if !uav_barriers.is_empty() {
+                    list_ref.ResourceBarrier(&uav_barriers);
+                }
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list_ref.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
@@ -8137,9 +8206,11 @@ impl Host {
                 }
             }
             if let Some(batch) = prelude.as_deref_mut()
-                && batch.heap_scatter.is_some()
+                && (batch.heap_scatter.is_some() || batch.has_folded_copies)
             {
+                batch.has_folded_copies = false;
                 self.flush_prelude_sends(batch);
+                self.copies_behind_tiles();
             }
             if let Some(scatter) = HEAP_SCATTER.get().and_then(Option::as_ref) {
                 scatter.before_heap_copy(self);
@@ -8245,7 +8316,22 @@ impl Host {
         });
         let used_groups = group_srcs.len();
         let entries_len: usize = entry_vecs[..used_groups].iter().map(Vec::len).sum();
-        if (entries_len == 0 && unaligned.is_empty()) || entries_len > MAX_SCATTER_ENTRIES {
+        // Hybrid 37 (`LARP_HEAP_SCATTER_MAX_KB`, default 0 = unlimited; opt-in cap
+        // when explicitly testing partial scatter fallback):
+        let max_scatter_bytes = {
+            static CAP: OnceLock<u64> = OnceLock::new();
+            *CAP.get_or_init(|| {
+                std::env::var("LARP_HEAP_SCATTER_MAX_KB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map(|kb| kb.saturating_mul(1024))
+                    .unwrap_or(0)
+            })
+        };
+        if (entries_len == 0 && unaligned.is_empty())
+            || entries_len > MAX_SCATTER_ENTRIES
+            || (max_scatter_bytes != 0 && sent_bytes > max_scatter_bytes)
+        {
             sources.reuse();
             SCATTER_SOURCES.set(sources);
             SCATTER_ENTRIES.set(entry_vecs);
@@ -8344,11 +8430,20 @@ impl Host {
                 }
                 list_ref.ResourceBarrier(&[transition(dst, state, D3D12_RESOURCE_STATE_COMMON)]);
                 if !ahead {
-                    // Later lists in this batch may read through a typed
-                    // alias placed over the fed heap at another alignment.
+                    // Hybrid 37: targeted aliasing barrier on `dst` instead of a global
+                    // NULL -> NULL aliasing barrier that flushes all L2 caches and drains
+                    // unrelated 3D pipeline state on NVIDIA Pascal.
                     list_ref.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-                        ..Default::default()
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Aliasing: std::mem::ManuallyDrop::new(
+                                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_ALIASING_BARRIER {
+                                    pResourceBefore: std::mem::ManuallyDrop::new(std::mem::transmute_copy(dst)),
+                                    pResourceAfter: std::mem::ManuallyDrop::new(None),
+                                },
+                            ),
+                        },
                     }]);
                 }
                 if use_unified {
@@ -8557,9 +8652,16 @@ impl Host {
         }
         crate::sparse::send(self);
         let mode = prelude_uploads_mode();
-        let folded = mode == PreludeUploads::All
-            && prelude.is_some_and(|p| p.copy_uploads(self, number, &copies, mode.max_bytes()));
+        let mut prelude = prelude;
+        let folded = mode != PreludeUploads::Off
+            && prelude.as_deref_mut().is_some_and(|p| p.copy_uploads(self, number, &copies, mode.max_bytes()));
         if !folded {
+            if let Some(batch) = prelude.as_deref_mut()
+                && batch.has_folded_copies
+            {
+                batch.has_folded_copies = false;
+                self.flush_prelude_sends(batch);
+            }
             self.copies_behind_tiles();
             self.copy_send(number, &copies);
         }
@@ -8830,10 +8932,21 @@ impl Host {
             list
         };
         let list_ref: &ID3D12GraphicsCommandList = &list_owned;
-        let mut seen: Vec<Seen> = Vec::new();
-        let mut seen_idx: FastMap<usize, usize> = FastMap::default();
+        thread_local! {
+            static MIPS_SEEN_IDX: std::cell::RefCell<FastMap<usize, usize>> =
+                std::cell::RefCell::new(FastMap::default());
+            static MIPS_BARRIERS: std::cell::RefCell<Vec<D3D12_RESOURCE_BARRIER>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+            static MIPS_WAVE_STATE: std::cell::RefCell<Vec<Option<D3D12_RESOURCE_STATES>>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+            static MIPS_WAVE_TOUCHED: std::cell::RefCell<Vec<usize>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut seen: Vec<Seen> = Vec::with_capacity(ops.len().min(64));
+        let mut seen_idx = MIPS_SEEN_IDX.take();
+        seen_idx.clear();
         let mut shows = Vec::new();
-        let mut buffers = Vec::new();
+        let mut buffers = Vec::with_capacity(ops.len());
         let mut gpu_holds = Vec::new();
         // Pre-resolve every op's texture index once in O(1) so wave-batched
         // barriers can run without re-hashing or re-allocating.
@@ -8872,15 +8985,19 @@ impl Host {
                 }
             }
         }
+        let mut barriers = MIPS_BARRIERS.take();
+        barriers.clear();
+        let mut wave_state = MIPS_WAVE_STATE.take();
+        wave_state.clear();
+        wave_state.resize(seen.len(), None);
+        let mut wave_touched = MIPS_WAVE_TOUCHED.take();
+        wave_touched.clear();
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                let mut barriers = Vec::new();
-                let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; seen.len()];
-                let mut wave_touched: Vec<usize> = Vec::new();
-                let mut wave_ops: Vec<ResolvedOp> = Vec::new();
+                let mut wave_ops: Vec<ResolvedOp> = Vec::with_capacity(resolved.len());
                 let flush_wave = |seen: &mut [Seen],
                                   wave_state: &mut [Option<D3D12_RESOURCE_STATES>],
                                   wave_touched: &mut Vec<usize>,
@@ -9028,6 +9145,14 @@ impl Host {
                 Ok(())
             })()
         };
+        seen_idx.reuse();
+        MIPS_SEEN_IDX.set(seen_idx);
+        barriers.clear();
+        MIPS_BARRIERS.set(barriers);
+        wave_state.clear();
+        MIPS_WAVE_STATE.set(wave_state);
+        wave_touched.clear();
+        MIPS_WAVE_TOUCHED.set(wave_touched);
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
         }
@@ -10350,6 +10475,12 @@ impl Host {
                         crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
                     }
                     crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
+                    if !flight.deferred_texture_backs.is_empty() {
+                        crate::copyback::ran(flight.deferred_texture_backs);
+                    }
+                    if !flight.deferred_readback_backs.is_empty() {
+                        crate::copyback::readbacks::land(flight.deferred_readback_backs);
+                    }
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
@@ -11024,6 +11155,8 @@ impl Host {
                 touch: sent.touch,
                 layers: sent.layers,
                 sent_at: sent.sent_at,
+                deferred_texture_backs: sent.deferred_texture_backs,
+                deferred_readback_backs: sent.deferred_readback_backs,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
             *flying >= LATE_MOST
@@ -11121,6 +11254,8 @@ impl Host {
                 touch: sent.touch,
                 layers: sent.layers,
                 sent_at: sent.sent_at,
+                deferred_texture_backs: sent.deferred_texture_backs,
+                deferred_readback_backs: sent.deferred_readback_backs,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
         }
@@ -11227,9 +11362,17 @@ impl Host {
         // of is named by no list, and nothing runs now (behind flights the
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
+        // Hybrid 37: throttle per-submission `sweepfree::sweep()` to once per frame
+        // (and on `own`/Present or synchronous submits) instead of ~10×/frame.
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SWEPT_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let cur_frame = crate::frame::current();
+        let frame_sweep_due = own || !late || SWEPT_FRAME.load(Ordering::Relaxed) != cur_frame;
         if sweepfree::enabled() {
-            sweepfree::sweep();
+            if frame_sweep_due {
+                SWEPT_FRAME.store(cur_frame, Ordering::Relaxed);
+                sweepfree::sweep();
+            }
         } else if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
@@ -11253,7 +11396,10 @@ impl Host {
         // lists that may read them run.
         crate::descriptor::make_waiting();
         // The title's freed view slots whose lists have finished go back to its pool.
-        crate::slotfree::send();
+        // Hybrid 37: run at frame boundaries (or sync/Present) to avoid 10×/frame lock contention.
+        if frame_sweep_due {
+            crate::slotfree::send();
+        }
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
@@ -11362,10 +11508,17 @@ impl Host {
                 self.small_send(this_submission, prelude_sends.as_mut());
                 crate::submitzones::add_small_sub(crate::submitzones::SMALL_OWNED, t);
             }
-            let t = std::time::Instant::now();
-            self.signal_copies();
-            crate::submitzones::add_small_sub(crate::submitzones::SMALL_SIG_TILES, t);
-            crate::hybrid16::TILE_SIG_US.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            // Hybrid 39: skip the duplicate early `copy_queue.Signal()` when
+            // `prelude_uploads` is folding normal uploads onto graphics; the
+            // single `signal_copies()` at the end of submission prep handles
+            // any rare >16 MiB copy-queue spillover in one WDDM round-trip
+            // (eliminating 7.3-8.7 ms/f `tile_sig_us` stalls and 40-79 ms hitches).
+            if !scatter_coalesced {
+                let t = std::time::Instant::now();
+                self.signal_copies();
+                crate::submitzones::add_small_sub(crate::submitzones::SMALL_SIG_TILES, t);
+                crate::hybrid16::TILE_SIG_US.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
         }
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
@@ -11568,9 +11721,15 @@ impl Host {
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
-        if !own {
-            crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
-        }
+        // Hybrid 37: mid-frame async Graphics submissions defer readbacks to
+        // frame-end (`own == true` Present) to avoid 3.6×/frame WDDM PCIe bubbles.
+        let (deferred_texture_backs, deferred_readback_backs) = if !own {
+            let defer = late && queue == crate::queues::GRAPHICS;
+            crate::copyback::behind(self, runs, this_submission, defer, &mut noted.moves, &mut tail);
+            (Vec::new(), Vec::new())
+        } else {
+            crate::copyback::flush_deferred(self, runs, this_submission, &mut noted.moves, &mut tail)
+        };
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
@@ -11854,6 +12013,8 @@ impl Host {
                 touch,
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
                 sent_at: crate::cardzones::sent_at(),
+                deferred_texture_backs,
+                deferred_readback_backs,
             };
             sendprep::sent(&sent, runs.len());
             working(was_working);
@@ -12043,6 +12204,12 @@ impl Host {
             for &(at, what, bytes) in &list.deferred().writes {
                 what.write(at as *mut u8, bytes);
             }
+        }
+        if !deferred_texture_backs.is_empty() {
+            crate::copyback::ran(deferred_texture_backs);
+        }
+        if !deferred_readback_backs.is_empty() {
+            crate::copyback::readbacks::land(deferred_readback_backs);
         }
         self.log_messages();
         lists.clear();
@@ -18507,16 +18674,20 @@ mod prelude_sends_tests {
     #[test]
     fn prelude_uploads_mode_parses_all_values() {
         use super::PreludeUploads;
-        assert_eq!(PreludeUploads::parse(None), PreludeUploads::All);
-        assert_eq!(PreludeUploads::parse(Some("")), PreludeUploads::All);
+        assert_eq!(PreludeUploads::parse(None), PreludeUploads::Small);
+        assert_eq!(PreludeUploads::parse(Some("")), PreludeUploads::Small);
         assert_eq!(PreludeUploads::parse(Some("all")), PreludeUploads::All);
         assert_eq!(PreludeUploads::parse(Some("1")), PreludeUploads::Small);
+        assert_eq!(PreludeUploads::parse(Some("medium")), PreludeUploads::Medium);
         assert_eq!(PreludeUploads::parse(Some("small")), PreludeUploads::Small);
+        assert_eq!(PreludeUploads::parse(Some("1024")), PreludeUploads::CustomKb(1024));
         assert_eq!(PreludeUploads::parse(Some("0")), PreludeUploads::Off);
         assert_eq!(PreludeUploads::parse(Some("OFF")), PreludeUploads::Off);
         assert_eq!(PreludeUploads::parse(Some("false")), PreludeUploads::Off);
         assert_eq!(PreludeUploads::All.max_bytes(), 16 * 1024 * 1024);
-        assert_eq!(PreludeUploads::Small.max_bytes(), 2 * 1024 * 1024);
+        assert_eq!(PreludeUploads::Medium.max_bytes(), 2048 * 1024);
+        assert_eq!(PreludeUploads::Small.max_bytes(), 256 * 1024);
+        assert_eq!(PreludeUploads::CustomKb(1024).max_bytes(), 1024 * 1024);
         assert_eq!(PreludeUploads::Off.max_bytes(), 0);
     }
 

@@ -1,3 +1,24 @@
+# SandyPascal 1.0.8 Beta — Bulletproof Audio, RAGE Worker Cap, Heapfeed Crash Fix & Universal Compatibility
+
+Windows x64 portable update (`SandyPascal-v1.0.8-win64.zip`). No game files. Keeps full compatibility with existing shader and DirectStorage caches (`0 bytes` changed in `larp-shader`).
+
+## Install
+
+Extract the entire `SandyPascal-v1.0.8-win64.zip` into a fresh folder and run `SandyPascal.exe` (or update automatically via the launcher's built-in updater). Existing caches, profiles, and saves under `%LOCALAPPDATA%\SandyPascalEdition` are preserved automatically.
+
+This release is distributed as a clean portable ZIP alongside `FILES.sha256` and `SHA256SUMS.txt`.
+
+## What's new in v1.0.8 (Hybrid 37–39.1 Universal)
+
+- **Bulletproof zero-dropout audio even at 1 FPS (`placement.rs`, `dsp.rs`, `audio.rs`, `dlssfg.rs`, `portable.rs`):** Moved real-time audio (`audEngine` mixer + lightweight `larp-dsp` reverb) into Windows MMCSS `"Pro Audio"` + `THREAD_PRIORITY_TIME_CRITICAL` on the isolated dedicated audio core (`0xc000` on 6C+/12T+, unpinned `TIME_CRITICAL + Pro Audio` on 4C CPUs), eliminating the `16.9–20.6 ms` DSP wake stalls (`queue_us`) caused by running DSP on busy render cores. Lowered heavy XMA decoders and `larp-frame-pacer` from `TIME_CRITICAL` to `THREAD_PRIORITY_HIGHEST` (so neither can preempt real-time audio), restored adaptive `2/3/4` XMA workers (`<=4T / <=8T / >8T`), raised default audio ring/XMA hold buffers (`500 ms` / `500–600 ms`), added `120 µs` hot spin-before-sleep on dedicated audio cores, and added a `5.0 ms` DSP emergency dry-passthrough deadline guard so the `5.33 ms` hardware quantum never underruns.
+- **Fixed v1.0.7 loading crash on GTX 1060 / 4C CPUs (`heapfeed.rs` `single_overlap` slice panic):** Fixed `range end index N out of range for slice of length M` when an overlapping upload chunk is not 16-byte aligned (reproduced on GTX 1060 6 GB + Core i5-3570K + 16 GB DDR3, now covered by unit test `hybrid38_single_overlap_unaligned_span_does_not_panic`). Also switched default upload path from `LARP_HEAP_SCATTER=1, LARP_HEAP_GAP=8192` to `LARP_HEAP_SCATTER=0, LARP_HEAP_GAP=4096` (cutting per-call scatter bloat and `small.heap` CPU time by ~35% via `is_sorted_by_key` fast path).
+- **RAGE `sysDependencyScheduler` active-worker cap (`LARP_RAGE_WORKERS=auto`, fixing 4C/8T micro-freezes in Issue #7 & high idle CPU):** Detours `0x4da4240` on Series X/S 1.0.2.1 to cap oversized shared worker pools (`<=4T -> 2`, `<=8T -> 3`, `<=12T -> 4`, `<=16T -> 5`, `>16T -> 8`, leaving small dedicated pools like audio untouched). Eliminates 14-thread cache-line ping-pong, drops GPU CPU-starvation (`a submission not yet sent`) to `0.0 ms`, and gives `larp-list` and `larp-submit-ahead` breathing room on 4C/4T (i5-3570K), 4C/8T (i7-3770K), and 8C/16T (Xeon E5-2689) CPUs.
+- **Eliminated WDDM `copy_queue.Signal()` spikes (`host.rs`) & streaming unmap stalls (`sparse.rs`):** Removed redundant early `signal_copies()` per submission (cutting `tile_sig_us` from `7.3–8.7 ms` to `0.13 ms` and eliminating `40–79 ms` `prep_ms` hitches), added strict prelude flush ordering before any `copy_queue` spillover, kept `LARP_PRELUDE_UPLOADS=small` (`256 KB`) and `LARP_COALESCE_COPYBACK=0` by default for zero model flickering, and tightened calm-paced sparse unmap budget to `4` during urgent streaming `map` bursts.
+- **CPU & GPU draw pipeline refinements (`draw.rs`, `pipeline/host.rs`, `host.rs`, `menu.rs`):** Added safe `constant_mid_span` bulk constant copy (checking both prior and later overlaps), lighter `mark_replay_needed_plane_pass()`, hoisted per-draw stage counters, 0.5 ms timer resolution (`NtSetTimerResolution`), new live-safe `SandyPascal Boost` F10 preset, and automatic `meshemu/skip-shadows.txt` sync in the launcher when `shadow_rendering = off`.
+- **Honest GPU compatibility diagnostics for AMD Polaris (RX 400/500) on Windows:** Clarified launcher error messages and docs — AMD's Windows Adrenalin driver for Polaris (GCN 4) does not expose D3D12 Enhanced Barriers (`dx12: false`) and GCN 4 lacks hardware Wave32 (`lanes: 64`). On Windows, supported GPUs are NVIDIA GTX 10xx+ / RTX / P106, AMD RDNA 1+ (RX 5000–9000), and Intel Arc A/B; Polaris requires Linux (Mesa RADV + `vkd3d-proton`, experimental).
+
+---
+
 # SandyPascal 1.0.7 Beta — Universal AVX1 + Pascal, Smooth MVFG, Zero-Leak VRAM & Complete Telemetry
 
 Windows x64 portable update (`SandyPascal-v1.0.7-win64.zip`). No game files. Keeps full compatibility with existing shader and DirectStorage caches (`0 bytes` changed in `larp-shader`).

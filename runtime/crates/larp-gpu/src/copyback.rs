@@ -41,10 +41,8 @@
 //! title memory with what the layer last left there: a CPU write (the vfx
 //! triangle collection's seed) goes up whole to the card.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-#[cfg(feature = "diagnostics")]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::host::{Host, HostList, SubmissionTail};
 use crate::resource::HostTexture;
@@ -208,29 +206,60 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
-/// Records into the tail of submission `number` of `runs` to copy each texture
-/// read through a readback buffer that their lists wrote (and each asked
-/// for since the last submission) into its buffer (`buffers`), and the
-/// readback objects' ranges they wrote (`readbacks`), leaving each texture
-/// in the layouts it has. Called once the runs' layouts are applied
-/// (`crate::host` `HostList::layouts_submitted`), so each host texture's
-/// layouts are those the runs leave it in. The textures it takes to the
-/// copy layout and back go into `moved` (by host copy), for the order
-/// between the host queues.
-pub(crate) fn behind<'a>(
-    host: &Host,
+/// Opt-in (`LARP_COALESCE_COPYBACK=1`, default OFF):
+/// defers mid-frame Graphics readback copies to frame-end (Present).
+/// Kept OFF by default because deferring mid-frame visibility/occlusion readbacks
+/// past later aliased render passes causes model flickering in GTA VI.
+pub(crate) fn coalesce_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !cfg!(feature = "diagnostics")
+            && std::env::var("LARP_COALESCE_COPYBACK")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+#[derive(Default)]
+struct Deferred {
+    textures: Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>,
+    readbacks: Vec<readbacks::DeferredWrite>,
+}
+
+static DEFERRED: Mutex<Deferred> = Mutex::new(Deferred {
+    textures: Vec::new(),
+    readbacks: Vec::new(),
+});
+
+fn merge_textures(
+    dst: &mut Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>,
+    incoming: Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>,
+) {
+    for (k, copy) in incoming {
+        if let Some((_, existing)) = dst.iter_mut().find(|(ek, _)| Arc::ptr_eq(ek, &k)) {
+            *existing = copy;
+        } else {
+            dst.push((k, copy));
+        }
+    }
+}
+
+/// Records `kept` texture copies and `buffer_copies` readback buffer copies into
+/// `tail`, returning their landing trackers.
+fn record_batch<'a>(
     runs: &[&'a HostList],
-    number: u64,
     moved: &mut Vec<usize>,
     tail: &mut Option<SubmissionTail<'a>>,
-) {
-    let Some(&last) = runs.last() else { return };
-    // The textures read through a buffer that the runs' lists wrote.
-    let kept = buffers::written(runs);
-    // The readback objects the runs' lists wrote, and the check's compares.
-    let buffer_copies = readbacks::copies(host, runs, number);
+    kept: Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>,
+    buffer_copies: Vec<readbacks::Copy>,
+) -> (Vec<Back>, Vec<readbacks::Back>) {
+    let Some(&last) = runs.last() else {
+        buffers::not_recorded(&kept);
+        readbacks::not_recorded(&buffer_copies);
+        return (Vec::new(), Vec::new());
+    };
     if kept.is_empty() && buffer_copies.is_empty() {
-        return;
+        return (Vec::new(), Vec::new());
     }
     if tail.is_none() {
         *tail = last.open_behind();
@@ -238,7 +267,7 @@ pub(crate) fn behind<'a>(
     let Some(tail) = tail else {
         buffers::not_recorded(&kept);
         readbacks::not_recorded(&buffer_copies);
-        return;
+        return (Vec::new(), Vec::new());
     };
     let frame = crate::frame::current();
     // Every host texture copied, once.
@@ -269,11 +298,85 @@ pub(crate) fn behind<'a>(
     crate::barriers::record_textures(list, &from);
     readbacks::record(list, &buffer_copies);
     tail.finish_mark();
-    readbacks::recorded(last, buffer_copies, frame);
+    let rb_backs = readbacks::into_backs(buffer_copies, frame);
     buffers::sent(&kept, frame);
-    if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+    let tex_backs = kept.into_iter().map(|(k, _)| Back(k, frame)).collect();
+    (tex_backs, rb_backs)
+}
+
+/// Records into the tail of submission `number` of `runs` to copy each texture
+/// read through a readback buffer that their lists wrote (and each asked
+/// for since the last submission) into its buffer (`buffers`), and the
+/// readback objects' ranges they wrote (`readbacks`), leaving each texture
+/// in the layouts it has. When `defer` is true (mid-frame async Graphics
+/// submission with `LARP_COALESCE_COPYBACK=1`), queues them to flush once at
+/// Present instead of interrupting the graphics queue mid-frame.
+pub(crate) fn behind<'a>(
+    host: &Host,
+    runs: &[&'a HostList],
+    number: u64,
+    defer: bool,
+    moved: &mut Vec<usize>,
+    tail: &mut Option<SubmissionTail<'a>>,
+) {
+    let Some(&last) = runs.last() else { return };
+    if defer && coalesce_on() {
+        let kept = buffers::written(runs);
+        let rb_writes = readbacks::collect_writes(runs);
+        if kept.is_empty() && rb_writes.is_empty() {
+            return;
+        }
+        let flush_now = {
+            let mut d = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+            merge_textures(&mut d.textures, kept);
+            readbacks::merge_deferred(&mut d.readbacks, rb_writes);
+            d.textures.len() >= 24 || d.readbacks.len() >= 24
+        };
+        if !flush_now {
+            return;
+        }
     }
+    let (mut kept, deferred_rbs) = {
+        let mut d = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+        (std::mem::take(&mut d.textures), std::mem::take(&mut d.readbacks))
+    };
+    merge_textures(&mut kept, buffers::written(runs));
+    let mut buffer_copies = readbacks::copies(host, runs, number);
+    if !deferred_rbs.is_empty() {
+        let extra = readbacks::materialize(host, deferred_rbs, number);
+        buffer_copies.extend(extra);
+    }
+    if kept.is_empty() && buffer_copies.is_empty() {
+        return;
+    }
+    let (tex_backs, rb_backs) = record_batch(runs, moved, tail, kept, buffer_copies);
+    if !tex_backs.is_empty() {
+        last.defer_texture_backs(tex_backs);
+    }
+    if !rb_backs.is_empty() {
+        last.defer_readback_backs(rb_backs);
+    }
+}
+
+/// Flushes any mid-frame deferred copy-back work once at frame-end (e.g. inside
+/// `Host::present`'s `execute_own` submission), returning landing trackers for
+/// the flight relay.
+pub(crate) fn flush_deferred<'a>(
+    host: &Host,
+    runs: &[&'a HostList],
+    number: u64,
+    moved: &mut Vec<usize>,
+    tail: &mut Option<SubmissionTail<'a>>,
+) -> (Vec<Back>, Vec<readbacks::Back>) {
+    let (kept, deferred_rbs) = {
+        let mut d = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+        if d.textures.is_empty() && d.readbacks.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        (std::mem::take(&mut d.textures), std::mem::take(&mut d.readbacks))
+    };
+    let buffer_copies = readbacks::materialize(host, deferred_rbs, number);
+    record_batch(runs, moved, tail, kept, buffer_copies)
 }
 
 /// The copies into textures' readback buffers of a submission that has

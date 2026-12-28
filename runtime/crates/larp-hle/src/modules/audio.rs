@@ -479,8 +479,11 @@ fn tuning() -> &'static Tuning {
         };
         Tuning {
             priority: enabled("LARP_AUDIO_PRIORITY"),
-            lead_ms: millis("LARP_AUDIO_BUFFER_MS", 60, 500),
-            hold: Duration::from_millis(u64::from(millis("LARP_XMA_HOLD_MS", 50, 1000))),
+            // v1.0.8 bulletproof audio: default 500 ms decoded PCM lead buffer
+            // (up to 1000 ms) so even heavy 1-FPS / streaming stalls never drain
+            // XMA voices into silence or clicks.
+            lead_ms: millis("LARP_AUDIO_BUFFER_MS", 500, 1000),
+            hold: Duration::from_millis(u64::from(millis("LARP_XMA_HOLD_MS", 500, 1500))),
             refill: enabled("LARP_XMA_REFILL"),
         }
     })
@@ -1631,10 +1634,26 @@ const MAX_XMA_WORKERS: usize = 4;
 fn xma_worker_count() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
+        let auto = match std::thread::available_parallelism().map_or(8, usize::from) {
+            0..=4 => 2,
+            5..=8 => 3,
+            _ => 4,
+        };
         std::env::var("LARP_XMA_WORKERS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(2, |n| n.clamp(1, MAX_XMA_WORKERS))
+            .map_or(auto, |n| n.clamp(1, MAX_XMA_WORKERS))
+    })
+}
+
+fn xma_worker_priority() -> i32 {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
+    static PRIO: OnceLock<i32> = OnceLock::new();
+    *PRIO.get_or_init(|| {
+        std::env::var("LARP_XMA_PRIORITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map_or(THREAD_PRIORITY_HIGHEST, |v| v.clamp(-2, 15))
     })
 }
 
@@ -1654,15 +1673,16 @@ fn wake_decoder_slot(index: u32) {
                 .name(format!("larp XMA decoder {worker}"))
                 .spawn(move || {
                     let workers = DECODERS.wait().len();
-                    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_TIME_CRITICAL;
                     let enabled = tuning().priority;
-                    let priority = enabled.then_some(THREAD_PRIORITY_TIME_CRITICAL);
-                    // Honor LARP_AUDIO_MMCSS (default off) so XMA does not pull in
-                    // Windows MMCSS AudioSrv throttling or reset core affinity.
+                    // v1.0.8 bulletproof audio: XMA decoders run at HIGHEST (2)
+                    // WITHOUT MMCSS so they have high decode priority above game
+                    // threads while NEVER preempting TIME_CRITICAL+ProAudio DSP
+                    // or title audio mixer threads.
+                    let priority = enabled.then_some(xma_worker_priority());
                     let _audio = super::placement::audio_thread(
                         priority,
                         "XMA",
-                        super::placement::audio_mmcss(),
+                        false,
                     );
                     #[cfg(feature = "diagnostics")]
                     if worker == 0 {

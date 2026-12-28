@@ -3225,3 +3225,130 @@ pub fn mirror_render_scale_cap(blake3_hex: &str, base: usize, percent: u32) {
         Err(error) => tracing::warn!("settings: mirror_render_scale_cap not applied: {error}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Hybrid 38: RAGE sysDependencyScheduler active-worker cap (`LARP_RAGE_WORKERS`)
+//
+// Xbox Series S/X runs 14 interchangeable worker threads in `0x221c254` sharing
+// one lock-free ring buffer (`0x4d9d9f0`), woken via `0x4da4240(pool, want)`.
+// On PC, waking all 14 `Prio=9` workers simultaneously starves `larp-list-0..6`
+// and `larp-submit-ahead`, causes severe cache-line ping-pong (60–65% Xeon CPU
+// even in the pause menu), and induces 1–2 s micro-freezes on 4C/8T CPUs
+// (Issue #7). Because every worker in a pool drains the exact same shared ring
+// buffers, clamping `want` inside `0x4da4240` for pools with `worker_count > cap`
+// keeps excess workers peacefully asleep in `WaitForSingleObject` at 0% CPU
+// without touching small dedicated pools (e.g. 1–4 worker audio pools).
+
+static RAGE_WAKE_ORIG: AtomicUsize = AtomicUsize::new(0);
+static RAGE_WORKER_CAP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static RAGE_WAKE_CALLS: AtomicU64 = AtomicU64::new(0);
+static RAGE_WAKE_CLAMPED: AtomicU64 = AtomicU64::new(0);
+static RAGE_WAKE_LOGGED_POOL: AtomicBool = AtomicBool::new(false);
+
+fn resolve_rage_worker_cap(raw: Option<&str>, logical: usize) -> i32 {
+    let default_cap = if logical <= 4 {
+        2
+    } else if logical <= 8 {
+        3
+    } else if logical <= 12 {
+        4
+    } else if logical <= 16 {
+        5
+    } else {
+        8
+    };
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default_cap;
+    };
+    if s.eq_ignore_ascii_case("auto") {
+        return default_cap;
+    }
+    if matches!(s, "0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") {
+        return 0;
+    }
+    s.parse::<i32>().map(|v| v.clamp(0, 14)).unwrap_or(default_cap)
+}
+
+extern "system" fn rage_wake_workers_detour(pool: *const c_void, want: i32) {
+    let mut clamped = want;
+    let cap = RAGE_WORKER_CAP.load(Ordering::Relaxed);
+    if cap > 0 && !pool.is_null() && clamped > cap {
+        // SAFETY: `pool` is a live RAGE worker pool (`worker_count: i32` at +0x14).
+        let count = unsafe { *pool.cast::<u8>().add(0x14).cast::<i32>() };
+        if count > cap {
+            clamped = cap;
+            RAGE_WAKE_CLAMPED.fetch_add(1, Ordering::Relaxed);
+            if !RAGE_WAKE_LOGGED_POOL.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    pool_workers = count,
+                    requested = want,
+                    capped_to = cap,
+                    "Hybrid38 rage_worker_cap: active on multi-worker RAGE pool"
+                );
+            }
+        }
+    }
+    let n = RAGE_WAKE_CALLS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if n & 0xFFFF == 0 {
+        let c = RAGE_WAKE_CLAMPED.load(Ordering::Relaxed);
+        tracing::debug!(calls = n, clamped = c, cap, "Hybrid38 rage_worker_cap counters");
+    }
+    type Original = extern "system" fn(*const c_void, i32);
+    // SAFETY: installed detour saved the original prologue trampoline at `RAGE_WAKE_ORIG`.
+    let original: Original = unsafe { std::mem::transmute(RAGE_WAKE_ORIG.load(Ordering::Acquire)) };
+    original(pool, clamped);
+}
+
+pub fn rage_worker_cap(blake3_hex: &str, base: usize) {
+    if !blake3_hex.eq_ignore_ascii_case(GRAPHICS_PRESET_IMAGE) {
+        return;
+    }
+    let logical = std::thread::available_parallelism().map_or(8, usize::from);
+    let cap = resolve_rage_worker_cap(std::env::var("LARP_RAGE_WORKERS").ok().as_deref(), logical);
+    if cap <= 0 {
+        tracing::info!(logical, "Hybrid38 rage_worker_cap disabled (LARP_RAGE_WORKERS=0)");
+        return;
+    }
+    RAGE_WORKER_CAP.store(cap, Ordering::Release);
+    // Verified 16-byte prologue at RVA 0x4da4240 (zero RIP-relative instructions):
+    // push r14; push rsi; push rdi; push rbp; push rbx; sub rsp, 0x20; mov esi, [rcx+0x14]; test rsi, rsi
+    const ENTRY: &[u8] = &[
+        0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x71, 0x14, 0x48, 0x85, 0xF6,
+    ];
+    // SAFETY: hash matches Series X 1.0.2.1 image mapped at `base`, before title starts.
+    match unsafe {
+        larp_loader::detour(
+            base + 0x04DA_4240,
+            ENTRY,
+            &[],
+            rage_wake_workers_detour as *const () as usize,
+            &RAGE_WAKE_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            cap,
+            logical,
+            "Hybrid38 rage_worker_cap installed at title+0x4da4240 (LARP_RAGE_WORKERS=0 to disable)"
+        ),
+        Err(error) => tracing::warn!(%error, "Hybrid38 rage_worker_cap not installed"),
+    }
+}
+
+#[cfg(test)]
+mod hybrid38_tests {
+    use super::resolve_rage_worker_cap;
+
+    #[test]
+    fn hybrid38_rage_worker_cap_scales_safely_by_logical_threads() {
+        assert_eq!(resolve_rage_worker_cap(None, 4), 2);
+        assert_eq!(resolve_rage_worker_cap(None, 8), 3);
+        assert_eq!(resolve_rage_worker_cap(None, 12), 4);
+        assert_eq!(resolve_rage_worker_cap(None, 16), 5);
+        assert_eq!(resolve_rage_worker_cap(None, 24), 8);
+        assert_eq!(resolve_rage_worker_cap(Some("auto"), 16), 5);
+        assert_eq!(resolve_rage_worker_cap(Some("0"), 16), 0);
+        assert_eq!(resolve_rage_worker_cap(Some("off"), 16), 0);
+        assert_eq!(resolve_rage_worker_cap(Some("6"), 16), 6);
+        assert_eq!(resolve_rage_worker_cap(Some("99"), 16), 14);
+    }
+}

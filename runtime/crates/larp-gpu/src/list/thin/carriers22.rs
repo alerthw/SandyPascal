@@ -21,12 +21,12 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, OnceLock};
 
-const DEFAULT_MAX_SEGMENTS: usize = 8;
-const DEFAULT_MAX_WORDS: usize = 32_768;
+const DEFAULT_MAX_SEGMENTS: usize = 12;
+const DEFAULT_MAX_WORDS: usize = 49_152;
 const HARD_MAX_SEGMENTS: usize = 32;
 const HARD_MAX_WORDS: usize = 262_144;
-pub(super) const MAX_CARRIER_CHUNKS: usize = 8;
-const TARGET_WORKERS: usize = 6;
+pub(super) const MAX_CARRIER_CHUNKS: usize = 16;
+const TARGET_WORKERS: usize = 7;
 
 static TITLE_LISTS: AtomicU64 = AtomicU64::new(0);
 static HOST_LISTS: AtomicU64 = AtomicU64::new(0);

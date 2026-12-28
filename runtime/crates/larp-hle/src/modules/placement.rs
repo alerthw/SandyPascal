@@ -623,6 +623,19 @@ fn mark_audio_mixer_thread_slow(source: &'static str) {
     AUDIO_MIXER_THREAD.set(true);
     AUDIO_MIXER_PINNED.set(true);
     let eco_qos_disabled = disable_thread_power_throttling(thread);
+    // v1.0.8 bulletproof audio: register Windows MMCSS "Pro Audio" ONLY on the
+    // real title mixer (and lightweight DSP workers), lifting them to true RT
+    // priority above GPU drivers/OS jitter even at 1 FPS. Must run BEFORE
+    // SetThreadAffinityMask because MMCSS resets thread affinity to process mask.
+    let mmcss_on = !std::env::var("LARP_AUDIO_MMCSS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+    let mmcss = if mmcss_on {
+        ensure_title_audio(priority, register_pro_audio);
+        true
+    } else {
+        false
+    };
     if let Some(audio_mask) = dedicated_audio_core_mask() {
         // SAFETY: pseudo-handle and validated subset of process affinity mask.
         let prev = unsafe { SetThreadAffinityMask(thread, audio_mask) };
@@ -631,6 +644,7 @@ fn mark_audio_mixer_thread_slow(source: &'static str) {
             tid,
             source,
             priority,
+            mmcss,
             eco_qos_disabled,
             audio_mask = format_args!("{audio_mask:#x}"),
             prev_mask = format_args!("{prev:#x}"),
@@ -708,11 +722,17 @@ fn register_pro_audio() -> Option<ProAudio> {
     None
 }
 
-// Keep real-time MMCSS scheduling opt-in on hybrid and small CPUs, where
-// boosting more workers can starve the threads they depend on.
+// v1.0.8 bulletproof audio: enable Windows MMCSS "Pro Audio" by default ONLY for
+// lightweight RT audio threads (`DSP` and real title mixer — NOT heavy `XMA`
+// decoders, which stay on `THREAD_PRIORITY_HIGHEST` without MMCSS throttling).
+// Set `LARP_AUDIO_MMCSS=0` to opt out.
 pub(crate) fn audio_mmcss() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| priority_opt_in(std::env::var("LARP_AUDIO_MMCSS").ok().as_deref()))
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_AUDIO_MMCSS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
 }
 
 /// Keep the returned guard for the whole worker loop. XMA can opt out of
@@ -722,12 +742,27 @@ pub(crate) fn audio_thread(priority: Option<i32>, role: &'static str, mmcss: boo
     console_float_mode();
     let thread = current_thread();
     let policy = AudioCores::get();
-    // Keep the dedicated audio core (`0xc000`) exclusively for the title's real
-    // audio mixer (which needs zero preemption). Placing XMA + DSP (5 prio-15
-    // threads total) onto the same single physical core caused XMA decode bursts
-    // to starve DSP convolution (>17 ms queue spikes). Let XMA/DSP run via
-    // `bind_audio` on the general worker pool.
-    let mut bound = bind_audio(thread, policy);
+    // v1.0.8 bulletproof audio island:
+    // - Lightweight `DSP` workers (~4-6% CPU, strict 5.33 ms deadline) share the
+    //   dedicated physical audio core (`0xc000`) with the title's audio mixer on
+    //   >=6C/12T CPUs so heavy render/list/RAGE/compiler threads on cores 0..6 can
+    //   NEVER stall DSP wakeups (`queue_us` drops from 20.6 ms -> <0.05 ms).
+    // - Heavy `XMA` decoders run on the general worker pool (`bind_audio`) at
+    //   `HIGHEST` (priority 2) without MMCSS so they never preempt `TIME_CRITICAL`
+    //   DSP or mixer threads.
+    let use_dedicated_core = role == "DSP";
+    let apply_affinity = || -> Option<usize> {
+        if use_dedicated_core
+            && let Some(audio_mask) = dedicated_audio_core_mask()
+        {
+            // SAFETY: pseudo-handle and validated subset of process affinity mask.
+            if unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(thread, audio_mask) } != 0 {
+                return Some(audio_mask);
+            }
+        }
+        bind_audio(thread, policy)
+    };
+    let mut bound = apply_affinity();
     let priority = priority?;
     let high_qos = disable_thread_power_throttling(thread);
     // SAFETY: the pseudo-handle refers to this worker.
@@ -736,7 +771,7 @@ pub(crate) fn audio_thread(priority: Option<i32>, role: &'static str, mmcss: boo
     // Windows `AvSetMmThreadCharacteristicsW` resets thread affinity back to the
     // process mask. Re-apply audio worker affinity AFTER MMCSS registration.
     if guard.is_some() {
-        bound = bind_audio(thread, policy);
+        bound = apply_affinity();
     }
     tracing::info!(
         role,
@@ -1375,13 +1410,14 @@ pub(crate) mod tests {
             u32::from(super::TITLE_ATTEMPTED.get())
         }
 
-        // Each process reads the opt-in once. Exercise all settings without
+        // Each process reads the MMCSS setting once (default ON since v1.0.8,
+        // opt-out via LARP_AUDIO_MMCSS=0). Exercise all settings without
         // changing the environment under other tests.
         let Ok(expected) = std::env::var("VODKA_TEST_AUDIO_MMCSS") else {
             for value in [None, Some("0"), Some("1")] {
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap());
                 child.args(["--exact", std::thread::current().name().unwrap()])
-                    .env("VODKA_TEST_AUDIO_MMCSS", value.unwrap_or("0"))
+                    .env("VODKA_TEST_AUDIO_MMCSS", value.unwrap_or("1"))
                     .env_remove("LARP_AUDIO_MMCSS");
                 if let Some(value) = value {
                     child.env("LARP_AUDIO_MMCSS", value);

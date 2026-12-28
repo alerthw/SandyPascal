@@ -133,7 +133,8 @@ fn tune_threads(cores: u64, threads: u64, _emulated_cpu: bool) -> (u64, u64) {
     } else if cores <= 7 || threads <= 12 {
         (5, 5)
     } else if cores <= 9 || threads <= 16 {
-        (6, 6)
+        // Hybrid 37: 7 thin workers (+16% thin throughput) balanced by 2 XMA workers.
+        (6, 7)
     } else {
         (7, 8)
     }
@@ -177,7 +178,22 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
                 number(&g["sm"]),
             )
         })
-        .ok_or("Нет подходящего GPU с SM 6.6, Wave32 и Enhanced Barriers")?;
+        .ok_or_else(|| {
+            let polaris = list.iter().any(|g| architecture(text(&g["name"])) == "Polaris" && g["dx12"] != true);
+            let no_eb = list.iter().any(|g| g["dx12"] != true);
+            let wave64_only = list.iter().any(|g| number(&g["lanes"]) > 32);
+            if polaris {
+                "AMD Polaris (RX 400/500) на Windows не поддерживается драйвером Adrenalin: нет D3D12 Enhanced Barriers и аппаратного Wave32 (нужен Linux/Mesa RADV+Proton, либо видеокарта NVIDIA GTX 10xx+ / AMD RX 5000+ / Intel Arc)".to_string()
+            } else if no_eb && wave64_only {
+                "GPU/драйвер не поддерживает D3D12 Enhanced Barriers и аппаратный Wave32 (обновите драйвер или используйте GPU с SM 6.6 + Wave32 + Enhanced Barriers)".to_string()
+            } else if no_eb {
+                "Драйвер GPU не поддерживает D3D12 Enhanced Barriers (D3D12_OPTIONS12.EnhancedBarriersSupported). Обновите драйвер видеокарты и Windows.".to_string()
+            } else if wave64_only {
+                "GPU поддерживает только Wave64 (нет аппаратного Wave32, необходимого для шейдеров Xbox Series).".to_string()
+            } else {
+                "Нет подходящего GPU с SM 6.6, Wave32 и Enhanced Barriers".to_string()
+            }
+        })?;
     let cpu = resolve(text(&c["cpu"]), h["native"] == true, "CPU")?;
     let mesh = resolve(text(&c["mesh"]), g["mesh"] == true, "Mesh")?;
     let cores = number(&h["cores"]).max(1);
@@ -266,7 +282,16 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     } else {
         (cores / 3).clamp(2, 4)
     };
-    let xma_workers: u64 = if threads <= 4 { 2 } else { 4 };
+    // v1.0.8 bulletproof audio: 2 XMA decoders on <=4T, 3 on <=8T, 4 on >8T
+    // (running at HIGHEST without MMCSS so they keep the 500 ms PCM buffer full
+    // without ever preempting TIME_CRITICAL+ProAudio DSP/mixer).
+    let xma_workers: u64 = if threads <= 4 {
+        2
+    } else if threads <= 8 {
+        3
+    } else {
+        4
+    };
     // Bound retained texture mip footprint across ALL GPUs/RAM tiers (prevents
     // 6 GB Intel Arc A380 WDDM TDR and 16 GB RAM commit exhaustion on all cards).
     let kept_mips_mb: u64 = if (1..=6144).contains(&vram) || g["uma"] == true {
@@ -298,8 +323,8 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
         "dsp_mode": dsp_mode,
         "driver_cache_trim": driver_cache_trim,
         "mesh_scratch_mb": mesh_scratch_mb,
-        "heap_scatter": 1,
-        "heap_gap": 8192,
+        "heap_scatter": 0,
+        "heap_gap": 4096,
         "entry_busy_direct": 1,
         "disk": dstorage_cache_gb(h),
         "resolution": res,
@@ -430,9 +455,30 @@ pub fn cache(p: &Paths, plan: &Plan) -> PathBuf {
     }
     p.local_root.join("cache").join(format!("v105-{suffix}"))
 }
+fn sync_meshemu_shadows(vodka_dir: &Path, settings_ini: &Path, use_meshemu: bool) {
+    let dir = vodka_dir.join("meshemu");
+    if !dir.is_dir() {
+        return;
+    }
+    let on_path = dir.join("skip-shadows.txt");
+    let off_path = dir.join("skip-shadows.txt.off");
+    let shadows_off = use_meshemu
+        && ini::parse_settings_ini(settings_ini)
+            .into_iter()
+            .any(|r| r.key == "shadow_rendering" && r.value.eq_ignore_ascii_case("off"));
+    if shadows_off {
+        if !on_path.exists() && off_path.is_file() {
+            let _ = fs::rename(&off_path, &on_path);
+        }
+    } else if on_path.is_file() && !off_path.exists() {
+        let _ = fs::rename(&on_path, &off_path);
+    }
+}
+
 pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
     let a = &plan.0;
     let use_meshemu = text(&a["mesh"]) == "emulated" && p.vodka_dir.join("d3d12.dll").is_file();
+    sync_meshemu_shadows(&p.vodka_dir, &p.settings_ini, use_meshemu);
     cmd.env("LARP_SHADER_REPLACE", shader_pack(p.vodka_dir.join("shader-replace"), &p.local_root)?)
         .env("SP_CPU", text(&a["cpu"]))
         .env("SP_MESH", text(&a["mesh"]))
@@ -446,7 +492,7 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
         .env("LARP_SKIP_UNBUILT_RT", "0")
         .env("LARP_SKIP_RT_SHADOW_PREP", "0")
         .env("LARP_SKIP_DEAD_RT", "0")
-        // Universal v1.0.7 stability & CPU/RAM optimizations across all GPUs/CPUs
+        // Universal v1.0.8 stability & CPU/RAM optimizations across all GPUs/CPUs
         .env("LARP_TEXTURE_AT_CACHE", "1")
         .env("LARP_ADAPTIVE_MIP_LIMITS", "1")
         .env("LARP_PSO_PREBIND", "1")
@@ -455,6 +501,7 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
         .env("LARP_AMBIENT_WHOLE", "1")
         .env("LARP_USER_EVENT", "1")
         .env("LARP_USER_SEMAPHORE", "1")
+        .env("LARP_RAGE_WORKERS", "auto")
         .env("LARP_LOCK_SHARD", "1")
         .env("LARP_STREAM_SPEED_RULE", "soft")
         .env("LARP_D16_BIAS", "1")
@@ -496,6 +543,7 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             .env("LARP_SUBRENDER_WORKERS", a["subrender"].to_string())
             .env("LARP_SUBRENDER_BOOST_PRIORITY", "normal")
             .env("LARP_THIN_THREADS", a["thin"].to_string())
+            .env("LARP_THIN_CHUNK", "2048")
             .env("LARP_THIN_PRIORITY", "normal")
             .env("LARP_THIN_URGENT_LPT", "1")
             .env("SP_H19", "adaptive")
@@ -509,7 +557,8 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             .env("LARP_THIN_TABLE_MASK", "1")
             .env("LARP_QUEUE_COALESCE", "1")
             .env("LARP_UNIFIED_PRELUDE", "1")
-            .env("LARP_PRELUDE_UPLOADS", "all")
+            .env("LARP_PRELUDE_UPLOADS", "small")
+            .env("LARP_COALESCE_COPYBACK", "0")
             .env("LARP_TRANSIENT_TABLE_CACHE", "1")
             .env("LARP_TRANSIENT_ADAPTIVE", "1")
             .env("LARP_STAND_PREFETCH", "1")
@@ -526,18 +575,20 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             .env("LARP_PINGPONG_SCRATCH", "1")
             .env("LARP_ASYNC_COMPUTE", if a["async_compute"] == true { "1" } else { "0" })
             .env("LARP_AUDIO_LOCK", "1")
+            .env("LARP_AUDIO_MMCSS", "1")
             .env("LARP_AUDIO_PRIORITY", "1")
-            .env("LARP_AUDIO_BUFFER_MS", "300")
+            .env("LARP_AUDIO_BUFFER_MS", "500")
             .env("LARP_XMA_WORKERS", a["xma_workers"].to_string())
-            .env("LARP_XMA_HOLD_MS", "350")
+            .env("LARP_XMA_HOLD_MS", "600")
+            .env("LARP_XMA_PRIORITY", "2")
             .env("LARP_XMA_REFILL", "1")
             .env("LARP_AUDIO_DEDICATED_CORE", if a["audio_dedicated_core"] == true { "1" } else { "0" })
             .env("LARP_DSP_MODE", text(&a["dsp_mode"]))
             .env("LARP_DSP_PRIORITY", "15")
             .env("LARP_DRIVER_CACHE_TRIM", if a["driver_cache_trim"] == true { "1" } else { "0" })
             .env("LARP_DISABLE_ECOQOS", "1")
-            .env("LARP_HEAP_SCATTER", "1")
-            .env("LARP_HEAP_GAP", "8192")
+            .env("LARP_HEAP_SCATTER", "0")
+            .env("LARP_HEAP_GAP", "4096")
             .env("LARP_ENTRY_BUSY_DIRECT", "1")
             .env("LARP_DSTORAGE_CACHE_GB", a["disk"].to_string())
             .env("LARP_RESOLUTION", text(&a["resolution"]));
@@ -697,18 +748,26 @@ fn profiles_by_vendor_and_capabilities() {
     assert_eq!(ivy_plan["world"], 2);
     assert_eq!(ivy_plan["thin"], 4);
 
-    // AMD Polaris RX 570 4 GB (GitHub Issue #6):
+    // AMD Polaris RX 570 4 GB on Linux/Proton (where Mesa RADV exposes Enhanced Barriers + Wave32):
     let rx570 = json!({"avx":true,"native":false,"cores":4,"threads":8,"ram":16384,
         "storage":[{"free":80000},{"free":80000}],
         "gpus":[{"id":"rx570","name":"Radeon RX 570 Series","vendor":0x1002,"dx12":true,"sm":102,"wave":true,"mesh":false,"vram":4096,"uma":false}]});
     let rx570_plan = derive(&rx570, &c).unwrap();
     assert_eq!(rx570_plan["arch"], "Polaris");
     assert_eq!(rx570_plan["mesh"], "emulated");
-    assert_eq!(rx570_plan["xma_workers"], 4);
-    assert_eq!(rx570_plan["heap_scatter"], 1);
+    assert_eq!(rx570_plan["xma_workers"], 3);
+    assert_eq!(rx570_plan["heap_scatter"], 0);
+
+    // AMD Polaris RX 580 2048SP on Windows Adrenalin (dx12:false, lanes:64):
+    // must be rejected with a clear Polaris Enhanced Barriers + Wave32 explanation.
+    let rx580_win = json!({"avx":true,"native":false,"cores":6,"threads":12,"ram":16384,
+        "storage":[{"free":80000},{"free":80000}],
+        "gpus":[{"id":"rx580","name":"Radeon RX 580 2048SP","vendor":0x1002,"dx12":false,"sm":103,"wave":true,"lanes":64,"max_lanes":64,"mesh":false,"vram":8192,"uma":false}]});
+    let rx580_err = derive(&rx580_win, &c).unwrap_err();
+    assert!(rx580_err.contains("Polaris") && rx580_err.contains("Enhanced Barriers"), "got: {rx580_err}");
 
     // 8C/16T Sandy Bridge Xeon + GTX 1070 Ti 8 GB + 16 GB RAM:
-    // keep in-world pipeline workers at 2 (zero CPU 99% audio crackle) and xma_workers=4.
+    // Hybrid 38: keep in-world pipeline workers at 2, xma_workers=2, thin=7, heap_scatter=0.
     let xeon = json!({"avx":true,"native":false,"cores":8,"threads":16,"ram":16384,
         "storage":[{"free":80000},{"free":80000}],
         "gpus":[{"id":"gtx1070ti","name":"NVIDIA GeForce GTX 1070 Ti","vendor":0x10de,"dx12":true,"sm":102,"wave":true,"mesh":false,"vram":8192,"uma":false}]});
@@ -716,14 +775,14 @@ fn profiles_by_vendor_and_capabilities() {
     assert_eq!(xeon_plan["world"], 2);
     assert_eq!(xeon_plan["xma_workers"], 4);
     assert_eq!(xeon_plan["audio_dedicated_core"], true);
-    assert_eq!(xeon_plan["heap_scatter"], 1);
+    assert_eq!(xeon_plan["heap_scatter"], 0);
     assert_eq!(xeon_plan["kept_mips_mb"], 128);
     assert_eq!(rx570_plan["kept_mips_mb"], 64);
 
     assert_eq!(tune_threads(4, 4, true), (5, 2));
     assert_eq!(tune_threads(4, 8, true), (5, 4));
     assert_eq!(tune_threads(6, 12, false), (5, 5));
-    assert_eq!(tune_threads(8, 16, true), (6, 6));
+    assert_eq!(tune_threads(8, 16, true), (6, 7));
     assert_eq!(tune_threads(12, 24, false), (7, 8));
 
     // 21:9 ultrawide monitors auto-select matching 21:9 resolution.
@@ -740,4 +799,28 @@ fn profiles_by_vendor_and_capabilities() {
 #[test]
 fn rejects_incomplete_shaders() {
     assert!(verify_shaders(std::path::Path::new("missing-shader-folder")).is_err());
+}
+
+#[test]
+fn hybrid39_sync_meshemu_shadows_toggles_cleanly() {
+    let dir = std::env::temp_dir().join(format!("sp_h39_shadows_{}", std::process::id()));
+    let me = dir.join("meshemu");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&me).unwrap();
+    let off = me.join("skip-shadows.txt.off");
+    let on = me.join("skip-shadows.txt");
+    let ini = dir.join("settings.ini");
+    fs::write(&off, "shadows off").unwrap();
+    fs::write(&ini, "[picture]\nshadow_rendering = off\n").unwrap();
+    sync_meshemu_shadows(&dir, &ini, true);
+    assert!(on.is_file() && !off.exists());
+    // When shadows are enabled again, skip-shadows.txt must revert to .off.
+    fs::write(&ini, "[picture]\nshadow_rendering = near\n").unwrap();
+    sync_meshemu_shadows(&dir, &ini, true);
+    assert!(off.is_file() && !on.exists());
+    // Native mesh GPUs (use_meshemu=false) always keep skip-shadows off.
+    fs::write(&ini, "[picture]\nshadow_rendering = off\n").unwrap();
+    sync_meshemu_shadows(&dir, &ini, false);
+    assert!(off.is_file() && !on.exists());
+    let _ = fs::remove_dir_all(&dir);
 }

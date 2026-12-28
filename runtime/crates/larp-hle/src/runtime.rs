@@ -192,14 +192,34 @@ pub fn title() -> Title {
 }
 
 /// Titles pace themselves with short waits (about 4 ms per 5.3 ms mixer
-/// block). Keep millisecond timers even when the window is occluded.
+/// block, plus 1–2 ms render-thread polling sleeps). Keep sub-millisecond
+/// Windows timer resolution (`NtSetTimerResolution(5000)` = 0.5 ms with
+/// `timeBeginPeriod(1)` fallback) so `Sleep(1)` does not oversleep 2–4 ms.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 
     disable_ecoqos();
-    // SAFETY: process-wide timer resolution request.
+    // SAFETY: process-wide timer resolution requests.
     unsafe {
         timeBeginPeriod(1);
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        if !ntdll.is_null() {
+            type NtSetTimerResolutionFn = unsafe extern "system" fn(u32, u8, *mut u32) -> i32;
+            let p = GetProcAddress(ntdll, c"NtSetTimerResolution".as_ptr().cast());
+            if let Some(f) = p {
+                let set_res: NtSetTimerResolutionFn = std::mem::transmute(f);
+                let mut current = 0u32;
+                let status = set_res(5000, 1, &mut current);
+                if status >= 0 {
+                    tracing::info!(
+                        requested_100ns = 5000,
+                        current_100ns = current,
+                        "Hybrid37 sub-ms timer resolution enabled (NtSetTimerResolution 0.5 ms)"
+                    );
+                }
+            }
+        }
     }
 }
 

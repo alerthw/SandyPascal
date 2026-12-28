@@ -2141,7 +2141,7 @@ fn transient_adaptive_on() -> bool {
     })
 }
 
-const LAYOUT_STAT_SLOTS: usize = 16;
+const LAYOUT_STAT_SLOTS: usize = 64;
 
 #[derive(Default)]
 struct TransientWay {
@@ -2158,8 +2158,7 @@ struct TransientSet {
 
 /// Per-list 128-set 2-way cache of built transient descriptor tables keyed by
 /// `(layout, count, entry shapes, captured records)` (VODKA `ae5890b5`),
-/// augmented with Hybrid 28 adaptive per-layout cold-miss bypass.
-#[derive(Default)]
+/// augmented with Hybrid 28/37 adaptive per-layout cold-miss bypass.
 struct TransientTableCache {
     scope: Option<(u64, StagedScope)>,
     generation: u32,
@@ -2168,6 +2167,18 @@ struct TransientTableCache {
     recent: Option<usize>,
     /// Direct-mapped per-layout `(layout, probes, hits)` for adaptive bypass.
     layout_stats: [(u64, u16, u16); LAYOUT_STAT_SLOTS],
+}
+
+impl Default for TransientTableCache {
+    fn default() -> Self {
+        Self {
+            scope: None,
+            generation: 0,
+            sets: Vec::new(),
+            recent: None,
+            layout_stats: [(0, 0, 0); LAYOUT_STAT_SLOTS],
+        }
+    }
 }
 
 impl TransientTableCache {
@@ -4803,6 +4814,22 @@ impl State {
         self.dirty_targets |= dirty_targets;
     }
 
+    /// Hybrid 37: lighter state invalidation after `HostList::twin_out`
+    /// (`record_plane_pass`), which ONLY mutates graphics PSO, graphics root
+    /// signature, descriptor heaps, topology, viewport/scissor and DSV —
+    /// preserving `host_roots[1]` (compute) and VB/IB bindings (`input_vertex`,
+    /// `input_index`).
+    fn mark_replay_needed_plane_pass(&mut self) {
+        self.rect_indirect_cache = None;
+        self.corner = None;
+        self.host_pipeline = 0;
+        self.host_roots[0] = 0;
+        self.host_heaps = [0; 2];
+        self.host_topology = None;
+        self.pending_replay = true;
+        self.dirty_targets = true;
+    }
+
     /// Replays deferred graphics fixed-function state onto `list` just before
     /// a graphics draw or mesh dispatch.
     fn flush_replay(&mut self, list: &HostList) {
@@ -4994,17 +5021,22 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        self.prepare_for_info(list, indexed, mesh).is_some()
+    }
+
+    /// Hybrid 37: resolves the pipeline once and returns `Some(writes_buffers)`
+    /// on success so `dispatch_mesh` avoids a second `host_pipeline` lookup.
+    fn prepare_for_info(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<bool> {
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
+            return None;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
+        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
-            return false;
+            return None;
         }
-        self.prepare_with(list, p, indexed)
+        let writes = Self::pipeline_writes_buffers(p);
+        self.prepare_with(list, p, indexed).then_some(writes)
     }
 
     /// [`State::prepare_for`] when the caller has already resolved `p` and
@@ -5205,13 +5237,16 @@ impl State {
         let mut srv_seen_len = 0usize;
         let mut cbv_seen: [(u64, u64, Option<u64>); 8] = [(0, 0, None); 8];
         let mut cbv_seen_len = 0usize;
+        // Hybrid 37: hoist per-draw stage seq & moved once instead of 4× per draw.
+        let stage_seq = crate::descriptor::stage::seq();
+        let stage_moved = crate::descriptor::stage::moved();
         if unified {
             let last_up = self.upload_blocks.last().map_or(0, |b| b.start as u64);
             self.root_view_cache.sync((
                 list.id(),
                 list.refresh_key().1,
                 self.live.serial(),
-                crate::descriptor::stage::seq(),
+                stage_seq,
                 self.upload_blocks.len(),
                 last_up,
             ));
@@ -5220,7 +5255,7 @@ impl State {
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
-            self.mark_replay_needed(true);
+            self.mark_replay_needed_plane_pass();
         }
         if !compute {
             self.flush_replay(list);
@@ -5326,11 +5361,11 @@ impl State {
                                 heap_key,
                                 list_id,
                                 live_serial,
-                                moved: crate::descriptor::stage::moved(),
-                                seq: crate::descriptor::stage::seq(),
+                                moved: stage_moved,
+                                seq: stage_seq,
                             });
                         }
-                        (heap, host, heap_key, staged_here, list_id, live_serial)
+                        (heap, host, heap_key, staged_here, list_id, live_serial, stage_moved)
                     })
                 }
             }
@@ -5401,7 +5436,7 @@ impl State {
                 s.mark(1);
             }
             let list_view = if plan.lists {
-                self.table_lists(list, t, plan, source_compute, list_ctx, &mut stage_counts)
+                self.table_lists(list, p, t, plan, source_compute, list_ctx, &mut stage_counts)
             } else {
                 #[cfg(feature = "diagnostics")]
                 if !plan.table_used.is_empty() {
@@ -5458,19 +5493,30 @@ impl State {
                     Some(v) => v.as_mut_slice(),
                     None => &mut stack_values[..dwords],
                 };
-                let mut remaining = t.host.user_data.as_slice();
-                let span = plan.constant_prefix.or(plan.constant_span);
-                if let Some((slot, from, to, len)) = span
+                let ud = t.host.user_data.as_slice();
+                let mut skip_range: Option<(usize, usize)> = None;
+                let span = plan
+                    .constant_prefix
+                    .or(plan.constant_span)
+                    .map(|(slot, from, to, len)| (0usize, slot, from, to, len))
+                    .or(plan.constant_mid_span);
+                if let Some((ud_start, slot, from, to, len)) = span
                     && crate::hybrid16::active()
                     && let Some(Root::Constants(words)) = self.roots_ref(source_compute).get(slot as usize)
                     && let Some(src) = words.get(from as usize..from as usize + len)
                     && let Some(dst) = values.get_mut(to as usize..to as usize + len)
                 {
                     dst.copy_from_slice(src);
-                    remaining = &remaining[len..];
+                    skip_range = Some((ud_start, ud_start + len));
                     crate::hybrid16::SPANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                for u in remaining {
+                for (ud_idx, u) in ud.iter().enumerate() {
+                    if let Some((s, e)) = skip_range
+                        && ud_idx >= s
+                        && ud_idx < e
+                    {
+                        continue;
+                    }
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if source_compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
@@ -7461,8 +7507,8 @@ impl State {
             }
             return;
         }
-        let ran = self.prepare_for(list, false, true);
-        if ran {
+        let ran = self.prepare_for_info(list, false, true);
+        if let Some(writes_buffers) = ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
             #[cfg(not(feature = "diagnostics"))]
@@ -7474,9 +7520,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}x{y}x{z}"));
             list.note_gpu_work();
-            if crate::pipeline::host_pipeline(self.pipeline as This)
-                .is_none_or(Self::pipeline_writes_buffers)
-            {
+            if writes_buffers {
                 list.bump_indirect_epoch();
             }
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
@@ -7490,6 +7534,7 @@ impl State {
             inc_mesh_drawn();
             inc_drawn();
         }
+        let ran = ran.is_some();
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -7736,13 +7781,15 @@ impl State {
     /// cannot run (no view heap, a table nothing described, no scratch
     /// memory, no single slot); `made` is then as it was. `plan`: the
     /// stage's tables, as its host pipeline laid them out.
+    #[allow(clippy::too_many_arguments)]
     fn table_lists(
         &mut self,
         list: &HostList,
+        p: &HostPipeline,
         t: &crate::pipeline::Translated,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
-        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
+        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64, u64)>,
         stage_counts: &mut Option<Counts>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
@@ -7750,7 +7797,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
         let handle = self.with_table_scratch(|state, scratch| {
-            state.stage_lists(list, t, plan, compute, list_ctx, stage_counts, scratch)
+            state.stage_lists(list, p, t, plan, compute, list_ctx, stage_counts, scratch)
         });
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
@@ -7791,17 +7838,18 @@ impl State {
     fn stage_lists(
         &mut self,
         list: &HostList,
+        p: &HostPipeline,
         t: &crate::pipeline::Translated,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
-        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
+        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64, u64)>,
         stage_counts: &mut Option<Counts>,
         scratch: &mut TableScratch,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let TableScratch { words, starts, selected, twins, viewed, kinds, snapshot } = scratch;
-        let Some((heap, host, heap_key, staged_here, list_id, live_serial)) = list_ctx else {
+        let Some((heap, host, heap_key, staged_here, list_id, live_serial, stage_moved)) = list_ctx else {
             if self.heaps[0] == 0 {
                 once!("draw: dropped, a stage reads its tables through lists without a bound view heap");
             }
@@ -7814,7 +7862,7 @@ impl State {
         let now = if unified && let Some(cached) = *stage_counts {
             cached
         } else {
-            let moved = crate::descriptor::stage::moved();
+            let moved = stage_moved;
             self.seen.refreshes_now(list);
             self.seen.textures_now(list);
             self.seen.objects_now();
@@ -8069,10 +8117,11 @@ impl State {
             *stage_counts = None;
             crate::hybrid16::TBL_STAND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
+            let merged_bits = if !t.stores { p.merged_bits_for(slot) } else { None };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
             let stood = self.stand(
-                list, host, heap, heap_key, staged_here, (table, first, described), now, reads,
+                list, host, heap, heap_key, staged_here, (table, first, described), now, reads, merged_bits,
                 &mut built, snapshot, &table_plan.half_dwords,
             );
             // Extract standing-list metadata directly from `built` before
@@ -8351,6 +8400,7 @@ impl State {
         (table, first, described): (u64, u32, Described),
         now: Counts,
         reads: Reads<'_>,
+        merged_bits: Option<&[u64]>,
         built: &mut Built,
         snapshot: &mut TableSnapshot,
         halves: &[u32],
@@ -8444,6 +8494,20 @@ impl State {
                     transient_hit = true;
                 }
             }
+        }
+        // Hybrid 37: batch-capture transient records even when TransientTableCache
+        // bypassed a cold layout, keeping sequential reads and `stand_prefetch` active
+        // on 100% of multi-entry transient tables instead of ~6%.
+        if !stands
+            && !transient_hit
+            && !persistent
+            && !transient_captured
+            && staged_here
+            && count <= in_heap
+            && built.entries.len() >= 4
+        {
+            snapshot.capture_table_all(table, &built.entries);
+            transient_captured = true;
         }
         let record_at = |i: usize, k: u32| if persistent || transient_captured { snapshot.entries[i] } else { read(k) };
         if !stands && !transient_hit {
@@ -8549,12 +8613,16 @@ impl State {
                     Some(crate::descriptor::DecodedRecord::Staged(record)) => Some(record),
                     _ => None,
                 };
+                let read_now = reads.has(k)
+                    || merged_bits.is_some_and(|mb| {
+                        mb.get(k as usize / 64).is_some_and(|w| w & (1u64 << (k % 64)) != 0)
+                    });
                 let entry = match bytes_word_from_record(list, host, &mut self.fed_held, staged) {
                     Some(word) => {
                         built.bytes.push(k);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
-                    None => self.list_entry(list, title, host, heap_key, staged_here, entry_kind(e), reads.has(k), kept, decoded)?,
+                    None => self.list_entry(list, title, host, heap_key, staged_here, entry_kind(e), read_now, kept, decoded)?,
                 };
                 changed |= built.write_entry(i, layout, record, &entry);
             }
@@ -11497,24 +11565,53 @@ pub(crate) fn dead_compute(p: &HostPipeline) -> bool {
     !t.replaced && !t.stores && !t.stores_images && !t.stores_by_address
 }
 
+// Live override from F10 menu (`dead_rt_skip`): 0 = env default, 1 = force off, 2 = force on.
+static DEAD_RT_LIVE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Hybrid 37: toggles audited non-DXR dead-RT compute pass skipping live from
+/// the F10 menu without restarting (`0` = env default, `1` = off, `2` = on).
+/// Strictly limited to `SkipKind::AUDITED_RT_PASS | DEAD_RT_SHADOW_PREP | DEAD_RT`
+/// on cards where `host_without_inline_rays()` is true.
+pub fn set_live_dead_rt_skip(mode: u8) {
+    DEAD_RT_LIVE_MODE.store(mode.min(2), std::sync::atomic::Ordering::Relaxed);
+}
+
 // These skips can remove scene lighting on hardware without a built BVH.
 fn rt_skip_opt_in(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 fn skip_unbuilt_rt() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| rt_skip_opt_in("LARP_SKIP_UNBUILT_RT"))
+    match DEAD_RT_LIVE_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| rt_skip_opt_in("LARP_SKIP_UNBUILT_RT"))
+        }
+    }
 }
 
 fn skip_rt_shadow_prep() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| rt_skip_opt_in("LARP_SKIP_RT_SHADOW_PREP"))
+    match DEAD_RT_LIVE_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| rt_skip_opt_in("LARP_SKIP_RT_SHADOW_PREP"))
+        }
+    }
 }
 
 fn skip_dead_rt() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| rt_skip_opt_in("LARP_SKIP_DEAD_RT"))
+    match DEAD_RT_LIVE_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| rt_skip_opt_in("LARP_SKIP_DEAD_RT"))
+        }
+    }
 }
 
 fn log_rt_skip_once(hash: &str, reason: &str) {
