@@ -549,55 +549,65 @@ impl Context {
             // PREP writes only dilated vectors. CLEAR writes keys and level 0.
             // Their common consumer KEYS still waits for both, via CLEAR's UAV barrier.
             let pair_first = true;
-            let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
+            let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2], need_barrier: bool| {
                 list.SetPipelineState(&shared.pipelines[pass]);
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
                 list.SetComputeRootDescriptorTable(1, table);
                 let (x, y) = groups(size);
                 list.Dispatch(x, y, 1);
-                if pass != PREP || !pair_first {
+                if need_barrier && (pass != PREP || !pair_first) {
                     list.ResourceBarrier(std::slice::from_ref(&all_uav));
                 }
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
             if !show_b {
-                dispatch(PREP, tables[0], &base, f.render);
+                dispatch(PREP, tables[0], &base, f.render, true);
             }
             for (k, &table) in tables.iter().enumerate() {
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
                 if !show_b {
-                    dispatch(CLEAR, table, &c, f.render);
-                    dispatch(KEYS, table, &c, f.render);
-                    dispatch(SCATTER, table, &c, f.render);
+                    dispatch(CLEAR, table, &c, f.render, true);
+                    dispatch(KEYS, table, &c, f.render, true);
+                    dispatch(SCATTER, table, &c, f.render, true);
                     for l in 0..LEVELS {
                         c.level = l as u32;
-                        dispatch(DOWN, table, &c, self.level_size[l + 1]);
+                        dispatch(DOWN, table, &c, self.level_size[l + 1], true);
                     }
                     for l in (0..LEVELS).rev() {
                         c.level = l as u32;
-                        dispatch(UP, table, &c, self.level_size[l]);
+                        dispatch(UP, table, &c, self.level_size[l], true);
                     }
                     c.level = 0;
                 }
-                dispatch(RESOLVE, table, &c, f.size);
+                // RESOLVE writes only its own generated frame output; the next `k`
+                // overwrites CLEAR/KEYS/SCATTER and CopyResource below emits explicit
+                // transition barriers, so no trailing global UAV flush is needed here.
+                dispatch(RESOLVE, table, &c, f.size, false);
             }
-            // This frame becomes the frame before.
-            let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
-                list.ResourceBarrier(&[
-                    transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                    transition(to, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-                ]);
-                list.CopyResource(to, from);
-                list.ResourceBarrier(&[
-                    transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                    transition(to, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
-                ]);
-            };
-            copy(f.picture, &history.picture);
-            copy(f.depth, depth_a);
-            copy(f.vectors, vectors_a);
+            // Batch all 6 history-copy transitions into 2 ResourceBarrier calls
+            // instead of 6 separate pipeline flushes so Pascal executes all 3 copies
+            // back-to-back without redundant L2/compute drains.
+            list.ResourceBarrier(&[
+                transition(f.picture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&history.picture, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(f.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(depth_a, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(f.vectors, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(vectors_a, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.CopyResource(&history.picture, f.picture);
+            list.CopyResource(depth_a, f.depth);
+            list.CopyResource(vectors_a, f.vectors);
+            list.ResourceBarrier(&[
+                transition(f.picture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&history.picture, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+                transition(f.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(depth_a, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+                transition(f.vectors, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(vectors_a, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+            ]);
         }
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;

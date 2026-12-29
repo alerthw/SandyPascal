@@ -1,3 +1,18 @@
+# SandyPascal 1.1.1 Beta — Batched MVFG GPU Barriers, Faster Descriptor Table Cache, Audio Core XMA Split, Tree Glitch & Preset Fixes
+
+Windows x64 portable update (`SandyPascal-v1.1.1-win64.zip`). No game files. Keeps **100% compatibility** with existing shader and DirectStorage caches (`0 bytes` changed in `larp-shader`).
+
+## What's new in v1.1.1
+
+- **GPU optimization in MVFG (`mvfg.rs`):** Batched all 6 history-copy transitions (`picture`, `depth`, `vectors`) into 2 `ResourceBarrier` calls instead of 6 separate pipeline flushes (eliminating 4 L2/compute drains per frame on Pascal/GTX 10) and removed the redundant trailing global `UAV(None)` barrier after `RESOLVE`.
+- **Smooth MVFG pacing without 60 Hz DWM judder (`host.rs`, `portable.rs`):** Changed `LARP_FG_NO_TEARING` to `auto` by default — automatically enables tear-free `Present(0, 0)` when Intel XeSS is active (preserving the Issue #17 fix), while keeping low-jitter `ALLOW_TEARING` pacing on MVFG + FSR so 60 Hz DWM quantization never causes 3:2 frame judder.
+- **Lower `thin_draw` CPU & `prep_ms` micro-hitches (`draw.rs`):** Expanded `TransientTableCache` (`256` sets, up to `64` entries / `512` slots, `10%` adaptive probe threshold) to cut per-frame descriptor table rebuilds (`tbl_built`) and reduce `wait_thin` stalls on `larp-submit-ahead`.
+- **Live Temporal Shadows in F10 (`larp-game/src/settings.rs`, `larp-hle/src/settings.rs`, `menu.rs`):** Exposed `shadow_rendering = temporal` (cascade 0 every frame, distant cascades every 2–4 frames) for full-distance shadows at near/close GPU cost.
+- **Zero-stutter audio polish (`audio.rs`, `dsp.rs`, `placement.rs`):** Pre-initialized `fft::fft_plan()` on DSP worker startup (eliminating cold-start `DSP late` spikes), upgraded XMA Pass-1 rescue from 1 block (`2.6 ms`) to up to 4 blocks (`10.6 ms`) with a `3 ms` Pass-2 budget, and placed half of the XMA workers on the dedicated physical audio core (`priority=2` strictly below `TIME_CRITICAL` DSP/mixer) so heavy render threads cannot starve XMA decoding.
+- **Fixed floating/cut-off tree trunks (Issue #16) & F10 preset stalls (`menu.rs`, `settings.rs`):** Clamped `small_cull_threshold <= 4.0` and `lod_scale >= 0.25` across all presets and `draw_scale` so RAGE never culls lower tree trunk segments; removed 5 heavy `AliasPool`-recreating keys from live preset switches (eliminating 2.5–6 s preset freezes + WDDM paging tails) and added startup preset-match verification.
+
+---
+
 # SandyPascal 1.1.0 Beta — Zero-Freeze Pacing, Tear-Free MVFG/XeSS, Bulletproof Audio, Ultrawide 3440×1440 Fix & Isolated Legacy D3D12/Wave64 Profile
 
 Windows x64 portable update (`SandyPascal-v1.1.0-win64.zip`). No game files. Keeps **100% compatibility** with existing shader and DirectStorage caches (`0 bytes` changed in `larp-shader`).

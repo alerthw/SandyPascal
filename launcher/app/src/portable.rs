@@ -740,7 +740,7 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
         .env("LARP_SKIP_DEAD_RT", "0")
         // Universal v1.1.0 stability, triple-buffered swapchain, tear-free FG & CPU/RAM optimizations
         .env("LARP_SWAP_BUFFERS", "3")
-        .env("LARP_FG_NO_TEARING", "1")
+        .env("LARP_FG_NO_TEARING", "auto")
         .env("LARP_TEXTURE_AT_CACHE", "1")
         .env("LARP_ADAPTIVE_MIP_LIMITS", "1")
         .env("LARP_PSO_PREBIND", "1")

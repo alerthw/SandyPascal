@@ -295,6 +295,7 @@ fn shadow_mode_from_value(value: Option<f64>) -> larp_gpu::shadow_rendering::Mod
         Some(1.0) => larp_gpu::shadow_rendering::Mode::Near,
         Some(2.0) => larp_gpu::shadow_rendering::Mode::Off,
         Some(3.0) => larp_gpu::shadow_rendering::Mode::Close,
+        Some(4.0) => larp_gpu::shadow_rendering::Mode::Temporal,
         _ => larp_gpu::shadow_rendering::Mode::All,
     }
 }
@@ -524,12 +525,13 @@ pub fn load(path: PathBuf) {
         .ok()
         .and_then(|t| menu::GraphicsPreset::from_id(t.trim()))
         .unwrap_or(menu::GraphicsPreset::Custom);
+    let preset_modified = preset != menu::GraphicsPreset::Custom && !menu::preset_matches_opts(preset, &opts);
     *state() = Some(State {
         path,
         custom_path,
         preset_path,
         preset,
-        preset_modified: false,
+        preset_modified,
         file,
         opts,
         menu: menu::Menu::default(),
@@ -853,24 +855,28 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
             Some(s) => match o.def.key {
                 "lod_scale" => {
                     if base > 0.0 {
-                        (base * s).clamp(0.03125, 4.0)
+                        // Clamp to RAGE's safe floor (0.25) so tree trunks and close
+                        // sub-drawables never vanish at low draw_scale values.
+                        (base * s).clamp(0.25, 4.0)
                     } else {
                         base
                     }
                 }
                 "grass_lod" => {
                     if base > 0.0 {
-                        (base * s).clamp(0.03125, 4.0)
+                        (base * s).clamp(0.125, 4.0)
                     } else {
                         base
                     }
                 }
                 "small_cull_threshold" => {
                     if s < 1.0 {
+                        // Keep within RAGE's supported ceiling (4.0); higher values
+                        // cull lower tree trunk segments and leave floating canopies.
                         if base > 0.0 {
-                            (base / s).min(12.0)
+                            (base / s).min(4.0)
                         } else {
-                            ((1.0 - s) * 6.0).clamp(0.0, 12.0)
+                            ((1.0 - s) * 4.0).clamp(0.0, 4.0)
                         }
                     } else {
                         base

@@ -142,6 +142,9 @@ fn run_worker(q: &DspQueue, worker: usize) {
         "DSP",
         super::placement::audio_mmcss(),
     );
+    // Pre-initialize the shared FFT twiddle plan before the first real title
+    // audio quantum arrives, preventing cold-start 35-75 ms DSP deadline spikes.
+    let _ = fft::fft_plan();
     let mut next_job = None;
     loop {
         let job = if let Some(next) = next_job.take() {

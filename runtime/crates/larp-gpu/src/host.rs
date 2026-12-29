@@ -15380,17 +15380,38 @@ pub(crate) fn vsync_requested() -> bool {
     })
 }
 
-/// Whether frame-generation presents avoid `DXGI_PRESENT_ALLOW_TEARING`
-/// (`LARP_FG_NO_TEARING`, default ON; `=0` restores tearing flips for VRR).
-/// On triple-buffered `FLIP_DISCARD`, `Present(0, 0)` is non-blocking mailbox
-/// presentation: zero horizontal tearing (Issue #17) and zero vblank stall.
-fn fg_no_tearing() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_FG_NO_TEARING")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+/// Tear-free frame-generation presentation mode (`LARP_FG_NO_TEARING`):
+/// - `auto` (default): enabled automatically when Intel XeSS is active (fixes
+///   MVFG + XeSS tearing in Issue #17), while keeping low-jitter `ALLOW_TEARING`
+///   pacing on MVFG + FSR so 60 Hz DWM quantization never causes 3:2 judder.
+/// - `1`/`on`/`true`: force tear-free `Present(0, 0)` for all FG paths.
+/// - `0`/`off`/`false`: disable tear-free override everywhere.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FgNoTearing {
+    Off,
+    AutoXeSS,
+    Always,
+}
+
+fn fg_no_tearing_mode() -> FgNoTearing {
+    static MODE: std::sync::OnceLock<FgNoTearing> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_FG_NO_TEARING").ok().as_deref().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => {
+            FgNoTearing::Always
+        }
+        Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => {
+            FgNoTearing::Off
+        }
+        _ => FgNoTearing::AutoXeSS,
     })
+}
+
+fn fg_no_tearing() -> bool {
+    match fg_no_tearing_mode() {
+        FgNoTearing::Off => false,
+        FgNoTearing::Always => true,
+        FgNoTearing::AutoXeSS => crate::xess::loaded(),
+    }
 }
 
 /// Resolved `(sync_interval, flags)` for `IDXGISwapChain::Present`.

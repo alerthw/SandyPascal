@@ -1,6 +1,6 @@
-# SandyPascal Edition · v1.1.0 Beta
+# SandyPascal Edition · v1.1.1 Beta
 
-[English](README.md) · **[Скачать ZIP (v1.1.0)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.0/SandyPascal-v1.1.0-win64.zip)** · [Описание релиза](https://github.com/alerthw/SandyPascal/releases/tag/v1.1.0)
+[English](README.md) · **[Скачать ZIP (v1.1.1)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.1/SandyPascal-v1.1.1-win64.zip)** · [Описание релиза](https://github.com/alerthw/SandyPascal/releases/tag/v1.1.1)
 
 Неофициальный лаунчер и адаптированный runtime VODKA для Windows x64. Помогает выбрать видеокарту и режим совместимости для процессоров без AVX2 и видеокарт без Mesh Shaders. Проект не связан с Rockstar Games или Take-Two.
 
@@ -9,20 +9,18 @@
 
 ![Главное окно](docs/home-ru.png)
 
-## Обновление до 1.1.0
+## Обновление до 1.1.1
 
 Распакуйте полный ZIP в новую папку (или воспользуйтесь автообновлением в лаунчере). Лаунчер, runtime и шейдеры должны быть одной версии. Существующий кэш шейдеров, `meshemu` и DirectStorage подхватывается автоматически с **0% перекомпиляции**.
 
-**Что нового в 1.1.0:**
-- **Убраны периодические 735–948 мс фризы и улучшен 1% low (`bridge.cpp`, `dlssfg.rs`, `host.rs`, `heapfeed.rs`, `submitahead.rs`, `cardmem.rs`):** Отключены блокирующие сканы `SandyTelemetry.asi` по умолчанию (`SP_TELEMETRY_FLOW=1` опционально), исправлены рывки планировщика MVFG, включена **тройная буферизация** (`LARP_SWAP_BUFFERS=3`) и **безразрывный вывод при FG** (`LARP_FG_NO_TEARING=1` — чинит разрыв картинки с MVFG + XeSS), снижен `park_at` в `heapfeed` (`320 → 48`), добавлена превентивная чистка памяти на 16 ГБ ОЗУ и перенесены все флаги Pascal `meshemu` в GUI-лаунчер.
-- **Звук без заиканий (`audio.rs`, `portable.rs`, `main.rs`):** Строгая иерархия приоритетов (`DSP TIME_CRITICAL 15` > `XMA / APU / Pacer HIGHEST 2` > `SubmitAhead ABOVE_NORMAL 1` > `Title NORMAL 0` через `LARP_TITLE_PRIORITY_MAX=0`), буферы `600/750 мс`, порог пробуждения XMA `60%` и `yield_now()` при активной подкачке PCM.
-- **Фикс Ultrawide `3440×1440` (`mods.rs`, `dlss.rs`, `portable.rs`):** Синхронизирован `LARP_RESOLUTION` с `settings.ini` для активации `larp-ultrawide` и добавлено выравнивание ширины (`3440`) по `32 px`, убирающее шахматку/пикселизацию.
-- **Изолированный профиль Legacy (Wave64 / Old D3D12) (`barriers.rs`, `host.rs`, `resource.rs`, `probe.cpp`, `portable.rs`):** Добавлен отдельный путь совместимости (`LARP_LEGACY_BARRIERS=1`, `LARP_MESHEMU=0`, `LARP_ONE_QUEUE=1`, 720p) для видеокарт D3D12 12_0 без Enhanced Barriers / Wave32 (например, AMD RX 580/570 Polaris на Windows) с **нулевым влиянием** на современные GPU.
-- **Сброс кэша DirectStorage в один клик (`Инструменты`):** Кнопка **«Сбросить кэш DirectStorage»** чистит только `cache\dstorage`, не удаляя скомпилированные шейдеры и сейвы (помогает при бесконечной загрузке с охотником).
+**Что нового в 1.1.1:**
+- **Батчинг GPU-барьеров MVFG и ровный pacing (`mvfg.rs`, `host.rs`):** 6 раздельных `ResourceBarrier` при копировании истории слиты в 2 батча (убирает 4 сброса L2/Compute конвейера на кадр на Pascal), убран лишний глобальный UAV-барьер после `RESOLVE`, а `LARP_FG_NO_TEARING=auto` включает безразрывный режим для `MVFG + XeSS` без 60 Гц DWM-дёргания на `MVFG + FSR`.
+- **Ускорение CPU-трансляции и темпоральные тени (`draw.rs`, `shadow_rendering.rs`):** Расширен `TransientTableCache` (`256` наборов / `64` записи / порог `10%`) для снижения пересборок таблиц и `prep_ms` микрофризов при езде; в F10 добавлен режим **`Темпоральные`** (`shadow_rendering = temporal`) — полные тени со скоростью ближних каскадов.
+- **Звук, фикс висящих деревьев (Issue #16) и пресеты F10 (`audio.rs`, `dsp.rs`, `placement.rs`, `menu.rs`, `settings.rs`):** Прогрев FFT-плана при старте DSP (`0` стартовых DSP late), 4-блочный rescue-декод XMA + вынос половины XMA-воркеров на выделенное аудио-ядро, безопасные лимиты `small_cull_threshold <= 4` и `lod_scale >= 0.25` (стволы деревьев больше не пропадают на низких пресетах), и убраны 5 тяжёлых `AliasPool`-ключей из live-переключения пресетов.
 
 ## Первый запуск
 
-1. **Скачайте и распакуйте `SandyPascal-v1.1.0-win64.zip`, затем откройте `SandyPascal.exe`.** Держите папки `runtime` и `sp-probe.exe` рядом с лаунчером. Права администратора не требуются.
+1. **Скачайте и распакуйте `SandyPascal-v1.1.1-win64.zip`, затем откройте `SandyPascal.exe`.** Держите папки `runtime` и `sp-probe.exe` рядом с лаунчером. Права администратора не требуются.
 2. **Дождитесь автопоиска.** Если появилась кнопка «Играть», подключение завершено. При нескольких копиях выберите папку в профиле или укажите game_scarlett_master.exe. [Discord](https://discord.gg/47FNPnnfDa)
 3. **Нажмите «Играть».** Путь, выбранный вручную, имеет приоритет при следующем запуске. Первая подготовка шейдеров и графических конвейеров может занять время. F9 показывает статистику, F10 открывает настройки.
 

@@ -5,11 +5,11 @@
 
 **A Windows launcher for GTA VI with support for older CPUs and GPUs**
 
-Windows x64 &nbsp; · &nbsp; v1.1.0 Beta &nbsp; · &nbsp; English / Русский
+Windows x64 &nbsp; · &nbsp; v1.1.1 Beta &nbsp; · &nbsp; English / Русский
 
-### [Download Portable ZIP (v1.1.0)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.0/SandyPascal-v1.1.0-win64.zip)
+### [Download Portable ZIP (v1.1.1)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.1/SandyPascal-v1.1.1-win64.zip)
 
-[Release notes](https://github.com/alerthw/SandyPascal/releases/tag/v1.1.0) &nbsp; · &nbsp; [Русская инструкция](README.ru.md) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
+[Release notes](https://github.com/alerthw/SandyPascal/releases/tag/v1.1.1) &nbsp; · &nbsp; [Русская инструкция](README.ru.md) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
 </div>
 
 ![SandyPascal home screen](docs/home-en.png)
@@ -18,20 +18,18 @@ SandyPascal pairs a graphical launcher with an adapted VODKA runtime. It can tra
 
 **Bring your own game files.** The supported target is the Series S build **1.0.2.1** with accessible game files. This unofficial project is independent of Rockstar Games and Take-Two.
 
-## Updating to 1.1.0
+## Updating to 1.1.1
 
 Extract the full portable ZIP into a fresh folder (or use the launcher's built-in auto-updater). Keep the launcher, runtime, and shader pack together. Existing shader, `meshemu`, and DirectStorage caches are reused automatically with **0% rebuild**.
 
-**What's new in v1.1.0:**
-- **Zero periodic 735–948 ms freezes & smoother 1% low (`bridge.cpp`, `dlssfg.rs`, `host.rs`, `heapfeed.rs`, `submitahead.rs`, `cardmem.rs`):** Disabled blocking `SandyTelemetry.asi` world scans by default (`SP_TELEMETRY_FLOW=1` opt-in), fixed MVFG pacer scheduling jitter, upgraded the swap chain to **triple buffering** (`LARP_SWAP_BUFFERS=3`), enabled non-blocking **tear-free FG presentation** (`LARP_FG_NO_TEARING=1`, fixing `MVFG + XeSS` screen tearing), lowered `heapfeed` `park_at` (`320 → 48`), added proactive 16 GB RAM mip trimming, and brought full Pascal `meshemu` throughput flags to the GUI launcher.
-- **Bulletproof zero-stutter audio (`audio.rs`, `portable.rs`, `main.rs`):** Strict thread-priority hierarchy (`DSP TIME_CRITICAL (15)` > `XMA / APU / Pacer HIGHEST (2)` > `SubmitAhead ABOVE_NORMAL (1)` > `Title NORMAL (0)` via `LARP_TITLE_PRIORITY_MAX=0`), `600 ms / 750 ms` ring/hold buffers, `60%` proactive XMA wake threshold, and `yield_now()` active decode refill.
-- **Fixed Ultrawide `3440×1440` checkerboard/pixelation (`mods.rs`, `dlss.rs`, `portable.rs`):** Synced `LARP_RESOLUTION` with `settings.ini` so `larp-ultrawide` always activates, and aligned wide non-32-divisible widths (`3440`) to `32 px` so half-res buffers never misalign on `16×16` tiles.
-- **Isolated capability-driven Legacy D3D12 / Wave64 GPU profile (`barriers.rs`, `host.rs`, `resource.rs`, `probe.cpp`, `portable.rs`):** Added an isolated **`Legacy (Wave64 / Old D3D12)`** profile (`LARP_LEGACY_BARRIERS=1`, `LARP_MESHEMU=0`, `LARP_ONE_QUEUE=1`, 720p default) for D3D12 12_0 GPUs without Enhanced Barriers or Wave32 (e.g., AMD Radeon RX 580/570 Polaris on Windows) with **zero overhead and zero impact** on modern GPUs.
-- **One-click DirectStorage cache reset (`Tools`):** Added **Clear DirectStorage cache** in the Tools dialog to resolve stuck hunter loading loops without deleting compiled shaders or saves.
+**What's new in v1.1.1:**
+- **Batched MVFG GPU barriers & smooth pacing (`mvfg.rs`, `host.rs`):** Batched 6 separate history-copy `ResourceBarrier` calls into 2 (cutting L2/compute drains on Pascal), removed the trailing global UAV barrier after `RESOLVE`, and set `LARP_FG_NO_TEARING=auto` (tear-free for `MVFG + XeSS`, zero 60 Hz DWM judder for `MVFG + FSR`).
+- **Faster CPU draw translation & Temporal Shadows (`draw.rs`, `shadow_rendering.rs`):** Expanded `TransientTableCache` (`256` sets / `64` entries / `10%` adaptive threshold) to cut descriptor table rebuilds and `prep_ms` driving hitches, and exposed `shadow_rendering = temporal` in F10 (full-distance shadows at near/close GPU cost).
+- **Audio & visual polish (`audio.rs`, `dsp.rs`, `placement.rs`, `menu.rs`, `settings.rs`):** Pre-warmed DSP FFT plans (`0` startup DSP late), upgraded XMA rescue decode to 4 blocks + dedicated-audio-core XMA split, fixed floating/cut-off tree trunks on low presets (`small_cull_threshold <= 4`, `lod_scale >= 0.25`), and removed heavy `AliasPool`-recreating keys from live F10 preset switches.
 
 ## Play in three steps
 
-1. **[Download and extract SandyPascal-v1.1.0-win64.zip](https://github.com/alerthw/SandyPascal/releases/download/v1.1.0/SandyPascal-v1.1.0-win64.zip), then open SandyPascal.exe.** Keep the extracted runtime and shader pack alongside the launcher. No administrator setup is required.
+1. **[Download and extract SandyPascal-v1.1.1-win64.zip](https://github.com/alerthw/SandyPascal/releases/download/v1.1.1/SandyPascal-v1.1.1-win64.zip), then open SandyPascal.exe.** Keep the extracted runtime and shader pack alongside the launcher. No administrator setup is required.
 2. **Check the home screen.** Studio connects a valid local installation automatically. To select another copy, click Profile and choose game_scarlett_master.exe.
 3. **Click Play.** The launcher remembers your selection on this PC. The first run can take longer while shaders and pipelines are prepared.
 

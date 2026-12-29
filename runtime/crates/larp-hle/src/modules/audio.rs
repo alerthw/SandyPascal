@@ -1135,7 +1135,13 @@ impl Xma {
                 let slot = &self.slots[index as usize];
                 let mut voice = lock(&slot.voice);
                 if let Some(voice) = &mut *voice {
-                    let _ = step_ready(context, voice, &slot.ring, tuning, true);
+                    // Decode up to 4 blocks (~10.6 ms PCM) on empty/urgent voices so a single
+                    // rescue pass covers a full 5.33 ms audio quantum with 2x headroom.
+                    for _ in 0..4 {
+                        if !step_ready(context, voice, &slot.ring, tuning, true) {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1162,7 +1168,7 @@ impl Xma {
                 }
             });
             first = false;
-            if tuning.lead_ms != 0 && start.elapsed() >= Duration::from_micros(1500) {
+            if tuning.lead_ms != 0 && start.elapsed() >= Duration::from_micros(3000) {
                 break;
             }
         }

@@ -729,10 +729,25 @@ pub(crate) fn audio_thread(priority: Option<i32>, role: &'static str, mmcss: boo
     // Lightweight `DSP` (~2-4% CPU, 24 us/job) runs UNPINNED at TIME_CRITICAL so
     // Windows schedules it immediately on any free core without fighting the two
     // title audio mixer threads pinned on `0xc000` or getting trapped behind busy
-    // render/thin threads on `0x3fff`. Heavy `XMA`/`apu` workers stay on `bind_audio`.
+    // render/thin threads on `0x3fff`.
+    // For `XMA` decoders (priority=2 < audEngine/DSP priority=15): when a dedicated
+    // 2-thread physical audio core is reserved, place half of the XMA workers on
+    // `audio_mask` (so heavy render threads on `worker_mask` can never starve XMA
+    // decoding while real-time TIME_CRITICAL audio always preempts XMA cleanly).
+    let xma_on_audio_core = role == "XMA" && {
+        static XMA_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        (XMA_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 1) == 0
+    };
     let apply_affinity = || -> Option<usize> {
         if role == "DSP" {
             return None;
+        }
+        if xma_on_audio_core {
+            if let Some(audio_mask) = dedicated_audio_core_mask() {
+                if unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(thread, audio_mask) } != 0 {
+                    return Some(audio_mask);
+                }
+            }
         }
         bind_audio(thread, policy)
     };

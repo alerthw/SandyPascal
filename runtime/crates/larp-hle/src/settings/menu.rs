@@ -299,17 +299,16 @@ const PRESET_KEYS: &[&str] = &[
     "ped_prop_max_texture_quality",
     "vehicle_max_texture_quality",
     "weapon_max_texture_quality",
-    // Real rendering quality levels (shadows, lighting, reflections, effects, world)
+    // Real rendering quality levels (shadows, lighting, effects, world).
+    // Excludes heavy AliasPool-recreating keys (mirror_quality, volumetrics_lighting_quality,
+    // water_lighting_quality, water_simulation_quality, deepsurface_quality) so preset
+    // switching never triggers 6s AliasPool stalls + 10s WDDM VRAM paging hitches.
     "directional_shadow_quality",
     "local_shadow_quality",
     "lighting_quality",
-    "mirror_quality",
     "particle_quality",
     "volumetrics_quality",
-    "volumetrics_lighting_quality",
     "water_quality",
-    "water_lighting_quality",
-    "water_simulation_quality",
     "water_surface_wave_sim_quality",
     "water_tessellation_quality",
     "tree_quality",
@@ -317,7 +316,6 @@ const PRESET_KEYS: &[&str] = &[
     "imposter_quality",
     "pom_quality",
     "subsurface_scatter_quality",
-    "deepsurface_quality",
     "alpha_transmission",
     "timecycle_quality",
     "shadow_alpha_shadow_quality",
@@ -372,8 +370,9 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         "shadow_rendering" => match preset {
             UltraLow => "off",
             VeryLow | SandyPascalBoost => "close",
-            PrettyLow | Low | SandyPascalPc | Medium => "near",
-            High | Ultra => "all",
+            PrettyLow | Low | SandyPascalPc => "near",
+            Medium | High => "temporal",
+            Ultra => "all",
             Custom => "default",
         },
         "global_illumination_quality"
@@ -481,8 +480,7 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
             Custom => "default",
         },
         "grass_lod" => match preset {
-            UltraLow => "0.0625",
-            VeryLow | PrettyLow | SandyPascalBoost => "0.125",
+            UltraLow | VeryLow | PrettyLow | SandyPascalBoost => "0.125",
             Low | SandyPascalPc => "0.25",
             Medium => "0.5",
             High => "0.75",
@@ -490,21 +488,19 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
             Custom => "default",
         },
         "lod_scale" => match preset {
-            UltraLow => "0.0625",
-            VeryLow | PrettyLow | SandyPascalBoost => "0.125",
-            Low | SandyPascalPc => "0.25",
-            Medium => "0.5",
+            // Keep >= 0.25 (RAGE's safe floor) so tree trunks & close sub-meshes never vanish.
+            UltraLow | VeryLow | PrettyLow | SandyPascalBoost | Low => "0.25",
+            SandyPascalPc | Medium => "0.5",
             High => "0.75",
             Ultra => "1",
             Custom => "default",
         },
         "small_cull_threshold" => match preset {
-            UltraLow | VeryLow | PrettyLow => "16",
-            SandyPascalBoost => "12",
-            Low | SandyPascalPc => "8",
-            Medium => "4",
-            High => "2",
-            Ultra => "1",
+            // Keep <= 4 (RAGE's safe ceiling); higher values cull tree trunk bases and cause floating canopies.
+            UltraLow | VeryLow | PrettyLow | SandyPascalBoost => "4",
+            Low | SandyPascalPc => "2",
+            Medium => "1",
+            High | Ultra => "0.5",
             Custom => "default",
         },
         "ssro_sample_count" => match preset {
@@ -577,6 +573,22 @@ fn load_custom_snapshot(path: &Path) -> HashMap<String, String> {
         }
     }
     map
+}
+
+pub(super) fn preset_matches_opts(preset: GraphicsPreset, opts: &[Opt]) -> bool {
+    if preset == GraphicsPreset::Custom {
+        return true;
+    }
+    for opt in opts {
+        if !is_preset_key(opt.def.key) || opt.env.is_some() {
+            continue;
+        }
+        let expected = parse(opt.def, preset_value(preset, opt.def.key));
+        if expected != Some(opt.wanted) {
+            return false;
+        }
+    }
+    true
 }
 
 fn save_active_preset(path: &Path, preset: GraphicsPreset) {
@@ -706,6 +718,7 @@ fn value_en(text: &str) -> String {
         "high" => "High".to_owned(),
         "ultra" => "Ultra".to_owned(),
         "all" => "All".to_owned(),
+        "temporal" => "Temporal".to_owned(),
         "near" => "Near (2)".to_owned(),
         "close" => "1 Cascade".to_owned(),
         "full" => "Full".to_owned(),
@@ -939,6 +952,7 @@ fn value_ru(text: &str) -> String {
         "high" => "Высокое".to_owned(),
         "ultra" => "Ультра".to_owned(),
         "all" => "Все".to_owned(),
+        "temporal" => "Темпоральные".to_owned(),
         "near" => "Ближние (2)".to_owned(),
         "close" => "1 каскад".to_owned(),
         "full" => "Полное".to_owned(),
@@ -2565,6 +2579,8 @@ mod tests {
         apply_preset(&mut st, GraphicsPreset::UltraLow);
         assert_eq!(get(&st, "shadow_rendering"), "off");
         assert_eq!(get(&st, "draw_scale"), "5%");
+        assert_eq!(get(&st, "small_cull_threshold"), "4");
+        assert_eq!(get(&st, "lod_scale"), "0.25");
         assert_eq!(get(&st, "bvh_quality"), "low"); // untouched!
 
         apply_preset(&mut st, GraphicsPreset::PrettyLow);
