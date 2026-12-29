@@ -1,7 +1,7 @@
 <div align="center">
 <img src="launcher/assets/sunset-mark.png" width="84" alt="SandyPascal">
 
-# SandyPascal Studio · v1.1.2 Beta (Hotfix 3)
+# SandyPascal Studio · v1.1.2 Beta (Hotfix 4)
 
 [English](README.md) &nbsp; · &nbsp; **[Скачать ZIP (v1.1.2)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.2/SandyPascal-v1.1.2-win64.zip)** &nbsp; · &nbsp; [Описание релиза](https://github.com/alerthw/SandyPascal/releases/tag/v1.1.2) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
 </div>
@@ -15,7 +15,11 @@
 
 Распакуйте полный ZIP в новую папку (или воспользуйтесь автообновлением в лаунчере). Храните `SandyPascal.exe`, `runtime/` и `sp-probe.exe` вместе. Существующие кэши шейдеров, `meshemu` и DirectStorage подхватываются автоматически с **0% перекомпиляции** (`0 байт` изменений в `larp-shader`).
 
-### Что нового в v1.1.2 (Hotfix 3)
+### Что нового в v1.1.2 (Hotfix 4)
+
+- **Возврат `NO_HAZARD` на sparse-тайлах (фикс просадки FPS и `tiles = 10–11 мс` в `v1.1.2`) и немедленное применение `shadow_rendering` при старте (`sparse.rs`, `settings.rs`):**
+  - **Убиты `tile_sig_us = 700–893 мс` и спайки `tiles = 10–11 мс/кадр`:** при включённом `LARP_SPARSE_NO_HAZARD=1` (NVIDIA/AMD) операции `unmaps` и `maps` снова разделены, чтобы **100% стриминговых `MAP`-батчей сохраняли `D3D12_TILE_MAPPING_FLAG_NO_HAZARD`** без синхронного барьера GPU (на Arc/Legacy с `NO_HAZARD=0` склейка сохранена).
+  - **Пресет теней с первой секунды:** явное значение `shadow_rendering` из `settings.ini` (`close` / `near` / `off` / `all`) теперь сразу применяется через `set_live()` при запуске без необходимости перещёлкивать пресет в F10.
 
 - **Исправление регрессов HF2 и сохранение всех реальных побед (`portable.rs`, `host.rs`, `draw.rs`, `run.rs`, `larp-recomp`):**
   - **Чёрный экран на Pascal исправлен:** автоматический пропуск RT-пасов (`LARP_SKIP_UNBUILT_RT`, `LARP_SKIP_RT_SHADOW_PREP`, `LARP_SKIP_DEAD_RT`) навсегда возвращён в `0` по умолчанию.

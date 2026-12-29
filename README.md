@@ -5,7 +5,7 @@
 
 **A Windows x64 D3D12 compatibility runtime and desktop launcher for legacy CPUs (AVX1 / SSE4.2) and GPUs (Pascal, Polaris, Arc, RTX)**
 
-Windows x64 &nbsp; · &nbsp; v1.1.2 Beta (Hotfix 3) &nbsp; · &nbsp; English / Русский
+Windows x64 &nbsp; · &nbsp; v1.1.2 Beta (Hotfix 4) &nbsp; · &nbsp; English / Русский
 
 ### [Download Portable ZIP (v1.1.2)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.2/SandyPascal-v1.1.2-win64.zip)
 
@@ -21,7 +21,11 @@ SandyPascal pairs a lightweight WebView2 desktop launcher with an adapted D3D12 
 
 Extract the full portable ZIP into a fresh folder (or use the launcher's built-in auto-updater). Keep the launcher, `runtime/`, and `sp-probe.exe` together. Existing shader, `meshemu`, and DirectStorage caches are reused automatically with **0% shader rebuild** (`0 bytes` changed in `larp-shader`).
 
-### What's new in v1.1.2 (Hotfix 3)
+### What's new in v1.1.2 (Hotfix 4)
+
+- **Restored `NO_HAZARD` Sparse Tile Speed & Startup Shadow Preset Fix (`sparse.rs`, `settings.rs`):**
+  - **Eliminated `v1.1.2` `tile_sig_us` / `tiles` Stutter & FPS Drop:** Partitioned `unmaps` and `maps` whenever `LARP_SPARSE_NO_HAZARD=1` so streaming `MAP` batches on NVIDIA/AMD always keep `D3D12_TILE_MAPPING_FLAG_NO_HAZARD` instead of stalling behind mixed `NULL` unmaps (fixing `700–893 ms` per-window `tile_sig_us` stalls and `10–11 ms/f` `tiles` spikes while keeping mixed batching on Arc/legacy GPUs).
+  - **Immediate Startup `shadow_rendering` Apply:** Explicit `shadow_rendering` choices in `settings.ini` now apply via `set_live()` at startup without requiring an F10 preset toggle.
 
 - **Zero-Regression Stability Fixes & Retained CPU/Build Wins (`portable.rs`, `host.rs`, `draw.rs`, `run.rs`, `larp-recomp`):**
   - **Black Screen Fixed:** Permanently disabled automatic non-DXR RT compute pass skips (`LARP_SKIP_UNBUILT_RT=0`, `LARP_SKIP_RT_SHADOW_PREP=0`, `LARP_SKIP_DEAD_RT=0`) so Pascal GPUs never blank the 3D scene.

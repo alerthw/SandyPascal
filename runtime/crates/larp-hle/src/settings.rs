@@ -304,7 +304,14 @@ fn shadow_mode_from_value(value: Option<f64>) -> larp_gpu::shadow_rendering::Mod
 fn ours(target: Target, value: Option<f64>) {
     use larp_gpu::reflex::{self, Mode};
     match target {
-        Target::ShadowRendering => larp_gpu::shadow_rendering::set(shadow_mode_from_value(value)),
+        Target::ShadowRendering => {
+            let mode = shadow_mode_from_value(value);
+            if value.is_some() {
+                larp_gpu::shadow_rendering::set_live(mode);
+            } else {
+                larp_gpu::shadow_rendering::set(mode);
+            }
+        }
         Target::SunShadowTile | Target::MirrorScale => {}
         Target::Reflex => reflex::set(match value {
             Some(0.0) => Mode::Off,

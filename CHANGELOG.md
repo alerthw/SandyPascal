@@ -1,8 +1,16 @@
-# SandyPascal 1.1.2 Beta (Hotfix 3) — Zero-Regression Stability Fix (Black Screen, Driving Stutters & Model Flickering Fixed) + Kept CPU/Audio/MVFG & ThinLTO Wins
+# SandyPascal 1.1.2 Beta (Hotfix 4) — Restored `NO_HAZARD` Sparse Tile Performance (`tile_sig_us` / `tiles` Fix) & Immediate Startup `shadow_rendering` Apply
 
 Windows x64 portable update (`SandyPascal-v1.1.2-win64.zip`). Free and open-source (**GPL-3.0-or-later**, see [LICENSE](LICENSE) & [ATTRIBUTION.md](ATTRIBUTION.md)). No game files or copyrighted assets included. Keeps **100% compatibility** with existing shader and DirectStorage caches (`0 bytes` changed in `larp-shader`).
 
-## What's new in v1.1.2 Hotfix 3
+## What's new in v1.1.2 Hotfix 4
+
+- **Fixed `v1.1.2` FPS Drop & `10–11 ms` Sparse Tile Stutters (`sparse.rs`):**
+  - Fixed a `v1.1.2` regression where coalescing `NULL` tile unmaps with physical heap `MAP`s in one `ops` list forced `no_hazard = false` and `has_unmaps = true` on **every** streaming map in the same frame — stripping `D3D12_TILE_MAPPING_FLAG_NO_HAZARD` on NVIDIA/AMD GPUs and causing `700–893 ms` per-window `tile_sig_us` stalls and `10–11 ms/frame` `tiles` spikes.
+  - When `LARP_SPARSE_NO_HAZARD=1` (NVIDIA/AMD default), `unmaps` and `maps` now dispatch separately so **100% of streaming `MAP` batches retain `D3D12_TILE_MAPPING_FLAG_NO_HAZARD`** (while retaining dead-buffer expansion off the registry lock, reused scratch vectors, and mixed NULL+heap batching on Arc/legacy GPUs where `NO_HAZARD=0`).
+- **Fixed Startup `shadow_rendering` Preset Override (`settings.rs`):**
+  - Explicit `shadow_rendering` values in `settings.ini` (`close` / `near` / `off` / `all`) now call `shadow_rendering::set_live()` immediately at startup instead of waiting for a manual F10 preset toggle to override `LARP_SKIP_SHADOW_MESH`.
+
+## Included from v1.1.2 Hotfix 3
 
 - **Fixed Black Screen on Pascal GPUs (`portable.rs`):**
   - Permanently restored `LARP_SKIP_UNBUILT_RT=0`, `LARP_SKIP_RT_SHADOW_PREP=0`, and `LARP_SKIP_DEAD_RT=0` by default on all GPUs so non-DXR RT compute passes are never skipped automatically (preventing blank 3D scenes on Pascal).

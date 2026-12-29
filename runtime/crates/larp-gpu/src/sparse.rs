@@ -639,12 +639,25 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
     }
     if !ops.is_empty() {
-        // Every NULL operation puts its previous tiles in `back`. Batch mixed
-        // NULL + first-heap ranges into one `UpdateTileMappings` per resource
-        // (Tequila e90cf957); only map-only submissions may set NO_HAZARD.
+        let no_hazard = no_hazard_on();
         let has_unmaps = !back.is_empty();
-        let no_hazard = !has_unmaps && no_hazard_on();
-        host.tiles_send(has_unmaps, |queue| update(queue, &mut ops, no_hazard));
+        if no_hazard && has_unmaps {
+            // Keep `MAP` batches strictly separate from `NULL` unmaps when
+            // `NO_HAZARD` is enabled so streaming maps on NVIDIA/AMD never lose
+            // `D3D12_TILE_MAPPING_FLAG_NO_HAZARD` or stall behind an unmap barrier.
+            let (mut unmaps, mut maps): (Vec<Op>, Vec<Op>) =
+                ops.into_iter().partition(|o| o.heap.is_none());
+            if !unmaps.is_empty() {
+                host.tiles_send(true, |queue| update(queue, &mut unmaps, false));
+            }
+            if !maps.is_empty() {
+                host.tiles_send(false, |queue| update(queue, &mut maps, true));
+            }
+        } else {
+            // Either map-only (full NO_HAZARD) or NO_HAZARD disabled (e.g. Arc/legacy):
+            // coalesce mixed NULL + first-heap ranges into one call per resource.
+            host.tiles_send(has_unmaps, |queue| update(queue, &mut ops, !has_unmaps && no_hazard));
+        }
     }
     if geometry {
         host.geometry_tiles_sent();
