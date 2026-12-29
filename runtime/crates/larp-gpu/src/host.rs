@@ -6496,6 +6496,12 @@ pub(crate) fn is_nvidia() -> bool {
     HOST_IS_NVIDIA.load(Ordering::Relaxed)
 }
 
+/// True when the host D3D12 device has already been initialized on an AMD GPU
+/// (VendorId `0x1002`), without lazily creating the device.
+pub(crate) fn is_amd_host() -> bool {
+    HOST.get().and_then(|h| h.as_ref()).is_some_and(Host::is_amd)
+}
+
 /// [`settle_now`] for a fence the title blocks on.
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);

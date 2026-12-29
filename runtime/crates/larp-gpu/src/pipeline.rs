@@ -969,6 +969,17 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
+/// shader compiler on RDNA 3/4 GPUs. Skipped automatically on AMD unless
+/// `LARP_AMD_GLASS_PREPASS=1`.
+const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
+
+fn amd_glass_prepass_skipped(hash: &str, is_amd: bool, keep_env: Option<&str>) -> bool {
+    is_amd
+        && hash == AMD_GLASS_PREPASS
+        && !matches!(keep_env.map(str::trim), Some("1" | "on" | "true"))
+}
+
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
@@ -984,6 +995,23 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     // GTX 10 / Pascal hangs under meshemu (`LARP_PASCAL_HANGS=1` keeps them).
     if let Some(shader) = shaders.iter().find(|shader| crate::meshemu::pascal_left_out(&shader.hash)) {
         return Some(shader.hash.as_str());
+    }
+    // AMD breakable-glass alpha prepass (`LARP_AMD_GLASS_PREPASS=1` keeps it).
+    if crate::host::is_amd_host() {
+        let keep = std::env::var("LARP_AMD_GLASS_PREPASS").ok();
+        if let Some(shader) = shaders
+            .iter()
+            .find(|shader| amd_glass_prepass_skipped(&shader.hash, true, keep.as_deref()))
+        {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::info!(
+                    hash = AMD_GLASS_PREPASS,
+                    "pipeline: skipping AMD breakable-glass prepass shader (LARP_AMD_GLASS_PREPASS=1 keeps it)"
+                );
+            });
+            return Some(shader.hash.as_str());
+        }
     }
     None
 }

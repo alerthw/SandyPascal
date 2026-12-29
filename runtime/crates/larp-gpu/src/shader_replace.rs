@@ -201,9 +201,40 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) is an NVIDIA-tuned HLSL
+/// replacement. On AMD GPUs the native translator is both faster (~0.3–0.6 ms
+/// vs ~4.3 ms) and avoids compiling the 173 KiB HLSL blob through `amdxc64`.
+/// Set `LARP_NVIDIA_SHADOW_REPLACE=1` to force using the replacement on AMD.
+const NVIDIA_SHADOW_HASH: &str = "191ecaed66eea3b1";
+
+fn skip_nvidia_shadow_on_amd(hash: &str, stage: &str, is_amd: bool, env: Option<&str>) -> bool {
+    if !is_amd || stage != "compute" || hash != NVIDIA_SHADOW_HASH {
+        return false;
+    }
+    !matches!(
+        env.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "o3" | "true")
+    )
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
+    if skip_nvidia_shadow_on_amd(
+        hash,
+        stage,
+        crate::host::is_amd_host(),
+        std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok().as_deref(),
+    ) {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                hash,
+                "shader replacement skipped on AMD (native translator faster & safer; set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
+            );
+        });
+        return None;
+    }
     let file = files().get(&(ReplacementHash::parse(hash)?, stage))?;
     if larp_shader::emit::sites::host_without_inline_rays()
         && (file.heap || file.bindings.iter().any(|binding| binding.structure)
@@ -982,5 +1013,17 @@ mod tests {
         for invalid in ["0000CAED66EEA3B1", "0000caed66eea3", "0000caed66eea3bZ"] {
             assert!(ReplacementHash::parse(invalid).is_none());
         }
+    }
+
+    #[test]
+    fn nvidia_shadow_replacement_skipped_on_amd_unless_forced() {
+        use super::skip_nvidia_shadow_on_amd;
+        assert!(skip_nvidia_shadow_on_amd("191ecaed66eea3b1", "compute", true, None));
+        assert!(skip_nvidia_shadow_on_amd("191ecaed66eea3b1", "compute", true, Some("0")));
+        assert!(!skip_nvidia_shadow_on_amd("191ecaed66eea3b1", "compute", true, Some("1")));
+        assert!(!skip_nvidia_shadow_on_amd("191ecaed66eea3b1", "compute", true, Some("on")));
+        assert!(!skip_nvidia_shadow_on_amd("191ecaed66eea3b1", "compute", false, None));
+        assert!(!skip_nvidia_shadow_on_amd("eae3498e6553afa8", "compute", true, None));
+        assert!(!skip_nvidia_shadow_on_amd("191ecaed66eea3b1", "pixel", true, None));
     }
 }

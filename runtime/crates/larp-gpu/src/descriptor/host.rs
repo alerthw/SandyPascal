@@ -446,7 +446,7 @@ pub(crate) fn probe_view_limit() {
         // on RT resolves (vodka-rdna 1e96b93). Other drivers keep the probe.
         let probe = probe_large_heap(
             crate::host::on_wine(),
-            false,
+            host.is_amd(),
             std::env::var("LARP_UNCAPPED_VIEWS").ok().as_deref(),
         );
         let views = if probe && fits(UNCAPPED_VIEWS) {
