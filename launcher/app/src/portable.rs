@@ -841,7 +841,7 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             .env("LARP_AUDIO_PRIORITY", "1")
             .env("LARP_AUDIO_BUFFER_MS", "600")
             .env("LARP_READY_PCM", "1")
-            .env("LARP_XMA_HOLD_MS", "750")
+            .env("LARP_XMA_HOLD_MS", "900")
             .env("LARP_XMA_PRIORITY", "2")
             .env("LARP_XMA_REFILL", "1")
             .env("LARP_DSP_MODE", text(&a["dsp_mode"]))

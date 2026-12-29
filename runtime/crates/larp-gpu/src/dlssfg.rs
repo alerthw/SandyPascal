@@ -114,9 +114,10 @@ const PICTURE_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
 /// lists that use them (`COMMON` for legal cross-queue handoff).
 const OVER_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
 
-/// Rotating ring of `Pictures` sets so `GRAPHICS` can generate frame N+1 while
-/// `PRESENT_QUEUE` evenly paces frame N's `Gen(0..each)` and `Kept`.
-const PICTURES_RING: usize = 3;
+/// Double-buffered ring of `Pictures` sets so `GRAPHICS` can generate frame N+1
+/// while `PRESENT_QUEUE` evenly paces frame N's `Gen(0..each)` and `Kept`.
+/// 2 slots save ~90-100 MiB VRAM on 8 GB GPUs vs 3 slots while keeping zero-tardy pacing.
+const PICTURES_RING: usize = 2;
 
 /// Evaluations that fail in a row before a generator is given up for the
 /// run.

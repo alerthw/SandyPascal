@@ -336,8 +336,8 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         "texture_detail" => match preset {
             UltraLow => "3 levels down",
             VeryLow => "2 levels down",
-            Low | SandyPascalPc | SandyPascalBoost => "1 level down",
-            PrettyLow | Medium | High | Ultra => "full",
+            Low | PrettyLow | SandyPascalPc | SandyPascalBoost => "1 level down",
+            Medium | High | Ultra => "full",
             Custom => "default",
         },
         "draw_scale" => match preset {
@@ -441,8 +441,8 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         },
         "texture_streaming_quality" => match preset {
             UltraLow | VeryLow => "low",
-            Low | SandyPascalPc | SandyPascalBoost | Medium => "medium",
-            PrettyLow | High | Ultra => "high",
+            Low | PrettyLow | SandyPascalPc | SandyPascalBoost | Medium => "medium",
+            High | Ultra => "high",
             Custom => "default",
         },
         "tex_lod_scale_global" => match preset {
@@ -483,8 +483,8 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         | "weapon_max_texture_quality" => match preset {
             UltraLow | VeryLow => "low",
             Low | SandyPascalBoost => "medium",
-            SandyPascalPc | Medium => "high",
-            PrettyLow | High | Ultra => "ultra",
+            PrettyLow | SandyPascalPc | Medium => "high",
+            High | Ultra => "ultra",
             Custom => "default",
         },
         "grass_lod" => match preset {
@@ -2591,11 +2591,11 @@ mod tests {
 
         apply_preset(&mut st, GraphicsPreset::PrettyLow);
         assert_eq!(get(&st, "draw_scale"), "10%");
-        assert_eq!(get(&st, "texture_detail"), "full");
+        assert_eq!(get(&st, "texture_detail"), "1 level down");
         assert_eq!(get(&st, "global_illumination_quality"), "medium");
         assert_eq!(get(&st, "manual_mip_bias"), "-1");
         assert_eq!(get(&st, "max_tex_upgrades_per_frame"), "20");
-        assert_eq!(get(&st, "vehicle_max_texture_quality"), "ultra");
+        assert_eq!(get(&st, "vehicle_max_texture_quality"), "high");
 
         apply_preset(&mut st, GraphicsPreset::SandyPascalPc);
         assert_eq!(get(&st, "shadow_rendering"), "near");

@@ -763,9 +763,10 @@ static TAKEN: AtomicU64 = AtomicU64::new(0);
 static SENT: AtomicU64 = AtomicU64::new(0);
 static APPLIED: AtomicU64 = AtomicU64::new(0);
 
-/// Default per-frame upload byte budget for optional mip upgrades (48 MiB).
+/// Default per-frame upload byte budget for optional mip upgrades (20 MiB).
+/// Spreads fast-driving streaming bursts over 2-3 frames to avoid 200+ ms hitches.
 /// Set `LARP_MIPS_FRAME_BUDGET_MB=0` to disable pacing.
-const PACE_BUDGET_MB: u64 = 48;
+const PACE_BUDGET_MB: u64 = 20;
 /// Maximum frames an optional mip group waits before forcing progress (1 late group/frame).
 const PACE_MOST_FRAMES: u32 = 3;
 /// Longest duration a single frame counter stays pinned (loading screens).
@@ -4240,6 +4241,11 @@ mod read_pool_tests {
         // Kill-switch (budget = 0) sends everything immediately.
         assert_eq!(super::pace(&[up(1, 100 * MB), up(2, 100 * MB)], 0, 0), [true, true]);
 
+        // Default budget (20 MiB/frame) paces 4 × 10 MiB upgrades cleanly over 2 frames.
+        assert_eq!(super::pace_budget_mb(None), 20);
+        let ops20 = [up(1, 10 * MB), up(2, 10 * MB), up(3, 10 * MB)];
+        assert_eq!(super::pace(&ops20, super::PACE_BUDGET_MB * MB, 0), [true, true, false]);
+
         // 20 × 16 MiB upgrades pace cleanly at 48 MiB/frame across multi-drain frames.
         let mut waiting: Vec<usize> = (1..=20).collect();
         let mut frames = Vec::new();
@@ -4248,7 +4254,7 @@ mod read_pool_tests {
             for _ in 0..4 {
                 let ops: Vec<super::Paced> =
                     waiting.iter().flat_map(|&t| [up(t, 16 * MB), show(t as u64, t)]).collect();
-                let go = super::pace(&ops, super::PACE_BUDGET_MB * MB, spent);
+                let go = super::pace(&ops, 48 * MB, spent);
                 spent += ops.iter().zip(&go).filter(|(_, g)| **g).map(|(p, _)| p.bytes).sum::<u64>();
                 waiting = waiting.iter().zip(go.chunks(2)).filter(|(_, g)| !g[0]).map(|(&t, _)| t).collect();
             }

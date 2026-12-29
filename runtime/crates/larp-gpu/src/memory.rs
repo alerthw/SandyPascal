@@ -130,6 +130,17 @@ struct HeapRun {
 /// a fault, and it gets a number again).
 const IDLE_FRAMES: u64 = 8;
 
+/// Adaptive idle window for numbered title-memory copies under VRAM pressure:
+/// trims idle `Copies` slots sooner when `cardmem` enters `level >= 1` so they
+/// do not hold hundreds of MiB while active world textures spill to RAM.
+fn idle_frames_for_pressure(level: u32) -> u64 {
+    match level {
+        0 => IDLE_FRAMES,
+        1 => 3,
+        _ => 2,
+    }
+}
+
 /// Per frame: numbers given back, pages left without a copy for want of a
 /// number (diagnostics).
 static GIVEN_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -583,6 +594,22 @@ pub(crate) fn ready(
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
+        let level = crate::cardmem::pressure_level();
+        if level >= 1 {
+            let idle = idle_frames_for_pressure(level);
+            let stale: Vec<usize> = m
+                .copies
+                .iter()
+                .enumerate()
+                .filter_map(|(n, c)| {
+                    let c = c.as_ref()?;
+                    (c.used.get().saturating_add(idle) <= frame).then_some(n)
+                })
+                .collect();
+            for n in stale {
+                m.give_back(n);
+            }
+        }
     }
     for &address in addresses {
         m.name(address);

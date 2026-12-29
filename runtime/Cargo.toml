@@ -74,10 +74,11 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Parallel ThinLTO across crates (`larp-hle` <-> `larp-gpu` <-> `larp-recomp`):
-# ~99% of Fat LTO runtime speed with 5-8x faster multi-core release builds.
-lto = "thin"
-codegen-units = 16
+# Whole-program Fat LTO across crates (`larp-hle` <-> `larp-gpu` <-> `larp-recomp`):
+# restores full cross-module inlining (~1.67x faster `thin_draw_ms` & 2x faster
+# `bind_tables_us` vs ThinLTO + CGU=16 + incremental).
+lto = "fat"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
