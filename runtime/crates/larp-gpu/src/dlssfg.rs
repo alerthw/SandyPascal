@@ -114,10 +114,12 @@ const PICTURE_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
 /// lists that use them (`COMMON` for legal cross-queue handoff).
 const OVER_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
 
-/// Double-buffered ring of `Pictures` sets so `GRAPHICS` can generate frame N+1
-/// while `PRESENT_QUEUE` evenly paces frame N's `Gen(0..each)` and `Kept`.
-/// 2 slots save ~90-100 MiB VRAM on 8 GB GPUs vs 3 slots while keeping zero-tardy pacing.
-const PICTURES_RING: usize = 2;
+/// Triple-buffered ring of `Pictures` sets: 1 slot being paced on
+/// `PRESENT_QUEUE`, 1 slot in flight on `GRAPHICS` (`staged_batches`), and
+/// 1 slot being recorded ahead (`LARP_SUBMIT_AHEAD=1`). Must stay >= 3 so
+/// `staged_batches` never evicts an in-flight frame before `GRAPHICS` finishes.
+const PICTURES_RING: usize = 3;
+const _: () = assert!(PICTURES_RING >= 3);
 
 /// Evaluations that fail in a row before a generator is given up for the
 /// run.
