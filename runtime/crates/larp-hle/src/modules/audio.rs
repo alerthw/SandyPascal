@@ -1154,9 +1154,9 @@ impl Xma {
                 let slot = &self.slots[index as usize];
                 let mut voice = lock(&slot.voice);
                 if let Some(voice) = &mut *voice {
-                    // Decode up to 4 blocks (~10.6 ms PCM) on empty/urgent voices so a single
-                    // rescue pass covers a full 5.33 ms audio quantum with 2x headroom.
-                    for _ in 0..4 {
+                    // Decode up to 6 blocks (~16 ms PCM) on empty/urgent voices so a single
+                    // rescue pass covers 3 full 5.33 ms audio quanta with triple headroom.
+                    for _ in 0..6 {
                         if !step_ready(context, voice, &slot.ring, tuning, true) {
                             break;
                         }
@@ -1165,9 +1165,9 @@ impl Xma {
             }
         }
         // Pass 2: normal round-robin across all active voices (urgent first),
-        // bounded to 750 us AND preemptible mid-round by `partition_urgent` so
-        // newly-enabled or low-water voices are rescued in < 0.1 ms instead of
-        // waiting behind 3 ms of speculative decode-ahead.
+        // with a 3000 us decode-ahead budget so `lead_ms` (600 ms) stays full,
+        // AND preemptible on `rounds >= 2` by `partition_urgent` so newly-enabled
+        // or low-water voices enter Pass-1 rescue in < 0.1 ms.
         let mut rounds = 0;
         let mut preempted = false;
         while !busy.is_empty() && (tuning.lead_ms == 0 || rounds < 64) {
@@ -1176,7 +1176,7 @@ impl Xma {
                 if preempted {
                     return true;
                 }
-                if !first && worker < MAX_XMA_WORKERS && self.partition_urgent[worker].load(Ordering::Acquire) {
+                if rounds >= 2 && worker < MAX_XMA_WORKERS && self.partition_urgent[worker].load(Ordering::Acquire) {
                     preempted = true;
                     return true;
                 }
@@ -1196,7 +1196,7 @@ impl Xma {
                 }
             });
             first = false;
-            if preempted || (tuning.lead_ms != 0 && start.elapsed() >= Duration::from_micros(750)) {
+            if preempted || (tuning.lead_ms != 0 && start.elapsed() >= Duration::from_micros(3000)) {
                 break;
             }
         }
@@ -1204,7 +1204,7 @@ impl Xma {
         if active != 0 {
             let us = took.as_micros().min(12_000) as u32;
             let prev = PASS_BUDGET_US.load(Ordering::Relaxed);
-            PASS_BUDGET_US.store(us.max(prev.saturating_sub(32)).max(1500), Ordering::Relaxed);
+            PASS_BUDGET_US.store(us.max(prev.saturating_sub(32)).max(3500), Ordering::Relaxed);
         }
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "XMA decoding: a slow pass");
