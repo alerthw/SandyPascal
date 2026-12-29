@@ -353,6 +353,7 @@ fn open_target(paths: &Paths, target: &str) -> Result<(), String> {
 enum UserEvent {
     Ipc(String),
     Reveal,
+    AsyncDone(u64, &'static str, Result<Value, String>),
     UpdateDone(u64, &'static str, Result<Value, String>),
 }
 
@@ -483,10 +484,26 @@ fn handle_api(
 }
 
 fn apply_win11_obsidian_frame(window: &tao::window::Window) {
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateSolidBrush(color: u32) -> isize;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetClassLongPtrW(hwnd: windows_sys::Win32::Foundation::HWND, index: i32, value: isize) -> isize;
+    }
+    const GCLP_HBRBACKGROUND: i32 = -10;
+    // Exact BGR for #100c20 matching WebView2's background color (16, 12, 32)
+    // so Win32 never flashes a white background brush before WebView2 commits.
+    const OBSIDIAN_BGR: u32 = 0x0020_0C10;
     let hwnd = window.hwnd() as windows_sys::Win32::Foundation::HWND;
     let dark: i32 = 1;
     let round_corners: i32 = 2; // DWMWCP_ROUND
     unsafe {
+        let brush = CreateSolidBrush(OBSIDIAN_BGR);
+        if brush != 0 {
+            SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush);
+        }
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
@@ -568,7 +585,10 @@ fn main() {
     apply_win11_obsidian_frame(&window);
 
     let ui_root=paths.local_root.clone();
-    let webview = WebViewBuilder::new()
+    let webview_dir = paths.local_root.join("webview");
+    let _ = fs::create_dir_all(&webview_dir);
+    let mut web_context = wry::WebContext::new(Some(webview_dir));
+    let webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_background_color((16, 12, 32, 255))
         .with_custom_protocol("sandypascal".into(), move |_id, request| {
             let path = request.uri().path();
@@ -599,12 +619,13 @@ fn main() {
     // with a fallback if the web UI fails to initialize.
     let fallback=updates.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(2500));
         let _=fallback.send_event(UserEvent::Reveal);
     });
     let mut shown=false;
     let mut active = None;
     event_loop.run(move |event, _, control_flow| {
+        let _keep_context = &web_context;
         *control_flow = ControlFlow::Wait;
         let reply = |id:u64,cmd:&str,result| {
             let response = match language::localized(&paths.local_root,cmd,result) {
@@ -613,12 +634,36 @@ fn main() {
             };
             let _=webview.evaluate_script(&format!("window.__spResolve && window.__spResolve({response});"));
         };
+        let reveal_now = |shown: &mut bool| {
+            if !*shown {
+                *shown = true;
+                window.set_visible(true);
+                let _ = webview.set_visible(true);
+                let size = window.inner_size();
+                if size.width > 0 && size.height > 0 {
+                    let _ = webview.set_bounds(wry::Rect {
+                        position: wry::dpi::PhysicalPosition::new(0, 0).into(),
+                        size: wry::dpi::PhysicalSize::new(size.width, size.height).into(),
+                    });
+                }
+                window.set_focus();
+                let _ = webview.focus();
+                // Wake WebView2's Chromium compositor after hidden->visible transition
+                // and re-sync the CSS canvas scale to the revealed client rect.
+                let _ = webview.evaluate_script(
+                    "window.dispatchEvent(new Event('resize')); requestAnimationFrame(()=>{});"
+                );
+            }
+        };
         match event {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 if active != Some("install_update") { *control_flow = ControlFlow::Exit; }
             }
             Event::UserEvent(UserEvent::Reveal) => {
-                if !shown { shown=true; window.set_visible(true); }
+                reveal_now(&mut shown);
+            }
+            Event::UserEvent(UserEvent::AsyncDone(id,cmd,result)) => {
+                reply(id,cmd,result);
             }
             Event::UserEvent(UserEvent::UpdateDone(id,cmd,result)) => {
                 active=None;
@@ -631,8 +676,26 @@ fn main() {
                     let cmd = req["cmd"].as_str().unwrap_or("");
                     let payload = &req["payload"];
                     if cmd=="ui_ready" {
-                        if !shown { shown=true; window.set_visible(true); }
+                        reveal_now(&mut shown);
                         reply(id,cmd,Ok(json!(true)));
+                    } else if matches!(cmd,"platform"|"run_check") {
+                        // Run sp-probe / vodka config off the UI thread so WM_PAINT
+                        // and WebView2 navigation never freeze on startup.
+                        let job: &'static str = if cmd == "platform" { "platform" } else { "run_check" };
+                        let proxy = updates.clone();
+                        let p = paths.clone();
+                        match std::thread::Builder::new().spawn(move || {
+                            let r = if job == "platform" {
+                                portable::platform(&p)
+                            } else {
+                                let active_p = p.active(true);
+                                run_check(&active_p)
+                            };
+                            let _ = proxy.send_event(UserEvent::AsyncDone(id, job, r));
+                        }) {
+                            Ok(_) => {}
+                            Err(e) => reply(id, cmd, Err(e.to_string())),
+                        }
                     } else if matches!(cmd,"check_update"|"install_update") {
                         if active.is_some() {
                             reply(id,cmd,Err("Дождитесь завершения обновления.".into()));
