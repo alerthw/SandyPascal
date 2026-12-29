@@ -5,7 +5,7 @@
 
 **A Windows x64 D3D12 compatibility runtime and desktop launcher for legacy CPUs (AVX1 / SSE4.2) and GPUs (Pascal, Polaris, Arc, RTX)**
 
-Windows x64 &nbsp; · &nbsp; v1.1.2 Beta &nbsp; · &nbsp; English / Русский
+Windows x64 &nbsp; · &nbsp; v1.1.2 Beta (Hotfix 1) &nbsp; · &nbsp; English / Русский
 
 ### [Download Portable ZIP (v1.1.2)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.2/SandyPascal-v1.1.2-win64.zip)
 
@@ -21,11 +21,14 @@ SandyPascal pairs a lightweight WebView2 desktop launcher with an adapted D3D12 
 
 Extract the full portable ZIP into a fresh folder (or use the launcher's built-in auto-updater). Keep the launcher, `runtime/`, and `sp-probe.exe` together. Existing shader, `meshemu`, and DirectStorage caches are reused automatically with **0% shader rebuild** (`0 bytes` changed in `larp-shader`).
 
-### What's new in v1.1.2
+### What's new in v1.1.2 (Hotfix 1)
 
-- **Zero-CPU WASAPI Audio Buffer Floor & Lock-Free XMA Ring Refill (`audio/device.rs`, `audio.rs`, `xma.rs`):**
-  - Hooks shared-mode `IAudioClient::Initialize` (`LARP_AUDIO_DEVICE_MS=80` default, configurable `0..=200 ms` in Engine & Audio) at **0% CPU cost** so frame hitches or OS paging never drain the Windows audio endpoint buffer (adapted from `recompdev/tequila`, GPL-3.0-or-later).
-  - Keeps APU XMA buffers resident in RAM (`LARP_AUDIO_LOCK=1`, capped at 256 MiB) and adds an epoch-validated lock-free ring pointer cache (`xma_busy → 0`) plus single-bit atomic context flags and native **4-wide AVX1 `f64`** XMA IMDCT butterflies (`xma.rs`).
+- **Controls, HUD Prompts & Classic PC Numpad Flight (`mnk.rs`, `stock-controls.txt`, `launcher`):**
+  - Fixed vehicle HUD prompts falling back to circular Xbox `(X)` icons and blocking vehicle `X` actions when `Handbrake = Space` claimed the sole `Space` key on `X` (`X = Space, X` now keeps PC `[X]` working in cars while `Space` stays Handbrake), and excluded `VehicleRadio` (`Q`) from car fire prompts.
+  - Added full classic PC Numpad aircraft controls: **`Num8`/`Num5`** pitch (with `Shift`/`Ctrl` TKL fallback and `VK_CLEAR` NumLock-off safety for `Num5`) + new **`AircraftRollLeft` (`Num4`)** and **`AircraftRollRight` (`Num6`)** alongside `A`/`D`, plus mouse-wheel reversal/hitch-gap fixes, startup bad-line recovery, `AutoPadLayout` preservation on single-key rebinds, and launcher Controls UI fixes (removed invalid `toggle` SprintMode, added `auto` Prompts & aircraft roll/camera keys).
+- **Windows 11 `IAudioClient3` WASAPI Floor, Lock-Free XMA Audio & Jitter-Aware MVFG (`audio/device.rs`, `audio.rs`, `dlssfg.rs`, `xma.rs`):**
+  - Hooks both **`IAudioClient::Initialize` (slot 3)** and **`IAudioClient3::InitializeSharedAudioStream` (slot 20)** (`LARP_AUDIO_DEVICE_MS=80` default, configurable `0..=200 ms` in Engine & Audio) at **0% CPU cost** so Windows 10/11 `xaudio2_9.dll` shared streams actually honor the hardware buffer floor (adapted from `recompdev/tequila`, GPL-3.0-or-later).
+  - Keeps APU XMA buffers resident in RAM (`LARP_AUDIO_LOCK=1`, capped at 256 MiB), switches `Block::inputs` to `RwLock` without churning `HEAP_EPOCH` on every XMA frame (`xma_busy` false positives eliminated), adds single-bit atomic context flags and native **4-wide AVX1 `f64`** XMA IMDCT butterflies (`xma.rs`), and adds a 25th-percentile `recent_floor` in `dlssfg.rs` to slash `MVFG LATE` drops under frame jitter.
 - **Off-Frame Heap Release, Batched Sparse Tiles & Smoother 1% Low (`heaps.rs`, `sparse.rs`, `residency.rs`, `pieces.rs`, `pipeline/make.rs`, `dlssfg.rs`):**
   - Eliminates synchronous 128 MiB D3D12 heap destruction on the frame/submit thread under low RAM (adapted from VODKA v0.9.1 / Tequila `2fa71e6d`).
   - Batches mixed NULL + backing-heap `UpdateTileMappings` into a single call per resource, moves dead-buffer expansion off the registry lock, adds a lock-free `PendingKeys` residency filter and O(1) `FreeUnits` skip (`e90cf957` / `b590b182`).

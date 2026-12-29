@@ -1,7 +1,7 @@
 <div align="center">
 <img src="launcher/assets/sunset-mark.png" width="84" alt="SandyPascal">
 
-# SandyPascal Studio · v1.1.2 Beta
+# SandyPascal Studio · v1.1.2 Beta (Hotfix 1)
 
 [English](README.md) &nbsp; · &nbsp; **[Скачать ZIP (v1.1.2)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.2/SandyPascal-v1.1.2-win64.zip)** &nbsp; · &nbsp; [Описание релиза](https://github.com/alerthw/SandyPascal/releases/tag/v1.1.2) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
 </div>
@@ -15,11 +15,15 @@
 
 Распакуйте полный ZIP в новую папку (или воспользуйтесь автообновлением в лаунчере). Храните `SandyPascal.exe`, `runtime/` и `sp-probe.exe` вместе. Существующие кэши шейдеров, `meshemu` и DirectStorage подхватываются автоматически с **0% перекомпиляции** (`0 байт` изменений в `larp-shader`).
 
-### Что нового в v1.1.2
+### Что нового в v1.1.2 (Hotfix 1)
 
-- **Звук без прерываний при 0% доп. нагрузки на CPU (`audio/device.rs`, `audio.rs`, `xma.rs`):**
-  - Перехват shared-mode `IAudioClient::Initialize` (`LARP_AUDIO_DEVICE_MS=80 мс` по умолчанию, настраивается `0..=200 мс` во вкладке «Движок и звук») — звуковая карта Windows держит запас аудио при любых фризах кадра и свопе без дополнительной нагрузки на процессор (порт из `recompdev/tequila`, GPL-3.0-or-later).
-  - Удержание буферов XMA в ОЗУ (`LARP_AUDIO_LOCK=1`, лимит 256 МиБ), lock-free кэш адреса ring-буфера по эпохе (`xma_busy → 0`), однобитовые атомарные флаги контекста и нативный **4-wide AVX1 `f64`** IMDCT в XMA-декодере (`xma.rs`).
+- **Фикс управления, подсказок HUD и самолёта по Numpad (`mnk.rs`, `stock-controls.txt`, `launcher`):**
+  - Исправлен баг, из-за которого в машине вместо клавиши ПК отображалась круглая иконка Xbox `(X)` и не работали действия `X` (выбросить / убрать / смена оружия), когда `Handbrake = Space` забирал единственную клавишу `Space` у `X` (`X = Space, X` возвращает `[X]` в машине, `Space` остаётся ручником; `VehicleRadio = Q` больше не мешает огню из авто).
+  - Добавлено полное классическое ПК-управление самолётом по Numpad: **`Num8`/`Num5`** тангаж (с запасными `Shift`/`Ctrl` для TKL/ноутбуков и защитой `VK_CLEAR` на `Num5` при выключенном NumLock) + новые **`AircraftRollLeft` (`Num4`)** и **`AircraftRollRight` (`Num6`)** вместе с `A`/`D`.
+  - Исправлены реверс и «слипание» колёсика мыши при фризах, устойчивый запуск при одной битой строке в `bindings.ini`, сохранение `AutoPadLayout` при переназначении одной клавиши в F10 и баги вкладки «Управление» в лаунчере (удалён невалидный `SprintMode = toggle`, добавлены `auto` для подсказок и новые клавиши самолёта/камеры).
+- **Звук без прерываний (Windows 11 `IAudioClient3`), честный `xma_busy` и плавный `MVFG` (`audio/device.rs`, `audio.rs`, `dlssfg.rs`, `xma.rs`):**
+  - Перехват **обоих** методов WASAPI — `IAudioClient::Initialize` (слот 3) и **`IAudioClient3::InitializeSharedAudioStream` (слот 20)** (`LARP_AUDIO_DEVICE_MS=80 мс` по умолчанию, `0..=200 мс` в «Движок и звук»), чтобы `xaudio2_9.dll` на Windows 10/11 реально держал 80 мс буфер звуковой карты при **0% доп. нагрузки на CPU** (порт из `recompdev/tequila`, GPL-3.0-or-later).
+  - Удержание буферов XMA в ОЗУ (`LARP_AUDIO_LOCK=1`, лимит 256 МиБ), `RwLock` на `Block::inputs` без сброса `HEAP_EPOCH` на каждом кадре XMA (убраны ложные `xma_busy`), однобитовые атомарные флаги, нативный **4-wide AVX1 `f64`** IMDCT (`xma.rs`) и 25-й перцентиль `recent_floor` в `MVFG` pacer против `LATE`-сбросов.
 - **Убийство фризов и рост `1% low` (`heaps.rs`, `sparse.rs`, `residency.rs`, `pieces.rs`, `pipeline/make.rs`, `dlssfg.rs`):**
   - Запрещено синхронное разрушение 128 МиБ D3D12-хипов на потоке кадра при нехватке ОЗУ — освобождение вынесено на фоновый поток `larp-heap-release` (порт логики VODKA v0.9.1 / Tequila `2fa71e6d`).
   - Батчинг смешанных NULL + heap `UpdateTileMappings` в один вызов на ресурс, вынос чистки мёртвых буферов из-под лока реестра, lock-free фильтр `PendingKeys` в `residency.rs` и O(1)-пропуск фрагментированных буферов в `pieces.rs` (`e90cf957` / `b590b182`).

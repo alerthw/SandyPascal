@@ -2020,8 +2020,13 @@ fn present_inner(
     // into an even `20/20/20 ms` display cadence while keeping Kept strictly before
     // the next title frame (`offset <= 0.7 * step`).
     let dedicated_present = crate::submitahead::dedicated_present_on();
+    let pace_target = if matches!(generator, Generator::Mvfg | Generator::Fsr) && p.step_count >= 3 {
+        recent_floor(&p.step_ring, p.step_count as usize, p.interval).min(p.interval)
+    } else {
+        p.interval
+    };
     let (step_normal, fg_offset, queue_first) = schedule_fg_frames(
-        p.interval,
+        pace_target,
         each,
         p.fg_gpu_us,
         generator == Generator::Mvfg,
@@ -2716,6 +2721,19 @@ fn median_step(ring: &[Duration; 5], count: usize) -> Duration {
     buf[n / 2]
 }
 
+/// 25th-percentile floor of recent real frame intervals, clamped to
+/// `[median * 4/5, median]`: absorbs natural -15..20% fast-frame jitter
+/// (e.g. 53 ms after 65 ms) so `Kept` lands before the next real frame
+/// without collapsing cadence on a single 8 ms catch-up artifact.
+fn recent_floor(ring: &[Duration; 5], count: usize, median: Duration) -> Duration {
+    let n = count.clamp(1, ring.len());
+    let mut buf = [Duration::ZERO; 5];
+    buf[..n].copy_from_slice(&ring[..n]);
+    buf[..n].sort_unstable();
+    let q25 = buf[n / 4];
+    q25.clamp(median * 4 / 5, median)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Arc, COPY_SLOTS, CopySlot, Duration, copy_slot, median_step};
@@ -2732,6 +2750,18 @@ mod tests {
         assert_eq!(median_step(&ring, 5), Duration::from_millis(47));
         ring[0] = Duration::from_millis(8); // short catch-up burst
         assert_eq!(median_step(&ring, 5), Duration::from_millis(47));
+    }
+
+    #[test]
+    fn mvfg_recent_floor_absorbs_jitter_without_collapsing_on_outlier() {
+        let d = Duration::from_millis;
+        let ring = [d(53), d(65), d(73), d(56), d(68)];
+        let med = median_step(&ring, 5);
+        assert_eq!(med, d(65));
+        assert_eq!(super::recent_floor(&ring, 5, med), d(56));
+        // A single 8 ms catch-up artifact must not collapse floor below 80% of median.
+        let glitch = [d(8), d(65), d(66), d(67), d(64)];
+        assert_eq!(super::recent_floor(&glitch, 5, d(65)), d(64));
     }
 
     #[test]

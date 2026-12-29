@@ -63,9 +63,9 @@ struct Block {
     apu: u32,
     layout: Layout,
     locked: bool,
-    /// Pinned packet ranges. Also serializes short writes to this allocation
-    /// with pin registration and with each other, even for aliased rings.
-    inputs: Mutex<Vec<Range<usize>>>,
+    /// Pinned packet ranges. RwLock lets `Writer::Mixer` check overlap without
+    /// blocking behind other readers, while `Input::pin`/`Drop` hold a ~20 ns write lock.
+    inputs: RwLock<Vec<Range<usize>>>,
 }
 
 impl Drop for Block {
@@ -79,8 +79,9 @@ impl Drop for Block {
     }
 }
 
-/// Bumped whenever an APU heap block is freed or a new input range is pinned.
-/// Lets `Taken::refill` on `Writer::Mixer` bypass `HEAP.try_read()` safely.
+/// Bumped ONLY when an APU heap block is freed (`heap_free`).
+/// Lets `Taken::refill` on `Writer::Mixer` reuse its cached `Arc<Block>` without
+/// touching `HEAP.try_read()`, while still checking `block.inputs.try_read()`.
 static HEAP_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 struct Input {
@@ -99,8 +100,7 @@ impl Input {
         let start = block.host + offset;
         let block = Arc::clone(block);
         let range = start..start + len;
-        HEAP_EPOCH.fetch_add(1, Ordering::AcqRel);
-        lock(&block.inputs).push(range.clone());
+        block.inputs.write().unwrap_or_else(|e| e.into_inner()).push(range.clone());
         Some(Self { block, range })
     }
 
@@ -113,7 +113,7 @@ impl Input {
 
 impl Drop for Input {
     fn drop(&mut self) {
-        let mut inputs = lock(&self.block.inputs);
+        let mut inputs = self.block.inputs.write().unwrap_or_else(|e| e.into_inner());
         // Two decoders can hold identical ranges. Remove just one pin.
         let index = inputs.iter().position(|r| *r == self.range).unwrap();
         inputs.swap_remove(index);
@@ -164,8 +164,8 @@ impl Heap {
         let (block, offset) = self.lookup(apu, len)?;
         let start = block.host + offset;
         let inputs = match writer {
-            Writer::Mixer => block.inputs.try_lock().ok()?,
-            Writer::Decoder | Writer::Notification => lock(&block.inputs),
+            Writer::Mixer => block.inputs.try_write().ok()?,
+            Writer::Decoder | Writer::Notification => block.inputs.write().unwrap_or_else(|e| e.into_inner()),
         };
         if inputs.iter().any(|r| r.start < start + len && start < r.end) {
             return None;
@@ -319,7 +319,7 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
         apu,
         layout,
         locked,
-        inputs: Mutex::new(Vec::new()),
+        inputs: RwLock::new(Vec::new()),
     });
     heap.blocks.insert(block.host, block);
     heap.by_apu.insert(apu, ptr as usize);
@@ -1131,9 +1131,9 @@ impl Xma {
             context.set_field(1, 31, 1, 1);
             if tuning().lead_ms != 0 {
                 if split {
-                    let before = taken.ready.len();
-                    let wrote = taken.refill(context, 31, Writer::Mixer);
-                    let deferred = wrote == 0 && before >= SAMPLES_PER_BLOCK;
+                    let outcome = taken.refill(context, 31, Writer::Mixer);
+                    let wrote = outcome.wrote();
+                    let deferred = outcome.is_busy();
                     if deferred {
                         larp_gpu::hybrid16::XMA_BUSY.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1332,17 +1332,37 @@ impl Xma {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefillOutcome {
+    Wrote(usize),
+    NoSpace,
+    Busy,
+}
+
+impl RefillOutcome {
+    fn wrote(self) -> usize {
+        match self {
+            Self::Wrote(n) => n,
+            Self::NoSpace | Self::Busy => 0,
+        }
+    }
+
+    fn is_busy(self) -> bool {
+        matches!(self, Self::Busy)
+    }
+}
+
 impl Taken {
     /// Copies up to `limit` ready PCM blocks directly from the `VecDeque` slices
     /// into the guest output ring under a single non-blocking heap check, never
     /// taking `Slot::voice` and never blocking on `HEAP` or `block.inputs`.
-    fn refill(&mut self, context: Context, limit: usize, writer: Writer) -> usize {
+    fn refill(&mut self, context: Context, limit: usize, writer: Writer) -> RefillOutcome {
         if self.ready.is_empty() || context.field(1, 31, 1) == 0 {
-            return 0;
+            return RefillOutcome::NoSpace;
         }
         let size = context.field(0, 22, 5);
         if size == 0 {
-            return 0;
+            return RefillOutcome::NoSpace;
         }
         let write = context.field(0, 27, 5) % size;
         let free = size - available_blocks(size, context.field(9, 0, 5), write, true);
@@ -1353,7 +1373,7 @@ impl Taken {
         };
         let count = blocks.min(limit).min(free as usize);
         if count == 0 {
-            return 0;
+            return RefillOutcome::NoSpace;
         }
         let total_samples = self.ready.len().min(count * SAMPLES_PER_BLOCK);
         let (s0, s1) = self.ready.as_slices();
@@ -1407,9 +1427,22 @@ impl Taken {
             && cached.len == ring_bytes
             && cached.epoch == epoch
         {
-            // SAFETY: `cached.block` keeps host allocation alive; epoch check proves no
-            // `heap_free` or `Input::pin` occurred since overlap check succeeded.
-            write_ring((cached.block.host + cached.offset) as *mut u8);
+            let start = cached.block.host + cached.offset;
+            let inputs = match writer {
+                Writer::Mixer => cached.block.inputs.try_read().ok(),
+                Writer::Decoder | Writer::Notification => {
+                    Some(cached.block.inputs.read().unwrap_or_else(|e| e.into_inner()))
+                }
+            };
+            let Some(inputs) = inputs else {
+                return RefillOutcome::Busy;
+            };
+            if inputs.iter().any(|r| r.start < start + ring_bytes && start < r.end) {
+                return RefillOutcome::Busy;
+            }
+            // SAFETY: `cached.block` keeps host allocation alive, `HEAP_EPOCH` guarantees no
+            // `heap_free`, and holding `inputs.read()` excludes overlapping `Input::pin`.
+            write_ring(start as *mut u8);
             true
         } else {
             false
@@ -1418,7 +1451,7 @@ impl Taken {
             let heap = match writer {
                 Writer::Mixer => match HEAP.try_read() {
                     Ok(heap) => heap,
-                    Err(_) => return 0,
+                    Err(_) => return RefillOutcome::Busy,
                 },
                 Writer::Decoder | Writer::Notification => HEAP.read().unwrap_or_else(|e| e.into_inner()),
             };
@@ -1426,8 +1459,10 @@ impl Taken {
             let copied = if let Some((block, offset)) = lookup {
                 let start = block.host + offset;
                 let inputs = match writer {
-                    Writer::Mixer => block.inputs.try_lock().ok(),
-                    Writer::Decoder | Writer::Notification => Some(lock(&block.inputs)),
+                    Writer::Mixer => block.inputs.try_read().ok(),
+                    Writer::Decoder | Writer::Notification => {
+                        Some(block.inputs.read().unwrap_or_else(|e| e.into_inner()))
+                    }
                 };
                 if let Some(inputs) = inputs
                     && !inputs.iter().any(|r| r.start < start + ring_bytes && start < r.end)
@@ -1452,7 +1487,7 @@ impl Taken {
             };
             drop(heap);
             if copied.is_none() {
-                return 0;
+                return RefillOutcome::Busy;
             }
         }
         if cfg!(any(test, feature = "diagnostics")) || tracing::enabled!(tracing::Level::DEBUG) {
@@ -1469,7 +1504,7 @@ impl Taken {
         self.ready.drain(..total_samples);
         self.produced += count * SAMPLES_PER_BLOCK / context.channels();
         publish(context, advance_block(write, count as u32, size));
-        count
+        RefillOutcome::Wrote(count)
     }
 }
 
@@ -1494,7 +1529,7 @@ fn step_ready(
         let mut out = lock(ring);
         // Drain ready PCM before doing any speculative decoding. During a
         // burst the mixer may have freed more than eight blocks at once.
-        let wrote = out.refill(context, if urgent_only { 31 } else { 8 }, Writer::Decoder);
+        let wrote = out.refill(context, if urgent_only { 31 } else { 8 }, Writer::Decoder).wrote();
         (out.ready.len(), context.field(1, 31, 1) != 0, wrote != 0)
     };
     if urgent_only {
@@ -1535,7 +1570,7 @@ fn step_ready(
         out.ready.extend(b);
         voice.pcm.clear();
     }
-    let wrote_after = out.refill(context, if urgent_only { 31 } else { 8 }, Writer::Decoder) != 0;
+    let wrote_after = out.refill(context, if urgent_only { 31 } else { 8 }, Writer::Decoder).wrote() != 0;
     wrote_first || wrote_after || progress
 }
 
@@ -2358,7 +2393,7 @@ mod tests {
             let (block, _) = heap.lookup(apu, BLOCK_BYTES).unwrap();
             heap.with_writable(apu, BLOCK_BYTES, Writer::Decoder, |_| {
                 // The pin registry must stay locked through the write itself.
-                assert!(matches!(block.inputs.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+                assert!(matches!(block.inputs.try_write(), Err(std::sync::TryLockError::WouldBlock)));
                 assert!(heap.with_writable(apu, BLOCK_BYTES, Writer::Mixer, |_| ()).is_none());
                 assert!(heap.with_writable(other, BLOCK_BYTES, Writer::Mixer, |_| ()).is_some());
             })
@@ -2551,7 +2586,7 @@ mod tests {
             }
             ring.ready.pop_front();
             assert!(!ring.ready.as_slices().1.is_empty(), "expected wrapped VecDeque");
-            assert_eq!(ring.refill(ctx, ring_blocks as usize, Writer::Decoder), ring_blocks as usize);
+            assert_eq!(ring.refill(ctx, ring_blocks as usize, Writer::Decoder), RefillOutcome::Wrote(ring_blocks as usize));
         }
         // Hold `Slot::voice` exclusively (simulating a stalled/preempted XMA decoder!).
         // The mixer must STILL refill all remaining 142 blocks cleanly with 0 drops!
@@ -2574,7 +2609,7 @@ mod tests {
                     for _ in 0..16 {
                         std::thread::yield_now();
                         let mut ring = lock(&xma.slots[0].ring);
-                        if ring.refill(ctx, 31, Writer::Mixer) > 0 {
+                        if ring.refill(ctx, 31, Writer::Mixer).wrote() > 0 {
                             break;
                         }
                     }
@@ -2670,16 +2705,28 @@ mod tests {
         context.set_field(1, 31, 1, 1); // writable
         let mut taken = Taken::default();
         taken.ready.extend(0..SAMPLES_PER_BLOCK as i16);
-        assert_eq!(taken.refill(context, 4, Writer::Decoder), 1);
+        assert_eq!(taken.refill(context, 4, Writer::Decoder), RefillOutcome::Wrote(1));
         assert!(taken.ring_cache.is_some());
+        // Pinning an unrelated input in another block must NOT invalidate HEAP_EPOCH.
+        let (other_ptr, other_apu) = heap_alloc(xma::PACKET_BYTES, 256).unwrap();
+        let epoch_before = HEAP_EPOCH.load(Ordering::Acquire);
+        let pinned = unsafe { Input::pin(other_apu, xma::PACKET_BYTES) };
+        assert!(pinned.is_some());
+        assert_eq!(HEAP_EPOCH.load(Ordering::Acquire), epoch_before);
+        drop(pinned);
         // Hold HEAP.write() to prove Writer::Mixer still refills via cached Arc<Block>!
         let _hold = HEAP.write().unwrap_or_else(|e| e.into_inner());
         taken.ready.extend(0..SAMPLES_PER_BLOCK as i16);
-        assert_eq!(taken.refill(context, 4, Writer::Mixer), 1);
+        assert_eq!(taken.refill(context, 4, Writer::Mixer), RefillOutcome::Wrote(1));
         drop(_hold);
+        // Full/non-writable ring must report NoSpace (NOT Busy).
+        context.set_field(1, 31, 1, 0);
+        taken.ready.extend(0..SAMPLES_PER_BLOCK as i16);
+        assert_eq!(taken.refill(context, 4, Writer::Mixer), RefillOutcome::NoSpace);
+        context.set_field(1, 31, 1, 1);
+        heap_free(other_ptr);
         heap_free(ptr);
         // After heap_free, HEAP_EPOCH bumped so stale cache will not write into freed memory.
-        taken.ready.extend(0..SAMPLES_PER_BLOCK as i16);
-        assert_eq!(taken.refill(context, 4, Writer::Mixer), 0);
+        assert_eq!(taken.refill(context, 4, Writer::Mixer), RefillOutcome::Busy);
     }
 }

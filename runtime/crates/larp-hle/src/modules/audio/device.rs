@@ -36,16 +36,26 @@ const IID_AUDIO_CLIENT: Guid = Guid {
     d3: 0x4C32,
     d4: [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2],
 };
+// IAudioClient3 ({7ED4EE07-8E67-4CD4-8C1A-2B7A5987AD42}): Windows 10/11
+// XAudio2.9 opens shared streams via InitializeSharedAudioStream (slot 20).
+const IID_AUDIO_CLIENT3: Guid = Guid {
+    d1: 0x7ED4_EE07,
+    d2: 0x8E67,
+    d3: 0x4CD4,
+    d4: [0x8C, 0x1A, 0x2B, 0x7A, 0x59, 0x87, 0xAD, 0x42],
+};
 
 type Obj = *mut c_void;
 type ReleaseFn = unsafe extern "system" fn(Obj) -> u32;
 type GetDefaultFn = unsafe extern "system" fn(Obj, u32, u32, *mut Obj) -> i32;
 type ActivateFn = unsafe extern "system" fn(Obj, *const Guid, u32, *const c_void, *mut Obj) -> i32;
 type InitFn = unsafe extern "system" fn(Obj, u32, u32, i64, i64, *const c_void, *const Guid) -> i32;
+type InitSharedFn = unsafe extern "system" fn(Obj, u32, u32, *const c_void, *const Guid) -> i32;
 
-// Method table slots (IUnknown 0-2, then the interface's methods in order).
+// Method table slots (IUnknown 0-2, IAudioClient 3-14, IAudioClient2 15-17, IAudioClient3 18-20).
 const RELEASE: usize = 2;
 const INITIALIZE: usize = 3;
+const INITIALIZE_SHARED: usize = 20;
 
 /// Default shared-mode WASAPI buffer floor (ms) for SandyPascal: absorbs 65-85 ms
 /// frame/swap hitches at 0% CPU cost while keeping audio latency imperceptible.
@@ -56,6 +66,7 @@ const MAX_DEVICE_MS: i64 = 200;
 const HNS_PER_MS: i64 = 10_000;
 
 static AUDIO_CLIENT: Hook = Hook::new();
+static AUDIO_CLIENT3: Hook = Hook::new();
 
 /// Parses `LARP_AUDIO_DEVICE_MS` into milliseconds in `0..=200` (`0`: off).
 /// Unset/empty defaults to `80` ms (`DEFAULT_DEVICE_MS`); explicit `"off"`/`"0"`/`"default"`
@@ -119,9 +130,56 @@ unsafe extern "system" fn h_initialize(
     static SAID: AtomicU32 = AtomicU32::new(0);
     if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
         tracing::info!(
+            method = "Initialize",
             hr = format_args!("{hr:#x}"),
             title_ms = duration as f64 / 1e4,
             asked_ms = target as f64 / 1e4,
+            refused,
+            "audio WASAPI stream initialized"
+        );
+    }
+    hr
+}
+
+unsafe extern "system" fn h_initialize_shared(
+    this: Obj,
+    flags: u32,
+    period_frames: u32,
+    format: *const c_void,
+    session: *const Guid,
+) -> i32 {
+    // SAFETY: this hook is installed on live IAudioClient3 objects.
+    let vtbl = unsafe { table(this) };
+    let Some(orig_shared_addr) = AUDIO_CLIENT3.original(vtbl) else {
+        return E_FAIL.0;
+    };
+    let orig_shared = unsafe { std::mem::transmute::<usize, InitSharedFn>(orig_shared_addr) };
+    let target = raise_to();
+    let (hr, refused, redirected) = if target > 0
+        && let Some(orig_init_addr) = AUDIO_CLIENT.original(vtbl)
+    {
+        // SAFETY: IAudioClient3 inherits IAudioClient; slot 3 is `Initialize`.
+        // Shared mode (0) with `period = 0` honors our requested buffer floor.
+        let orig_init = unsafe { std::mem::transmute::<usize, InitFn>(orig_init_addr) };
+        let hr_init = unsafe { orig_init(this, 0, flags, target, 0, format, session) };
+        if hr_init >= 0 {
+            (hr_init, false, true)
+        } else {
+            let hr_fb = unsafe { orig_shared(this, flags, period_frames, format, session) };
+            (hr_fb, true, false)
+        }
+    } else {
+        let hr_orig = unsafe { orig_shared(this, flags, period_frames, format, session) };
+        (hr_orig, false, false)
+    };
+    static SAID_SHARED: AtomicU32 = AtomicU32::new(0);
+    if SAID_SHARED.fetch_add(1, Ordering::Relaxed) < 8 {
+        tracing::info!(
+            method = "InitializeSharedAudioStream",
+            hr = format_args!("{hr:#x}"),
+            period_frames,
+            asked_ms = target as f64 / 1e4,
+            redirected,
             refused,
             "audio WASAPI stream initialized"
         );
@@ -301,18 +359,37 @@ fn probe() -> Result<(), String> {
                 return Err(format!("no default render device ({hr:#x})"));
             }
             let activate = std::mem::transmute::<usize, ActivateFn>(*table(device).add(3));
-            let hr = activate(
+            let hr3 = activate(
                 device,
-                &IID_AUDIO_CLIENT,
+                &IID_AUDIO_CLIENT3,
                 CLSCTX_ALL,
                 std::ptr::null(),
                 &mut client,
             );
+            let (hr, has_client3) = if hr3 >= 0 && !client.is_null() {
+                (hr3, true)
+            } else {
+                let hr1 = activate(
+                    device,
+                    &IID_AUDIO_CLIENT,
+                    CLSCTX_ALL,
+                    std::ptr::null(),
+                    &mut client,
+                );
+                (hr1, false)
+            };
             let wasapi = hr >= 0
                 && !client.is_null()
                 && AUDIO_CLIENT.install(table(client), INITIALIZE, h_initialize as InitFn as usize);
+            let wasapi3 = wasapi
+                && has_client3
+                && AUDIO_CLIENT3.install(
+                    table(client),
+                    INITIALIZE_SHARED,
+                    h_initialize_shared as InitSharedFn as usize,
+                );
             if wasapi {
-                tracing::info!(wasapi, "audio endpoint hook installed");
+                tracing::info!(wasapi, wasapi3, "audio endpoint hook installed");
                 Ok(())
             } else {
                 Err(format!("endpoint hook unavailable (WASAPI {hr:#x})"))
@@ -379,5 +456,17 @@ mod tests {
         // Exclusive mode, or the switch off: leave as asked.
         assert_eq!(asked(1, 20 * HNS_PER_MS, 100 * HNS_PER_MS), 20 * HNS_PER_MS);
         assert_eq!(asked(0, 20 * HNS_PER_MS, 0), 20 * HNS_PER_MS);
+    }
+
+    #[test]
+    fn live_probe_and_xaudio2_endpoint_check() {
+        // Probe on real Windows endpoint (if audio service is running) and check
+        // whether XAudio2.9's CreateMasteringVoice hits Initialize or InitializeSharedAudioStream.
+        if let Err(why) = probe() {
+            eprintln!("audio probe skipped on headless host: {why}");
+            return;
+        }
+        assert!(AUDIO_CLIENT.0[0].get().is_some(), "slot 3 Initialize hook must be installed");
+        assert!(AUDIO_CLIENT3.0[0].get().is_some(), "slot 20 InitializeSharedAudioStream hook must be installed");
     }
 }

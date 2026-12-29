@@ -1,8 +1,26 @@
-# SandyPascal 1.1.2 Beta — Zero-CPU WASAPI Audio Floor, Off-Frame Heap Release, Batched Sparse Tiles, Visible Falling Rain & Smart Startup Precompilation
+# SandyPascal 1.1.2 Beta (Hotfix 1) — Controls & Prompt Fixes, Classic PC Numpad Flight, Windows 11 `IAudioClient3` WASAPI Floor & MVFG Pacer
 
 Windows x64 portable update (`SandyPascal-v1.1.2-win64.zip`). Free and open-source (**GPL-3.0-or-later**, see [LICENSE](LICENSE) & [ATTRIBUTION.md](ATTRIBUTION.md)). No game files or copyrighted assets included. Keeps **100% compatibility** with existing shader and DirectStorage caches (`0 bytes` changed in `larp-shader`).
 
-## What's new in v1.1.2
+## What's new in v1.1.2 Hotfix 1
+
+- **Vehicle `(X)` Xbox Prompt & Lockout Fix (`mnk.rs`, `stock-controls.txt`):**
+  - Fixed HUD prompts falling back to circular Xbox `(X)` icons (and blocking vehicle `X` actions like drop/stow/drive-by weapon switch) when `Handbrake = Space` claimed the sole `Space` binding on `X`. Stock defaults and clean bindings now keep `X = Space, X` (displaying crisp PC `[X]` key caps in vehicles while `Space` stays Handbrake and `SwitchShoulder = X` only activates while aiming on foot) and exclude `VehicleRadio` (`Q`) from `driving_fire_keys`.
+- **Full Classic PC Numpad Aircraft Controls (`mnk.rs`, `stock-controls.txt`, `launcher`):**
+  - Added dedicated **`AircraftRollLeft` (`Num4`)** and **`AircraftRollRight` (`Num6`)** alongside `A`/`D`, and updated default aircraft pitch to **`AircraftPitchForward = Num8, Shift`** and **`AircraftPitchBack = Num5, Ctrl`** (so full-size desktop keyboards fly natively with `Num8/Num5/Num4/Num6` + `W/S` throttle + `Q/E` yaw + `G` landing gear while TKL/laptop keyboards keep `Shift/Ctrl` out of the box).
+  - Added automatic **`VK_CLEAR` (`0x0C`)** fallback for `Num5` so pulling the nose up to take off still works even if `NumLock` is toggled off.
+- **Input & Launcher Controls Bug Fixes (`mnk.rs`, `launcher/app/src/ini.rs`, `launcher/ui/{app.js,en.json}`):**
+  - **Mouse Wheel Reversal & Hitch-Gap Fix:** Reversing wheel scroll direction now clears opposite-direction queued notches immediately, and `Wheel::poll` measures the release gap from the actual release poll so frame hitches never collapse the gap between clicks.
+  - **Startup Fault Tolerance:** A single invalid line in `bindings.ini` (such as a typo or invalid value) is now skipped with a warning at startup instead of disabling mouse & keyboard for the entire session.
+  - **Single-Key Rebind Preserves `AutoPadLayout`:** Rebinding one key in `F10 -> Controls` on a file without an explicit `AutoPadLayout` line now preserves `AutoPadLayout = 1` instead of silently disabling automatic layout routing.
+  - **Launcher Controls UI Fixes:** Removed the invalid `toggle` option from `SprintMode` (now strictly `holda` / `tap` / `click` / `hold`), added missing `auto` to `Prompts`, and exposed `AircraftRollLeft`, `AircraftRollRight`, and `CameraNext`.
+- **Windows 11 `IAudioClient3` WASAPI Buffer Floor Fix (`audio/device.rs`) & True `xma_busy` Fix (`audio.rs`):**
+  - Hooked **`IAudioClient3::InitializeSharedAudioStream` (vtable slot 20)** in addition to `IAudioClient::Initialize` (slot 3): on Windows 10/11, `xaudio2_9.dll` opens shared-mode streams through `IAudioClient3`, which bypassed the slot-3-only hook. Shared streams now reliably redirect to the configured `LARP_AUDIO_DEVICE_MS` (`80 ms`) buffer floor with automatic fallback if refused.
+  - Changed `Block::inputs` to `RwLock`, stopped `Input::pin` from churning global `HEAP_EPOCH` on every XMA frame (~1000×/s, now bumped only on `heap_free`), and split `Taken::refill` results into `Wrote`/`NoSpace`/`Busy` so already-full rings are never miscounted as `xma_busy`.
+- **Jitter-Aware `MVFG` Pacer Floor (`dlssfg.rs`):**
+  - Added a 25th-percentile `recent_floor` over the last 5 frame intervals so `Kept` lands cleanly before natural `-15%` fast frames (`53↔73 ms` oscillation), slashing `MVFG LATE` drops without collapsing cadence on single outliers.
+
+## Included from v1.1.2
 
 - **Zero-CPU WASAPI Audio Buffer Floor & Lock-Free XMA Audio (`audio/device.rs`, `audio.rs`, `xma.rs`, `xmem.rs`):**
   - **Shared-Mode `IAudioClient::Initialize` Buffer Floor (`LARP_AUDIO_DEVICE_MS=80` default, `0..=200 ms`, configurable in Engine & Audio):** Raises short console-sized Windows WASAPI endpoint buffers to `80 ms` at **0% extra CPU cost** (with automatic fallback if a driver refuses), preventing hardware endpoint underruns/crackles during 65–100 ms frame hitches or Windows paging (adapted from `recompdev/tequila` `f80a5b42`, GPL-3.0-or-later).

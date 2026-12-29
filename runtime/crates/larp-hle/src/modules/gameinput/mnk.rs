@@ -215,10 +215,10 @@ const BUTTONS: &[(&str, u32)] = &[
     ("DpadLeft", LEFT),
     ("DpadRight", RIGHT),
 ];
-/// Triggers, movement, look and the two aircraft pitch directions.
-const AXES: [&str; 12] = [
+/// Triggers, movement, look, aircraft pitch and aircraft roll directions.
+const AXES: [&str; 14] = [
     "LT", "RT", "MoveLeft", "MoveRight", "MoveDown", "MoveUp", "LookLeft", "LookRight", "LookDown", "LookUp",
-    "AircraftPitchForward", "AircraftPitchBack",
+    "AircraftPitchForward", "AircraftPitchBack", "AircraftRollLeft", "AircraftRollRight",
 ];
 
 /// The wheel as two pseudo virtual keys (0x0E and 0x0F are unassigned).
@@ -246,10 +246,16 @@ struct Wheel {
 }
 
 impl Wheel {
-    /// A delta (positive: up); a turn the other way drops what was left.
+    /// A delta (positive: up); a turn the other way drops what was left and queued.
     fn scroll(&mut self, delta: i32) {
         if delta != 0 && self.rest != 0 && (delta < 0) != (self.rest < 0) {
             self.rest = 0;
+        }
+        if delta != 0 {
+            let dir = if delta > 0 { WHEEL_UP } else { WHEEL_DOWN };
+            if self.queue.front().is_some_and(|&queued| queued != dir) {
+                self.queue.clear();
+            }
         }
         self.rest = self.rest.saturating_add(delta);
         let key = if self.rest > 0 { WHEEL_UP } else { WHEEL_DOWN };
@@ -269,7 +275,9 @@ impl Wheel {
                 return Some(key);
             }
             self.now = None;
-            self.free_at = until + WHEEL_GAP_MS;
+            // Measure the release gap from the actual release poll so a hitch
+            // never collapses the gap between consecutive wheel notches.
+            self.free_at = ms.saturating_add(WHEEL_GAP_MS);
         }
         if ms >= self.free_at
             && let Some(key) = self.queue.pop_front()
@@ -460,8 +468,10 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "Handbrake", aliases: &[], label: "Driving Handbrake (A)", about: "Land-vehicle handbrake when KeyboardDriving=1 (boats keep Space=X to jump).", default_text: "Space" },
     ControlMeta { key: "AircraftYawLeft", aliases: &["aircraft_yaw_left", "YawLeft"], label: "Aircraft Yaw Left (X)", about: "Yaw left in aircraft when KeyboardDriving=1 (Space fires RB when Q is yaw).", default_text: "Q" },
     ControlMeta { key: "AircraftYawRight", aliases: &["aircraft_yaw_right", "YawRight"], label: "Aircraft Yaw Right (B)", about: "Yaw right in aircraft when KeyboardDriving=1 (default E; Delete disables).", default_text: "E" },
-    ControlMeta { key: "AircraftPitchForward", aliases: &[], label: "Aircraft Pitch Forward", about: "Lower the nose. Bind both pitch directions to use forward/back for throttle.", default_text: "Shift" },
-    ControlMeta { key: "AircraftPitchBack", aliases: &[], label: "Aircraft Pitch Back", about: "Raise the nose. Clear either pitch direction to restore forward/back for pitch.", default_text: "Ctrl" },
+    ControlMeta { key: "AircraftPitchForward", aliases: &[], label: "Aircraft Pitch Forward", about: "Lower the nose (GTA V Num8 + Shift fallback). Bind both pitch directions to use W/S for throttle.", default_text: "Num8, Shift" },
+    ControlMeta { key: "AircraftPitchBack", aliases: &[], label: "Aircraft Pitch Back", about: "Raise the nose / takeoff (GTA V Num5 + Ctrl fallback). Clear either pitch direction to restore W/S for pitch.", default_text: "Num5, Ctrl" },
+    ControlMeta { key: "AircraftRollLeft", aliases: &["aircraft_roll_left", "RollLeft"], label: "Aircraft Roll Left", about: "Roll/bank left in aircraft alongside A (GTA V Num4).", default_text: "Num4" },
+    ControlMeta { key: "AircraftRollRight", aliases: &["aircraft_roll_right", "RollRight"], label: "Aircraft Roll Right", about: "Roll/bank right in aircraft alongside D (GTA V Num6).", default_text: "Num6" },
     ControlMeta { key: "AircraftGear", aliases: &["aircraft_gear", "LandingGear"], label: "Aircraft Landing Gear (LS)", about: "Toggle landing gear while piloting. This key takes priority over Quick Throw.", default_text: "G" },
     ControlMeta { key: "Headlights", aliases: &["headlights"], label: "Vehicle Headlights (Native)", about: "Native PC headlights toggle in cars without ducking (requires NativeActions=1).", default_text: "H" },
     ControlMeta { key: "QuickThrow", aliases: &["quick_throw"], label: "Quick Throw / Detonate", about: "Native PC quick-throw while aiming and detonate explosives (requires NativeActions=1).", default_text: "G" },
@@ -504,8 +514,10 @@ Horn = N
 Handbrake = Space
 AircraftYawLeft = Q
 AircraftYawRight = E
-AircraftPitchForward = Shift
-AircraftPitchBack = Ctrl
+AircraftPitchForward = Num8, Shift
+AircraftPitchBack = Num5, Ctrl
+AircraftRollLeft = Num4
+AircraftRollRight = Num6
 AircraftGear = G
 Focus = CapsLock, Mouse4
 RightStickMouse = Alt
@@ -631,10 +643,12 @@ struct Bindings {
 #[derive(Default)]
 struct FlightControls {
     pitch: [Vec<u8>; 2],
+    roll: [Vec<u8>; 2],
     gear: u8,
     consumed: Vec<u8>,
     fire_fallback: u8,
     caps: larp_game::prompts::KeyCapLayout,
+    clear_bound: bool,
 }
 
 impl FlightControls {
@@ -653,6 +667,10 @@ impl FlightControls {
         };
         // Don't take a custom exit, camera or other button for landing gear.
         let mut flight = Self::default();
+        flight.clear_bound = b.buttons.iter().any(|&(vk, _)| vk == 0x0C)
+            || b.axes.iter().flatten().any(|&vk| vk == 0x0C)
+            || b.sprint.contains(&0x0C)
+            || b.focus.contains(&0x0C);
         if !occupied(b.aircraft_gear)
             && !b.buttons.iter().any(|&(key, bit)| bit != LEFT_STICK && overlaps(key, b.aircraft_gear))
         {
@@ -679,6 +697,19 @@ impl FlightControls {
             for &vk in b.axes[4..6].iter().chain(&flight.pitch).flatten() {
                 flight.consumed.extend(key_sides(vk));
             }
+        }
+        for (direction, keys) in flight.roll.iter_mut().enumerate() {
+            for &vk in &b.axes[12 + direction] {
+                let conflicts = b.buttons.iter().any(|&(key, _)| overlaps(vk, key))
+                    || flight.pitch.iter().flatten().any(|&other| overlaps(vk, other))
+                    || b.axes[13 - direction].iter().any(|&other| overlaps(vk, other));
+                if !conflicts && !occupied(vk) && !overlaps(vk, flight.gear) {
+                    keys.push(vk);
+                }
+            }
+        }
+        for &vk in flight.roll.iter().flatten() {
+            flight.consumed.extend(key_sides(vk));
         }
         if flight.gear != 0 {
             flight.consumed.extend(key_sides(flight.gear));
@@ -887,12 +918,13 @@ fn upsert_ini_key(text: &str, key_name: &str, aliases: &[&str], value: &str) -> 
         out_lines.push(format!("{key_name} = {value}"));
         // F10 shows both defaults for files predating pitch controls. Keep
         // the other displayed key when writing the first explicit direction.
-        if let Some(direction) = AXES[10..].iter().position(|key| key.eq_ignore_ascii_case(key_name)) {
+        if let Some(direction) = AXES[10..12].iter().position(|key| key.eq_ignore_ascii_case(key_name)) {
             let counterpart = AXES[11 - direction];
             if !out_lines.iter().any(|line| {
                 line.split_once('=').is_some_and(|(lhs, _)| lhs.trim().eq_ignore_ascii_case(counterpart))
-            }) && let Some(meta) = CONTROLS.iter().find(|m| m.key == counterpart) {
-                out_lines.push(format!("{counterpart} = {}", meta.default_text));
+            }) {
+                let legacy_default = if counterpart == "AircraftPitchForward" { "Shift" } else { "Ctrl" };
+                out_lines.push(format!("{counterpart} = {legacy_default}"));
             }
         }
     }
@@ -914,6 +946,41 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 
 fn parse(file: &str) -> Result<Bindings, String> {
     parse_bindings(file, false)
+}
+
+/// Startup-tolerant parser: if one line in `bindings.ini` has a typo or legacy
+/// invalid value (e.g. `SprintMode = toggle`), skip ONLY the bad line(s) with a
+/// warning instead of disabling mouse & keyboard for the entire session.
+fn parse_at_startup(file: &str) -> Result<Bindings, String> {
+    match parse(file) {
+        Ok(b) => Ok(b),
+        Err(first_err) => {
+            let mut filtered = Vec::new();
+            let mut skipped = 0usize;
+            for (idx, raw_line) in file.trim_start_matches('\u{FEFF}').lines().enumerate() {
+                let code = raw_line.split('#').next().unwrap_or("").trim();
+                if code.is_empty() || (code.starts_with('[') && code.ends_with(']')) {
+                    filtered.push(raw_line);
+                    continue;
+                }
+                if decode_bindings(raw_line).is_ok() {
+                    filtered.push(raw_line);
+                } else {
+                    skipped += 1;
+                    tracing::warn!(
+                        line = idx + 1,
+                        entry = code,
+                        "bindings.ini: skipping invalid line at startup"
+                    );
+                }
+            }
+            if skipped == 0 {
+                return Err(first_err);
+            }
+            let cleaned = filtered.join("\n");
+            parse(&cleaned)
+        }
+    }
 }
 
 fn parse_bindings(file: &str, live: bool) -> Result<Bindings, String> {
@@ -956,7 +1023,13 @@ impl Bindings {
         single(self) == single(stock)
             && unique(self.focus.iter().copied()).eq(stock.focus.iter().copied())
             && unique(self.sprint.iter().copied()).eq(stock.sprint.iter().copied())
-            && self.axes.iter().zip(&stock.axes).all(|(keys, default)| {
+            && self.axes[..10].iter().zip(&stock.axes[..10]).all(|(keys, default)| {
+                unique(keys.iter().copied()).eq(default.iter().copied())
+            })
+            && ((unique(self.axes[10].iter().copied()).eq(stock.axes[10].iter().copied())
+                && unique(self.axes[11].iter().copied()).eq(stock.axes[11].iter().copied()))
+                || (self.axes[10].as_slice() == [0x10] && self.axes[11].as_slice() == [0x11]))
+            && self.axes[12..].iter().zip(&stock.axes[12..]).all(|(keys, default)| {
                 unique(keys.iter().copied()).eq(default.iter().copied())
             })
             && BUTTONS.iter().all(|&(_, bit)| unique(buttons(self, bit)).eq(buttons(stock, bit)))
@@ -1016,6 +1089,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
     let mut focus_explicit = false;
     let mut horn_explicit = false;
     let mut pitch_explicit = false;
+    let mut roll_explicit = false;
     for (i, line) in file.trim_start_matches('\u{FEFF}').lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() || (line.starts_with('[') && line.ends_with(']')) {
@@ -1175,7 +1249,15 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         }
         let target_is_sprint = out.eq_ignore_ascii_case("Sprint");
         let target_btn = BUTTONS.iter().find(|(name, _)| name.eq_ignore_ascii_case(out)).map(|(_, bit)| *bit);
-        let target_axis = AXES.iter().position(|s| s.eq_ignore_ascii_case(out));
+        let target_axis = AXES.iter().position(|s| s.eq_ignore_ascii_case(out)).or_else(|| {
+            if out.eq_ignore_ascii_case("aircraft_roll_left") || out.eq_ignore_ascii_case("RollLeft") {
+                Some(12)
+            } else if out.eq_ignore_ascii_case("aircraft_roll_right") || out.eq_ignore_ascii_case("RollRight") {
+                Some(13)
+            } else {
+                None
+            }
+        });
         if !target_is_sprint && target_btn.is_none() && target_axis.is_none() {
             tracing::warn!(line = i + 1, key = out, "bindings.ini: ignoring unknown key");
             continue;
@@ -1191,7 +1273,11 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         } else if let Some(bit) = target_btn {
             b.buttons.extend(keys.into_iter().map(|k| (k, bit)));
         } else if let Some(index) = target_axis {
-            pitch_explicit |= index >= 10;
+            if index == 10 || index == 11 {
+                pitch_explicit = true;
+            } else if index >= 12 {
+                roll_explicit = true;
+            }
             b.axes[index].extend(keys);
         }
     }
@@ -1200,6 +1286,12 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
     if !pitch_explicit {
         b.axes[10].push(0x10);
         b.axes[11].push(0x11);
+    }
+    // Files predating AircraftRollLeft/Right get GTA V Num4/Num6 automatically
+    // (FlightControls::resolve safely ignores them if already bound elsewhere).
+    if !roll_explicit {
+        b.axes[12].push(0x64);
+        b.axes[13].push(0x66);
     }
     b.bound_pad = b.buttons.iter().fold(0, |mask, &(_, bit)| mask | bit)
         | if b.axes[0].is_empty() { 0 } else { LT }
@@ -1366,7 +1458,7 @@ fn store() -> Option<&'static LiveStore> {
                 }
                 DEFAULT_BINDINGS_INI.to_owned()
             };
-            match parse(&raw_text) {
+            match parse_at_startup(&raw_text) {
                 Ok(b) if !b.enabled => {
                     tracing::info!(file = %path.display(), "mouse and keyboard: off (Enabled = 0 in bindings.ini)");
                     None
@@ -1525,8 +1617,23 @@ fn save_edit(edit: impl FnOnce(&str) -> Result<String, String>) -> Result<PathBu
 
 fn mutate_key(key_name: &str, aliases: &[&str], value: &str) -> Result<PathBuf, String> {
     save_edit(|text| {
-        parse_bindings(text, true)?;
-        Ok(upsert_ini_key(text, key_name, aliases, value))
+        let (prev, _, explicit_layout) = decode_bindings(text)?;
+        let prev_auto = if explicit_layout {
+            prev.auto_pad_layout
+        } else {
+            parse_bindings(text, true)?.auto_pad_layout
+        };
+        let mut next = upsert_ini_key(text, key_name, aliases, value);
+        // Preserve active AutoPadLayout across single-key rebinds on files that
+        // omitted an explicit `AutoPadLayout = 1` line.
+        if !explicit_layout
+            && prev_auto
+            && !key_name.eq_ignore_ascii_case("AutoPadLayout")
+            && !aliases.iter().any(|a| a.eq_ignore_ascii_case("auto_pad_layout"))
+        {
+            next = upsert_ini_key(&next, "AutoPadLayout", &["auto_pad_layout"], "1");
+        }
+        Ok(next)
     })
 }
 
@@ -1626,11 +1733,13 @@ fn lean_key(vk: u8) -> bool {
 }
 
 // Mouse RT fires while driving. Keyboard RT accelerates instead, with
-// ordinary bumper bindings also available for fire.
+// ordinary bumper bindings also available for fire (excluding VehicleRadio).
 fn driving_fire_keys(b: &Bindings, handbrake: u8) -> impl Iterator<Item = u8> + '_ {
     b.axes[1].iter().copied().filter(|&vk| is_mouse_button(vk))
         .chain(b.buttons.iter().filter_map(|&(vk, bit)| (bit == RIGHT_SHOULDER).then_some(vk)))
-        .filter(move |&vk| vk != 0 && vk != b.horn && vk != handbrake && !lean_key(vk))
+        .filter(move |&vk| {
+            vk != 0 && vk != b.horn && vk != handbrake && vk != b.vehicle_radio && !lean_key(vk)
+        })
 }
 
 fn reserved_land_key(b: &Bindings, vk: u8) -> bool {
@@ -1839,6 +1948,9 @@ pub(crate) fn format_binding(control_key: &str) -> String {
     }
     if control_key.eq_ignore_ascii_case("VehicleRadio") {
         return fmt_one(b.vehicle_radio);
+    }
+    if control_key.eq_ignore_ascii_case("CameraNext") {
+        return fmt_one(b.camera_next);
     }
     if control_key.eq_ignore_ascii_case("Handbrake") {
         return fmt_one(b.handbrake);
@@ -2537,13 +2649,26 @@ fn eval_pad(
     } else {
         buttons |= sprint_buttons;
     }
+    let mut left_x_raw = move_right - move_left;
     let mut left_y = move_up - move_down;
 
     if flying {
+        // Numpad 5 sends VK_CLEAR (0x0C) when NumLock is OFF; accept it as an
+        // automatic fallback for Num5 (0x65) unless explicitly bound elsewhere.
+        let flight_axis = |vks: &[u8]| -> f32 {
+            f32::from(u8::from(vks.iter().copied().any(|vk| {
+                held(vk) || (vk == 0x65 && !b.flight.clear_bound && held(0x0C))
+            })))
+        };
         if !b.flight.pitch[0].is_empty() {
             right_trigger = right_trigger.max(move_up);
             left_trigger = left_trigger.max(move_down);
-            left_y = axis(&b.flight.pitch[0]) - axis(&b.flight.pitch[1]);
+            left_y = flight_axis(&b.flight.pitch[0]) - flight_axis(&b.flight.pitch[1]);
+        }
+        let roll_left = flight_axis(&b.flight.roll[0]);
+        let roll_right = flight_axis(&b.flight.roll[1]);
+        if roll_left > 0.0 || roll_right > 0.0 {
+            left_x_raw = (move_right + roll_right).min(1.0) - (move_left + roll_left).min(1.0);
         }
         if b.flight.gear != 0 && held(b.flight.gear) {
             buttons |= LEFT_STICK;
@@ -2633,7 +2758,7 @@ fn eval_pad(
     }
     let (left_x, left_y) = match gameplay_controls.left_stick_override {
         Some([lx, ly]) => (lx, ly),
-        None => normalize_unit_circle(move_right - move_left, left_y),
+        None => normalize_unit_circle(left_x_raw, left_y),
     };
     let (look_x, look_y) = normalize_unit_circle(look_right - look_left, look_up - look_down);
     PadState {
@@ -5984,5 +6109,51 @@ LookRight = none
                 "{seat:?}: Hold E + Q must switch character (DpadRight + RB), not open radio"
             );
         }
+    }
+
+    #[test]
+    fn gtav_numpad_flight_and_vehicle_x_prompt_and_wheel_fixes() {
+        // 1. Default GTA V bindings: Num8/Num5 pitch (+ Shift/Ctrl fallback), Num4/Num6 roll (+ A/D),
+        //    and VK_CLEAR (0x0C, NumLock-off Numpad 5) pulls nose up cleanly.
+        let b = parse(DEFAULT_BINDINGS_INI).unwrap();
+        let fly = |vks: &[u8]| flight_pad(&b, vks, Seat::AircraftPilot, UiMode::None);
+        assert_eq!(fly(&[0x68]).left_y, 1.0); // Num8 -> nose down
+        assert_eq!(fly(&[0x65]).left_y, -1.0); // Num5 -> nose up / takeoff
+        assert_eq!(fly(&[0x0C]).left_y, -1.0); // VK_CLEAR (NumLock-off Num5) -> nose up
+        assert_eq!(fly(&[0xA0]).left_y, 1.0); // LShift TKL fallback -> nose down
+        assert_eq!(fly(&[0xA2]).left_y, -1.0); // LCtrl TKL fallback -> nose up
+        assert_eq!(fly(&[0x64]).left_x, -1.0); // Num4 -> roll left
+        assert_eq!(fly(&[0x66]).left_x, 1.0); // Num6 -> roll right
+        assert_eq!(fly(b"W").right_trigger, 1.0);
+        assert_eq!(fly(b"S").left_trigger, 1.0);
+
+        // 2. X = Space, X keeps [X] as the car literal X key while Space is Handbrake,
+        //    and VehicleRadio = Q is excluded from driving_fire_keys.
+        let car = parse("Handbrake = Space\nVehicleRadio = Q\nRT = Mouse1\nRB = Q\nX = Space, X\n").unwrap();
+        let dkeys = driving_keys_of(&car);
+        let x_keys = dkeys.iter().find(|(c, _)| *c == larp_core::pad::PadControl::X).map(|(_, v)| v.as_slice());
+        assert_eq!(x_keys, Some(&[b'X'][..]));
+        let rb_keys = dkeys
+            .iter()
+            .find(|(c, _)| *c == larp_core::pad::PadControl::RightShoulder)
+            .map(|(_, v)| v.as_slice());
+        assert_eq!(rb_keys, Some(&[1u8][..])); // LMB only, Q excluded by VehicleRadio
+
+        // 3. Wheel reversal clears opposite-direction queued notches, and a hitch never collapses gap.
+        let mut w = Wheel::default();
+        w.scroll(WHEEL_DELTA * 3);
+        assert_eq!(w.poll(0), Some(WHEEL_UP));
+        w.scroll(-WHEEL_DELTA);
+        assert_eq!(w.poll(200), None); // late release after hitch starts gap from ms=200
+        assert_eq!(w.poll(220), None); // still inside 40 ms gap
+        assert_eq!(w.poll(240), Some(WHEEL_DOWN)); // reversed immediately, old UP queue dropped
+
+        // 4. Startup parser skips a single bad line (e.g. legacy invalid SprintMode = toggle)
+        //    instead of turning off M&K completely.
+        let bad = "MoveUp = W\nSprintMode = toggle\nX = Space, X\n";
+        assert!(parse(bad).is_err());
+        let recovered = parse_at_startup(bad).unwrap();
+        assert!(recovered.enabled);
+        assert!(recovered.buttons.contains(&(b'X', X)));
     }
 }

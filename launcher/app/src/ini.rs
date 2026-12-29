@@ -108,9 +108,10 @@ pub fn parse_bindings_ini(path: &Path) -> Vec<ControlEntry> {
                 | "VehicleAutoCenter" | "NativeActions" | "WheelWeaponSwitch" | "SprintMode" => {
                     "general"
                 }
-                "Headlights" | "Horn" | "VehicleRadio" | "Handbrake" | "VehicleAim"
+                "Headlights" | "Horn" | "VehicleRadio" | "CameraNext" | "Handbrake" | "VehicleAim"
                 | "AircraftYawLeft" | "AircraftYawRight" | "AircraftPitchForward"
-                | "AircraftPitchBack" | "AircraftGear" => "vehicle",
+                | "AircraftPitchBack" | "AircraftRollLeft" | "AircraftRollRight"
+                | "AircraftGear" => "vehicle",
                 "MoveUp" | "MoveDown" | "MoveLeft" | "MoveRight" | "Sprint" | "Dive"
                 | "QuickThrow" | "SwitchShoulder" | "Focus" | "RightStickMouse"
                 | "LeftStickMouse" => "onfoot",
