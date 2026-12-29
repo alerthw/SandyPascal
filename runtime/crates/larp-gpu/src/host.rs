@@ -11322,6 +11322,41 @@ impl Host {
         }
     }
 
+    /// Executes a plain-present `copy` list directly on `present_queue` (which
+    /// owns the swap-chain back buffers), ordered strictly between `GRAPHICS`
+    /// render completion and the next `GRAPHICS` frame so `shown`/`over` and
+    /// `back` have zero cross-queue access hazards (`0x887A002B`).
+    fn execute_on_present_queue(&self, copy: &HostList, wait_cpu: bool) -> u64 {
+        let Some(pq) = self.present_queue.as_ref() else {
+            return 0;
+        };
+        self.wait_present_on_graphics();
+        let pv = self.present_sent.fetch_add(1, Ordering::AcqRel) + 1;
+        // SAFETY: `copy.list` is a closed DIRECT list; `pq` owns the swap-chain back buffer.
+        let sent = unsafe {
+            copy.list.cast::<ID3D12CommandList>().and_then(|cmd| {
+                crate::residency::execute(pq, &[Some(cmd)]);
+                pq.Signal(&self.present_fence, pv)
+            })
+        };
+        if let Err(e) = sent {
+            fail(format_args!("plain present on dedicated present queue failed ({e})"));
+        }
+        // Order `GRAPHICS` behind `present_fence == pv` so neither `shown`/`over`
+        // nor any retired overlay buffer is touched before `copy` finishes.
+        self.graphics_wait_fence(&self.present_fence, pv);
+        if wait_cpu {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            // SAFETY: live fence query.
+            while unsafe { self.present_fence.GetCompletedValue() } < pv
+                && std::time::Instant::now() < until
+            {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        }
+        pv
+    }
+
     /// Drains all in-flight work on the dedicated present queue before `ResizeBuffers`.
     fn wait_present_queue_idle(&self) {
         if !self.has_present_queue() {
@@ -16310,9 +16345,14 @@ impl Host {
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
+            let on_present_q = self.has_present_queue();
             let mut air = 0;
             let slot = if late() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
+                let finished = if on_present_q {
+                    self.present_fence.GetCompletedValue()
+                } else {
+                    FINISHED.load(Ordering::Acquire)
+                };
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -16423,24 +16463,29 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
-            let flown = match slot {
-                Some(i) => {
-                    let flown = self.execute_own(copy);
-                    p.ahead[i].1 = flown;
-                    flown
+            let (flown, gpu_end_fence, gpu_end_sig) = if on_present_q {
+                let pv = self.execute_on_present_queue(copy, slot.is_none());
+                if let Some(i) = slot {
+                    p.ahead[i].1 = pv;
                 }
-                None => {
-                    self.execute(&[copy]);
-                    0
-                }
+                (0u64, self.present_fence.clone(), pv)
+            } else {
+                let flown = match slot {
+                    Some(i) => {
+                        let flown = self.execute_own(copy);
+                        p.ahead[i].1 = flown;
+                        flown
+                    }
+                    None => {
+                        self.execute(&[copy]);
+                        0
+                    }
+                };
+                let sig = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
+                (flown, self.fences[crate::queues::GRAPHICS].clone(), sig)
             };
             if let Some(gpu_slot) = gpu_frame_slot {
-                let sig = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
-                crate::cardzones::frame_gpu_commit_end(
-                    gpu_slot,
-                    self.fences[crate::queues::GRAPHICS].clone(),
-                    sig,
-                );
+                crate::cardzones::frame_gpu_commit_end(gpu_slot, gpu_end_fence, gpu_end_sig);
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
@@ -16455,7 +16500,6 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 #[cfg(windows)]
                 leave_dxgi_fullscreen(&p.swap_chain);
-                self.wait_present_on_graphics();
                 let (sync_interval, flags) = present_params();
                 if !xefg && !read_now && crate::submitahead::dedicated_present_on() {
                     dispatch_dedicated_present(p.swap_chain.clone(), sync_interval, flags, flown, air);
