@@ -29,7 +29,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use wry::http::{Response, header::CONTENT_TYPE};
-use wry::WebViewBuilder;
+use wry::{WebViewBuilder, WebViewBuilderExtWindows};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -585,10 +585,18 @@ fn main() {
     apply_win11_obsidian_frame(&window);
 
     let ui_root=paths.local_root.clone();
-    let webview_dir = paths.local_root.join("webview");
+    // Use software compositing in a dedicated WebView2 data directory:
+    // 1) Prevents RTSS / MSI Afterburner (`RTSSHooks64.dll`) and other D3D11/DXGI
+    //    overlays from crashing the WebView2 GPU process (`0xc0000005` -> blank
+    //    black/white launcher window, especially when launching `vodka.exe`).
+    // 2) Keeps launcher VRAM usage at 0 MiB so the game gets all GPU memory.
+    let webview_dir = paths.local_root.join("webview-sw");
     let _ = fs::create_dir_all(&webview_dir);
     let mut web_context = wry::WebContext::new(Some(webview_dir));
     let webview = WebViewBuilder::with_web_context(&mut web_context)
+        .with_additional_browser_args(
+            "--disable-gpu --disable-gpu-compositing --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+        )
         .with_background_color((16, 12, 32, 255))
         .with_custom_protocol("sandypascal".into(), move |_id, request| {
             let path = request.uri().path();
