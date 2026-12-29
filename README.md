@@ -5,11 +5,11 @@
 
 **A Windows launcher for GTA VI with support for older CPUs and GPUs**
 
-Windows x64 &nbsp; · &nbsp; v1.0.9 Beta &nbsp; · &nbsp; English / Русский
+Windows x64 &nbsp; · &nbsp; v1.1.0 Beta &nbsp; · &nbsp; English / Русский
 
-### [Download Portable ZIP (v1.0.9)](https://github.com/alerthw/SandyPascal/releases/download/v1.0.9/SandyPascal-v1.0.9-win64.zip)
+### [Download Portable ZIP (v1.1.0)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.0/SandyPascal-v1.1.0-win64.zip)
 
-[Release notes](https://github.com/alerthw/SandyPascal/releases/tag/v1.0.9) &nbsp; · &nbsp; [Русская инструкция](README.ru.md) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
+[Release notes](https://github.com/alerthw/SandyPascal/releases/tag/v1.1.0) &nbsp; · &nbsp; [Русская инструкция](README.ru.md) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
 </div>
 
 ![SandyPascal home screen](docs/home-en.png)
@@ -18,19 +18,20 @@ SandyPascal pairs a graphical launcher with an adapted VODKA runtime. It can tra
 
 **Bring your own game files.** The supported target is the Series S build **1.0.2.1** with accessible game files. This unofficial project is independent of Rockstar Games and Take-Two.
 
-## Updating to 1.0.9
+## Updating to 1.1.0
 
-Extract the full portable ZIP into a fresh folder (or use the launcher's built-in auto-updater). Keep the launcher, runtime, and shader pack together. Existing shader and DirectStorage caches are reused automatically with **0% rebuild**.
+Extract the full portable ZIP into a fresh folder (or use the launcher's built-in auto-updater). Keep the launcher, runtime, and shader pack together. Existing shader, `meshemu`, and DirectStorage caches are reused automatically with **0% rebuild**.
 
-**What's new in v1.0.9:**
-- **Fixed GUI launcher double mesh-emulation bug (`host.rs`):** Loaded `meshemu` (`d3d12.dll`) now always uses fast single-step `DispatchMesh` corner shaders instead of falling back to software `draw::pascal` / `mesh_batch` when `SP_MESH=emulated` is set (cuts `Bind` memory from `310 MB` to `23 MB`, removes `46 ms` CPU flush overhead, and restores full FPS).
-- **Fixed audio stuttering & MMCSS throttling:** Disabled Windows MMCSS `"Pro Audio"` by default (`LARP_AUDIO_MMCSS=0`) to eliminate `49–63 ms` DSP wake stalls, removed the `120 µs` DSP spin-loop, kept unpinned `TIME_CRITICAL` DSP + `TIME_CRITICAL` XMA (`XMA_PARTITIONS` 6× faster voice scan, `500/600 ms` buffers), and kept reverb history in sync on deadline bypass.
-- **Fixed F10 overrides, 16 GB RAM hitches & DirectStorage cap:** Launcher respects non-`default` `settings.ini` resolution/upscaler values, stops freezing existing DirectStorage caches at 4 GB, caps zlib/blob RAM on 16 GB PCs, and throttles background WDDM PDH / save polling while playing.
-- **Studio Sunset Launcher & F10 UI + Auto-Updater & Save Guard:** New Sunset UI & SP logo, automatic game/cache/save detection with pre-launch backup, Vodka Is Better torn-manifest save protection, and fixed root-level ZIP auto-updater with rollback.
+**What's new in v1.1.0:**
+- **Zero periodic 735–948 ms freezes & smoother 1% low (`bridge.cpp`, `dlssfg.rs`, `host.rs`, `heapfeed.rs`, `submitahead.rs`, `cardmem.rs`):** Disabled blocking `SandyTelemetry.asi` world scans by default (`SP_TELEMETRY_FLOW=1` opt-in), fixed MVFG pacer scheduling jitter, upgraded the swap chain to **triple buffering** (`LARP_SWAP_BUFFERS=3`), enabled non-blocking **tear-free FG presentation** (`LARP_FG_NO_TEARING=1`, fixing `MVFG + XeSS` screen tearing), lowered `heapfeed` `park_at` (`320 → 48`), added proactive 16 GB RAM mip trimming, and brought full Pascal `meshemu` throughput flags to the GUI launcher.
+- **Bulletproof zero-stutter audio (`audio.rs`, `portable.rs`, `main.rs`):** Strict thread-priority hierarchy (`DSP TIME_CRITICAL (15)` > `XMA / APU / Pacer HIGHEST (2)` > `SubmitAhead ABOVE_NORMAL (1)` > `Title NORMAL (0)` via `LARP_TITLE_PRIORITY_MAX=0`), `600 ms / 750 ms` ring/hold buffers, `60%` proactive XMA wake threshold, and `yield_now()` active decode refill.
+- **Fixed Ultrawide `3440×1440` checkerboard/pixelation (`mods.rs`, `dlss.rs`, `portable.rs`):** Synced `LARP_RESOLUTION` with `settings.ini` so `larp-ultrawide` always activates, and aligned wide non-32-divisible widths (`3440`) to `32 px` so half-res buffers never misalign on `16×16` tiles.
+- **Isolated capability-driven Legacy D3D12 / Wave64 GPU profile (`barriers.rs`, `host.rs`, `resource.rs`, `probe.cpp`, `portable.rs`):** Added an isolated **`Legacy (Wave64 / Old D3D12)`** profile (`LARP_LEGACY_BARRIERS=1`, `LARP_MESHEMU=0`, `LARP_ONE_QUEUE=1`, 720p default) for D3D12 12_0 GPUs without Enhanced Barriers or Wave32 (e.g., AMD Radeon RX 580/570 Polaris on Windows) with **zero overhead and zero impact** on modern GPUs.
+- **One-click DirectStorage cache reset (`Tools`):** Added **Clear DirectStorage cache** in the Tools dialog to resolve stuck hunter loading loops without deleting compiled shaders or saves.
 
 ## Play in three steps
 
-1. **[Download and extract SandyPascal-v1.0.9-win64.zip](https://github.com/alerthw/SandyPascal/releases/download/v1.0.9/SandyPascal-v1.0.9-win64.zip), then open SandyPascal.exe.** Keep the extracted runtime and shader pack alongside the launcher. No administrator setup is required.
+1. **[Download and extract SandyPascal-v1.1.0-win64.zip](https://github.com/alerthw/SandyPascal/releases/download/v1.1.0/SandyPascal-v1.1.0-win64.zip), then open SandyPascal.exe.** Keep the extracted runtime and shader pack alongside the launcher. No administrator setup is required.
 2. **Check the home screen.** Studio connects a valid local installation automatically. To select another copy, click Profile and choose game_scarlett_master.exe.
 3. **Click Play.** The launcher remembers your selection on this PC. The first run can take longer while shaders and pipelines are prepared.
 
@@ -50,7 +51,7 @@ Screenshots use a test profile. Your hardware and game path will differ.
 | --- | --- |
 | Windows | x64, .NET Framework 4.8 for the single-file launcher, [Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) for the interface |
 | CPU | AVX, SSE4.2 and OS support required. Auto selects native execution or AOT translation. |
-| GPU | Compatible DirectX 12 driver, Enhanced Barriers, Shader Model 6.6 and Wave32. Auto selects native mesh shaders or emulation. |
+| GPU | DirectX 12 with Enhanced Barriers, Shader Model 6.6 and Wave32 (Auto picks native mesh shaders or emulation), plus an isolated **Legacy (Wave64 / Old D3D12)** fallback for older D3D12 12_0 GPUs such as AMD Polaris. |
 | Graphics | Automatic, Performance, Balanced, Quality and Custom profiles. Select Custom for manual resolution and upscaling. |
 | In game | **F9** shows performance metrics. **F10** opens the settings overlay. |
 
