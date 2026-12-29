@@ -175,6 +175,7 @@ pub(crate) struct Prepared {
     output_at: u64,
     _scratch: Arc<Scratch<ID3D12Resource>>,
     pub footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    pub output_bytes: u64,
     params: [u32; 24],
 }
 
@@ -212,6 +213,7 @@ pub(crate) fn prepare(
         output_at,
         _scratch: scratch,
         footprint,
+        output_bytes,
         params,
     })
 }
@@ -662,6 +664,7 @@ mod tests {
                         Offset: output_at,
                         ..footprint
                     },
+                    output_bytes: tiled.len() as u64,
                     params: parameters(&layout, 0, row_pitch as u32).expect("parameters"),
                 };
                 let alloc: ID3D12CommandAllocator = device

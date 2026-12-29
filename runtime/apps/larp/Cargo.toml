@@ -15,6 +15,7 @@ path = "src/main.rs"
 larp-core.workspace = true
 larp-pe.workspace = true
 larp-loader.workspace = true
+larp-recomp.workspace = true
 larp-hle.workspace = true
 larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true

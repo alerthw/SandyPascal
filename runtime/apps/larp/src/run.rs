@@ -301,6 +301,56 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // Surgical Rust recompilation of hot pure-CPU title functions (ported from
+    // recompdev/tequila & larp-more-better, GPL-3.0-or-later, with native Sandy
+    // Bridge AVX1/SSE4.2 SIMD). Runs AFTER title hooks/TLS setup and BEFORE
+    // `prepare_cpu_compat` so prologues match cleanly and Sandy Bridge AOT
+    // leaves the replaced entry jumps untouched.
+    // Default ON (`LARP_RECOMP=1` pure-CPU safe 8-subsystem set; `LARP_RECOMP=0` disables).
+    #[cfg(windows)]
+    {
+        larp_recomp::set_title_tls_index(larp_loader::title_tls_index());
+        let cfg = larp_recomp::Config::from_vars(|k| {
+            std::env::var(k).ok().or_else(|| (k == "LARP_RECOMP").then(|| "1".into()))
+        });
+        // SAFETY: image is mapped, all title hooks are placed, and no title thread executes yet.
+        let applied = unsafe {
+            larp_recomp::apply_with_config(
+                image.base(),
+                image.info().size_of_image as usize,
+                0,
+                1,
+                larp_recomp::mem::Callbacks::default(),
+                cfg,
+            )
+        };
+        let total = applied.sync_replaced
+            + applied.lookup_replaced
+            + applied.alloc_replaced
+            + applied.lod_replaced
+            + applied.spatial_replaced
+            + applied.core_rt_replaced
+            + applied.jobs_replaced
+            + applied.stream_gc_replaced
+            + applied.render_replaced
+            + applied.ring_replaced
+            + usize::from(applied.tables_active)
+            + usize::from(applied.mem_active);
+        if total > 0 {
+            tracing::info!(
+                total,
+                sync = applied.sync_replaced,
+                lookup = applied.lookup_replaced,
+                alloc = applied.alloc_replaced,
+                lod = applied.lod_replaced,
+                spatial = applied.spatial_replaced,
+                core_rt = applied.core_rt_replaced,
+                jobs = applied.jobs_replaced,
+                stream_gc = applied.stream_gc_replaced,
+                "surgical recomp active (LARP_RECOMP=0 disables)"
+            );
+        }
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

@@ -1,8 +1,21 @@
-# SandyPascal 1.1.1 Beta (Hotfix 2) — Deep CPU Optimization (Dead-Reg/Dead-Flags AOT, AVX1 SIMD, Unthrottled Thin Workers, Fat LTO)
+# SandyPascal 1.1.1 Beta (Hotfix 3) — Zero-Stutter Audio Overhaul, Surgical Rust Recompilation (`larp-recomp` + Native AVX1/SSE4.2 SIMD) & 48 MiB/Frame Mip Upload Pacing
 
 Windows x64 portable update (`SandyPascal-v1.1.1-win64.zip`). No game files. Keeps **100% compatibility** with existing shader and DirectStorage caches (`0 bytes` changed in `larp-shader`).
 
-## What's new in v1.1.1 Hotfix 2 (Deep CPU Optimization)
+## What's new in v1.1.1 Hotfix 3
+
+- **Zero-Stutter Audio Overhaul (`placement.rs`, `audio.rs`):**
+  - **100% Exclusive Audio Mixer Core:** Removed XMA worker pinning from the dedicated physical audio core (`0xc000`), eliminating Windows `TIME_CRITICAL (15)` vs `HIGHEST (2)` preemption starvation on 50% of XMA voices (`xma_drained`) while leaving `0xc000` exclusively to the two real-time title audio mixer threads (`xma` + `dsp`).
+  - **Selective Mixer-Only MMCSS (`Pro Audio` + `AVRT_PRIORITY_CRITICAL`):** Inspired by Tequila's `tequila-sound/src/scheduling.rs`, enabled `AvSetMmThreadCharacteristicsW("Pro Audio")` + `AvSetMmThreadPriority(CRITICAL)` ONLY on the lightweight real-time title audio mixer threads (`LARP_AUDIO_MIXER_MMCSS=1` default ON, re-applying core affinity afterwards) — leaving host DSP/XMA workers free of Windows' `SystemResponsiveness` throttle.
+  - **Preemptible Sub-Millisecond XMA Pass-2 Rescue:** Tightened Pass-2 speculative decode-ahead budget from `3000 µs` to `750 µs` and added per-partition atomic `partition_urgent` preemption so newly-enabled or low-water voices break out of decode-ahead and enter Pass-1 rescue in `< 0.1 ms`.
+- **Surgical Rust Recompilation (`crates/larp-recomp`, adapted from `recompdev/tequila` & `larp-more-better`, GPL-3.0-or-later):**
+  - Replaces **58 hot pure-CPU title functions** (`sync`, `lookup`, `alloc`, `lod`, `spatial`, `core_rt`, `jobs`, `stream_gc`) with native compiled Rust (`LARP_RECOMP=1` active by default, `LARP_RECOMP=0` disables; D3D12/render hooks remain strictly opt-in via `LARP_RECOMP=2` to avoid `DXGI_ERROR_DEVICE_HUNG`).
+  - **Native Sandy Bridge AVX1 / SSE4.2 SIMD Fast Paths:** Added native 8-wide **AVX1** (`spatial_radius_cull_avx1` for `#18` hottest function `vic_SpatialRadiusCullAvx2`, plus AVX1 `clear_slots`) and native 128-bit **SSE4.2** (`lookup_shader_param_sse42`, `open_hash_probe_sse42`) alongside runtime AVX2/AVX-512 dispatch for modern CPUs — eliminating AOT emulation overhead on those hot kernels entirely.
+  - Installed after title hooks/TLS setup and before `prepare_cpu_compat()` (`sandy_prepare`), with all **78/78** prologues bit-for-bit verified against `game_scarlett_master.exe`.
+- **48 MiB/Frame Mip Upload Pacing (`mips.rs`, `texevents.rs`, `detile_gpu.rs`, ported from `recompdev/tequila` `a58164b5`, GPL-3.0-or-later):**
+  - Paces optional streamed mip-texture upgrades across frames with a `48 MiB/frame` upload budget (`LARP_MIPS_FRAME_BUDGET_MB=48`, `0` = off) using Union-Find whole-texture/handle grouping so fast-driving texture bursts no longer dump 150+ MiB of BC7 copies into a single graphics submission, while first-ever and loaded textures (`must = true`) always go immediately with zero pop-in stalls.
+
+## Included from v1.1.1 Hotfix 2 (Deep CPU Optimization)
 
 - **Sandy Bridge / Ivy Bridge AOT Compiler Overhaul (`isa_jit_patch.h`, `sandy_bridge.cpp`):**
   - **Exact Intra-Block Dead-YMM Register Analysis (`SANDY_DEAD_REG_OPT=1`):** Proves which `YMM0..15` registers are unconditionally overwritten before any read in the same basic block and uses them as zero-spill scratch registers — eliminating 32/64-byte stack frames (`lea rsp`, unaligned `vmovdqu` store/load + Sandy Bridge store-forwarding stalls) across `vfmadd231*`, aliased `132`/`213` FMA3, 256-bit AVX2 ops (`vpadd*`, `vpmul*`, `vpshuf*`, shifts, `vpmovmskb`), and coalesced `fma_run` blocks!

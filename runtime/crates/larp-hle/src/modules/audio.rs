@@ -611,6 +611,10 @@ struct Xma {
     /// Set by the mixer on enable or when a ring is writable/low so the decoder
     /// services urgent voices BEFORE speculative decode-ahead.
     urgent: Vec<AtomicBool>,
+    /// Per-worker urgent notification flag checked inside Pass-2 speculative
+    /// decode-ahead so newly-enabled or low-water voices preempt Pass 2 within
+    /// < 0.1 ms instead of waiting for the full slice budget.
+    partition_urgent: [AtomicBool; MAX_XMA_WORKERS],
     /// Updated under the corresponding voice lock. A stale set bit is
     /// harmless because the decoder rechecks the voice under that lock.
     active_mask: Vec<AtomicU64>,
@@ -621,6 +625,7 @@ impl Xma {
         array: 0,
         slots: Vec::new(),
         urgent: Vec::new(),
+        partition_urgent: [const { AtomicBool::new(false) }; MAX_XMA_WORKERS],
         active_mask: Vec::new(),
     };
 
@@ -631,8 +636,16 @@ impl Xma {
                 .map(|_| Slot { voice: Mutex::new(None), ring: Mutex::new(Taken::default()) })
                 .collect(),
             urgent: (0..count).map(|_| AtomicBool::new(false)).collect(),
+            partition_urgent: [const { AtomicBool::new(false) }; MAX_XMA_WORKERS],
             active_mask: (0..count.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         }
+    }
+
+    #[inline]
+    fn mark_urgent(&self, index: u32) {
+        self.urgent[index as usize].store(true, Ordering::Release);
+        let workers = DECODERS.get().map_or_else(xma_worker_count, Vec::len).max(1);
+        self.partition_urgent[(index as usize) % workers].store(true, Ordering::Release);
     }
 }
 
@@ -913,7 +926,7 @@ impl Xma {
             ring.partial_takes = 0;
         }
         *voice = Some(Voice::new(buffers, skip));
-        self.urgent[index as usize].store(true, Ordering::Release);
+        self.mark_urgent(index);
         self.active_mask[index as usize / 64].fetch_or(1 << (index % 64), Ordering::Release);
         drop(voice);
         #[cfg(feature = "diagnostics")]
@@ -1065,7 +1078,7 @@ impl Xma {
         let urgent = blocks > 0 && ring_sz > 0 && (writable || (left <= urgent_watermark(context, ring_sz) && left < ring_sz));
         drop(taken);
         if urgent {
-            self.urgent[index as usize].store(true, Ordering::Release);
+            self.mark_urgent(index);
             need_wake = true;
         }
         if need_wake {
@@ -1079,6 +1092,12 @@ impl Xma {
     fn pump_partition(&self, busy: &mut Vec<u32>, worker: usize, workers: usize) -> u32 {
         let start = Instant::now();
         busy.clear();
+        // Clear partition-level urgent latch BEFORE scanning active_mask/urgent
+        // so any urgent event arriving concurrently during Pass 1/Pass 2 re-sets
+        // the latch and preempts speculative decode-ahead immediately.
+        if worker < MAX_XMA_WORKERS {
+            self.partition_urgent[worker].store(false, Ordering::Release);
+        }
         // Filter ownership before walking bits. Keep the same ordering and the
         // same index % workers routing that unpark_decoder_slot uses.
         let workers = workers.max(1);
@@ -1146,12 +1165,21 @@ impl Xma {
             }
         }
         // Pass 2: normal round-robin across all active voices (urgent first),
-        // bounded in time so freshly-enabled or newly-urgent voices are rescanned
-        // quickly instead of waiting behind 64 speculative decode-ahead rounds.
+        // bounded to 750 us AND preemptible mid-round by `partition_urgent` so
+        // newly-enabled or low-water voices are rescued in < 0.1 ms instead of
+        // waiting behind 3 ms of speculative decode-ahead.
         let mut rounds = 0;
+        let mut preempted = false;
         while !busy.is_empty() && (tuning.lead_ms == 0 || rounds < 64) {
             rounds += 1;
             busy.retain(|&index| {
+                if preempted {
+                    return true;
+                }
+                if !first && worker < MAX_XMA_WORKERS && self.partition_urgent[worker].load(Ordering::Acquire) {
+                    preempted = true;
+                    return true;
+                }
                 let Some(context) = self.context(index) else {
                     return false;
                 };
@@ -1168,7 +1196,7 @@ impl Xma {
                 }
             });
             first = false;
-            if tuning.lead_ms != 0 && start.elapsed() >= Duration::from_micros(3000) {
+            if preempted || (tuning.lead_ms != 0 && start.elapsed() >= Duration::from_micros(750)) {
                 break;
             }
         }
@@ -1176,7 +1204,7 @@ impl Xma {
         if active != 0 {
             let us = took.as_micros().min(12_000) as u32;
             let prev = PASS_BUDGET_US.load(Ordering::Relaxed);
-            PASS_BUDGET_US.store(us.max(prev.saturating_sub(32)).max(4000), Ordering::Relaxed);
+            PASS_BUDGET_US.store(us.max(prev.saturating_sub(32)).max(1500), Ordering::Relaxed);
         }
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "XMA decoding: a slow pass");

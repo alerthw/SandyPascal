@@ -232,6 +232,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -705,39 +706,248 @@ unsafe impl Send for Op {}
 
 struct Operations {
     ops: Vec<Op>,
+    /// Indices into `ops` that MUST go in the very next drain (loaded handles
+    /// and first-ever handle textures already published into `texevents::entries`).
+    required: Vec<usize>,
+    /// Optional mip-upgrade ops held back by per-frame byte pacing, paired with
+    /// the number of frames each has waited.
+    held: Vec<(Op, u32)>,
     loaded: VecDeque<(u64, u64)>,
     queued: u64,
+    /// Frame-scoped upload byte accounting (ported from recompdev/tequila `a58164b5`,
+    /// GPL-3.0-or-later): prevents driving streaming bursts from dumping 150+ MiB
+    /// of BC7 copies into one graphics submission.
+    frame: u64,
+    since: Option<Instant>,
+    spent: u64,
 }
 
 impl Operations {
-    fn show(&mut self, handle: u64, hosted: Arc<Hosted>, loaded: bool) {
+    const fn new() -> Self {
+        Self {
+            ops: Vec::new(),
+            required: Vec::new(),
+            held: Vec::new(),
+            loaded: VecDeque::new(),
+            queued: 0,
+            frame: 0,
+            since: None,
+            spent: 0,
+        }
+    }
+
+    fn turn(&mut self, frame: u64, now: Instant) -> bool {
+        let same = self.frame == frame && self.since.is_some_and(|at| now.duration_since(at) < PACE_FRAME_MOST);
+        if !same {
+            (self.frame, self.since, self.spent) = (frame, Some(now), 0);
+        }
+        !same
+    }
+
+    fn show(&mut self, handle: u64, hosted: Arc<Hosted>, loaded: bool, exposed: bool) {
         if loaded {
             self.queued += 1;
             self.loaded.push_back((self.queued, handle));
         }
+        let idx = self.ops.len();
         self.ops.push(Op::Shows { handle, hosted });
+        if loaded || exposed {
+            self.required.push(idx);
+        }
     }
 }
 
-static OPS: Mutex<Operations> = Mutex::new(Operations {
-    ops: Vec::new(),
-    loaded: VecDeque::new(),
-    queued: 0,
-});
+static OPS: Mutex<Operations> = Mutex::new(Operations::new());
 
 static TAKEN: AtomicU64 = AtomicU64::new(0);
 static SENT: AtomicU64 = AtomicU64::new(0);
 static APPLIED: AtomicU64 = AtomicU64::new(0);
 
+/// Default per-frame upload byte budget for optional mip upgrades (48 MiB).
+/// Set `LARP_MIPS_FRAME_BUDGET_MB=0` to disable pacing.
+const PACE_BUDGET_MB: u64 = 48;
+/// Maximum frames an optional mip group waits before forcing progress (1 late group/frame).
+const PACE_MOST_FRAMES: u32 = 3;
+/// Longest duration a single frame counter stays pinned (loading screens).
+const PACE_FRAME_MOST: Duration = Duration::from_millis(250);
+
+fn pace_budget_mb(asked: Option<&str>) -> u64 {
+    asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(PACE_BUDGET_MB)
+}
+
+fn pace_budget() -> u64 {
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let asked = std::env::var("LARP_MIPS_FRAME_BUDGET_MB").ok();
+        let mb = pace_budget_mb(asked.as_deref());
+        tracing::info!(mb, "perf: mip handle uploads paced per frame (LARP_MIPS_FRAME_BUDGET_MB, 0: off)");
+        mb << 20
+    })
+}
+
+fn upload_bytes(op: &Op) -> u64 {
+    match op {
+        Op::Upload { buffer, .. } => {
+            // SAFETY: valid D3D12 upload buffer owned by this op.
+            unsafe { buffer.GetDesc() }.Width
+        }
+        Op::GpuUpload { prepared, .. } => prepared.output_bytes,
+        Op::Copy { .. } | Op::Shows { .. } => 0,
+    }
+}
+
+fn owns_gpu_scratch(op: &Op) -> bool {
+    matches!(op, Op::GpuUpload { .. })
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Paced {
+    textures: [usize; 2],
+    handle: u64,
+    bytes: u64,
+    must: bool,
+    late: bool,
+}
+
+impl Paced {
+    fn of(op: &Op, waited: u32, tight: bool) -> Self {
+        let key = |h: &Arc<Hosted>| Arc::as_ptr(h) as usize;
+        let must = |h: &Arc<Hosted>| h.ready();
+        let (textures, handle, must) = match op {
+            Op::Upload { into, .. } | Op::GpuUpload { into, .. } => ([key(into), 0], 0, must(into)),
+            Op::Copy { from, into, .. } => ([key(into), key(from)], 0, must(into)),
+            Op::Shows { handle, hosted } => ([key(hosted), 0], *handle, must(hosted)),
+        };
+        let mut p = Paced { textures, handle, bytes: upload_bytes(op), must, late: waited >= PACE_MOST_FRAMES };
+        // A held GpuUpload owns one of the small card's GPU scratch arenas.
+        p.must |= tight && owns_gpu_scratch(op);
+        p
+    }
+}
+
+fn pace(ops: &[Paced], budget: u64, spent: u64) -> Vec<bool> {
+    if budget == 0 || spent.saturating_add(ops.iter().map(|p| p.bytes).sum::<u64>()) <= budget {
+        return vec![true; ops.len()];
+    }
+    let mut parent: Vec<usize> = (0..ops.len()).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    fn join(parent: &mut [usize], a: usize, b: usize) {
+        let (ra, rb) = (root(parent, a), root(parent, b));
+        if ra != rb {
+            let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+            parent[hi] = lo;
+        }
+    }
+    let mut by_tex: HashMap<usize, usize> = HashMap::with_capacity(ops.len());
+    let mut by_handle: HashMap<u64, usize> = HashMap::new();
+    for (i, p) in ops.iter().enumerate() {
+        for &t in &p.textures {
+            if t != 0 {
+                if let Some(&prev) = by_tex.get(&t) {
+                    join(&mut parent, prev, i);
+                } else {
+                    by_tex.insert(t, i);
+                }
+            }
+        }
+        if p.handle != 0 {
+            if let Some(&prev) = by_handle.get(&p.handle) {
+                join(&mut parent, prev, i);
+            } else {
+                by_handle.insert(p.handle, i);
+            }
+        }
+    }
+    let roots: Vec<usize> = (0..ops.len()).map(|i| root(&mut parent, i)).collect();
+    let mut must = vec![false; ops.len()];
+    let mut late = vec![false; ops.len()];
+    let mut bytes = vec![0u64; ops.len()];
+    for (i, p) in ops.iter().enumerate() {
+        must[roots[i]] |= p.must;
+        late[roots[i]] |= p.late;
+        bytes[roots[i]] = bytes[roots[i]].saturating_add(p.bytes);
+    }
+    let mut go = vec![false; ops.len()];
+    let mut used: u64 = spent.saturating_add(
+        (0..ops.len()).filter(|&i| roots[i] == i && must[i]).map(|i| bytes[i]).sum::<u64>(),
+    );
+    let mut any = false;
+    for i in 0..ops.len() {
+        if roots[i] != i {
+            continue;
+        }
+        if must[i] || bytes[i] == 0 {
+            go[i] = true;
+        } else if used.saturating_add(bytes[i]) <= budget || (!any && (used == 0 || late[i])) {
+            go[i] = true;
+            used = used.saturating_add(bytes[i]);
+            any = true;
+        }
+    }
+    for i in 0..ops.len() {
+        go[i] = go[roots[i]];
+    }
+    go
+}
+
+fn drain_ops(queued: &mut Operations, budget: u64, frame: u64, at: Instant) -> Vec<Op> {
+    let fresh = std::mem::take(&mut queued.ops);
+    let turned = queued.turn(frame, at);
+    let bytes: u64 = if budget == 0 { 0 } else { fresh.iter().map(upload_bytes).sum() };
+    if queued.held.is_empty() && (budget == 0 || queued.spent.saturating_add(bytes) <= budget) {
+        queued.required.clear();
+        queued.spent = queued.spent.saturating_add(bytes);
+        return fresh;
+    }
+    let prior = queued.held.len();
+    let held = queued.held.drain(..).map(|(op, waited)| (op, waited.saturating_add(u32::from(turned))));
+    let ops: Vec<(Op, u32)> = held.chain(fresh.into_iter().map(|op| (op, 0))).collect();
+    let tight = ops.iter().any(|(op, _)| owns_gpu_scratch(op)) && crate::cardmem::tight_budget();
+    let mut paced: Vec<Paced> = ops
+        .iter()
+        .map(|(op, waited)| Paced::of(op, if turned { *waited } else { 0 }, tight))
+        .collect();
+    for idx in queued.required.drain(..) {
+        if let Some(p) = paced.get_mut(prior + idx) {
+            p.must = true;
+        }
+    }
+    let send = pace(&paced, budget, queued.spent);
+    let mut now = Vec::with_capacity(ops.len());
+    for ((op, waited), (go, p)) in ops.into_iter().zip(send.into_iter().zip(&paced)) {
+        if go {
+            queued.spent = queued.spent.saturating_add(p.bytes);
+            now.push(op);
+        } else {
+            queued.held.push((op, waited));
+        }
+    }
+    now
+}
+
 fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).ops.extend(ops);
 }
 
-/// What waits for the submission about to start, in order.
+/// What waits for the submission about to start, in order, paced per frame
+/// to `LARP_MIPS_FRAME_BUDGET_MB` (default 48 MiB) so streaming bursts never
+/// stall a single frame on the graphics queue.
 pub(crate) fn take() -> Vec<Op> {
+    let budget = pace_budget();
     let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    if q.ops.is_empty() && q.held.is_empty() {
+        return Vec::new();
+    }
+    // Every `loaded` op is marked `must = true` in `q.required`, so all
+    // queued loaded exchanges are guaranteed to leave in `now`.
     TAKEN.store(q.queued, Relaxed);
-    std::mem::take(&mut q.ops)
+    drain_ops(&mut q, budget, crate::frame::current(), Instant::now())
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1939,9 +2149,9 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     let loaded = r.loaded.is_some();
-    crate::texevents::handle_shows(handle, r.key, first, shape, hosted.clone(), loaded);
+    let exposed = crate::texevents::handle_shows(handle, r.key, first, shape, hosted.clone(), loaded);
     queued.ops.append(&mut ops);
-    queued.show(handle, hosted, loaded);
+    queued.show(handle, hosted, loaded, exposed);
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -2770,11 +2980,11 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             } else {
                 // The entry and the inline detile's ops publish together.
                 let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-                crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone(), true);
+                let exposed = crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone(), true);
                 if let Some(up) = upload {
                     queued.ops.push(up);
                 }
-                queued.show(handle, hosted, true);
+                queued.show(handle, hosted, true, exposed);
             }
         }
         handle
@@ -2895,7 +3105,7 @@ fn publish_loaded_detile(handle: u64, hosted: &Arc<Hosted>, upload: Option<Op>, 
             if let Some(up) = upload {
                 queued.ops.push(up);
             }
-            queued.show(handle, hosted.clone(), true);
+            queued.show(handle, hosted.clone(), true, true);
         }
     });
 }
@@ -4014,5 +4224,54 @@ mod read_pool_tests {
         assert_eq!(super::missing_in_range(&done, (15, 16), 6), 0);
         assert_eq!(super::level_mask((15, u32::MAX)), 1 << 15);
         assert_eq!(super::level_mask((16, u32::MAX)), 0);
+    }
+
+    #[test]
+    fn mip_upload_pacing_groups_whole_textures_and_caps_per_frame_bytes() {
+        const MB: u64 = 1 << 20;
+        let up = |t: usize, b: u64| super::Paced { textures: [t, 0], bytes: b, ..super::Paced::default() };
+        let show = |h: u64, t: usize| super::Paced { textures: [t, 0], handle: h, ..super::Paced::default() };
+        let must = |mut p: super::Paced| {
+            p.must = true;
+            p
+        };
+        let late = |t: usize, b: u64| super::Paced { late: true, ..up(t, b) };
+
+        // Kill-switch (budget = 0) sends everything immediately.
+        assert_eq!(super::pace(&[up(1, 100 * MB), up(2, 100 * MB)], 0, 0), [true, true]);
+
+        // 20 × 16 MiB upgrades pace cleanly at 48 MiB/frame across multi-drain frames.
+        let mut waiting: Vec<usize> = (1..=20).collect();
+        let mut frames = Vec::new();
+        while !waiting.is_empty() {
+            let mut spent = 0;
+            for _ in 0..4 {
+                let ops: Vec<super::Paced> =
+                    waiting.iter().flat_map(|&t| [up(t, 16 * MB), show(t as u64, t)]).collect();
+                let go = super::pace(&ops, super::PACE_BUDGET_MB * MB, spent);
+                spent += ops.iter().zip(&go).filter(|(_, g)| **g).map(|(p, _)| p.bytes).sum::<u64>();
+                waiting = waiting.iter().zip(go.chunks(2)).filter(|(_, g)| !g[0]).map(|(&t, _)| t).collect();
+            }
+            frames.push(spent / MB);
+        }
+        assert_eq!(frames, [48, 48, 48, 48, 48, 48, 32]);
+
+        // `must` on Shows pulls its paired Upload along even past budget.
+        let ops = [up(1, 20 * MB), up(2, 20 * MB), must(show(10, 1))];
+        assert_eq!(super::pace(&ops, 24 * MB, 0), [true, false, true]);
+
+        // A spent frame sends only `must` and at most one `late` group.
+        assert_eq!(super::pace(&[up(1, 16 * MB), late(2, 16 * MB), late(3, 16 * MB)], 48 * MB, 48 * MB), [false, true, false]);
+
+        // Frame counter turn and 250 ms load-screen turn reset spent budget.
+        let mut q = super::Operations::new();
+        let t0 = std::time::Instant::now();
+        assert!(q.turn(1, t0));
+        q.spent = 10 * MB;
+        assert!(!q.turn(1, t0 + std::time::Duration::from_millis(100)));
+        assert_eq!(q.spent, 10 * MB);
+        assert!(q.turn(2, t0 + std::time::Duration::from_millis(101)));
+        assert_eq!(q.spent, 0);
+        assert!(q.turn(2, t0 + std::time::Duration::from_millis(400)));
     }
 }

@@ -615,7 +615,7 @@ fn mark_audio_mixer_thread_slow(source: &'static str) {
     AUDIO_MIXER_THREAD.set(true);
     AUDIO_MIXER_PINNED.set(true);
     let eco_qos_disabled = disable_thread_power_throttling(thread);
-    if audio_mmcss() {
+    if audio_mixer_mmcss() || audio_mmcss() {
         ensure_title_audio(priority, register_pro_audio);
     }
     let mmcss = TITLE_AUDIO.with(|slot| {
@@ -685,14 +685,18 @@ impl Drop for ProAudio {
 fn register_pro_audio() -> Option<ProAudio> {
     type Set = unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
     type Revert = unsafe extern "system" fn(*mut c_void) -> i32;
-    // Resolve both exports before acquiring anything. The host caches the DLL.
-    static AVRT: OnceLock<Option<(Set, Revert)>> = OnceLock::new();
-    let &(set, revert) = AVRT.get_or_init(|| {
+    type SetPrio = unsafe extern "system" fn(*mut c_void, i32) -> i32;
+    const AVRT_PRIORITY_CRITICAL: i32 = 2;
+    // Resolve exports before acquiring anything. The host caches the DLL.
+    static AVRT: OnceLock<Option<(Set, Revert, Option<SetPrio>)>> = OnceLock::new();
+    let &(set, revert, set_prio) = AVRT.get_or_init(|| {
         let set = crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW")?;
         let revert = crate::host::function("avrt.dll", "AvRevertMmThreadCharacteristics")?;
+        let set_prio = crate::host::function("avrt.dll", "AvSetMmThreadPriority")
+            .map(|f| unsafe { std::mem::transmute::<usize, SetPrio>(f) });
         // SAFETY: these are the documented signatures of the System32 exports.
         Some(unsafe {
-            (std::mem::transmute::<usize, Set>(set), std::mem::transmute::<usize, Revert>(revert))
+            (std::mem::transmute::<usize, Set>(set), std::mem::transmute::<usize, Revert>(revert), set_prio)
         })
     }).as_ref()?;
     let mut index = 0;
@@ -701,6 +705,10 @@ fn register_pro_audio() -> Option<ProAudio> {
     if handle.is_null() {
         None
     } else {
+        if let Some(set_prio) = set_prio {
+            // SAFETY: valid MMCSS task handle; matches tequila-sound/src/scheduling.rs.
+            let _ = unsafe { set_prio(handle, AVRT_PRIORITY_CRITICAL) };
+        }
         Some(ProAudio { handle, revert })
     }
 }
@@ -710,13 +718,26 @@ fn register_pro_audio() -> Option<ProAudio> {
     None
 }
 
-// Opt-in (`LARP_AUDIO_MMCSS=1`, default OFF): Windows MMCSS "Pro Audio" has a
-// SystemResponsiveness throttle that demotes busy threads to Priority 1 for
-// 20-60 ms (seen in logs as 49-63 ms DSP queue_us spikes). Keep default OFF so
-// raw TIME_CRITICAL + EcoQoS-off delivers deterministic <50 us scheduling.
+// Opt-in (`LARP_AUDIO_MMCSS=1`, default OFF) for host DSP/XMA/APU workers:
+// registering every busy worker with MMCSS triggers Windows' SystemResponsiveness
+// throttle (20-60 ms demotion to Priority 1).
 pub(crate) fn audio_mmcss() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| priority_opt_in(std::env::var("LARP_AUDIO_MMCSS").ok().as_deref()))
+}
+
+// Default ON (`LARP_AUDIO_MIXER_MMCSS=0` disables): selective MMCSS "Pro Audio"
+// + AVRT_PRIORITY_CRITICAL ONLY on the real-time title audio mixer threads
+// (matching Tequila's tequila-sound/src/scheduling.rs model). Because only the
+// lightweight mixer threads register, Windows guarantees hard real-time
+// preemption without triggering SystemResponsiveness worker throttling.
+pub(crate) fn audio_mixer_mmcss() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_AUDIO_MIXER_MMCSS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
 }
 
 /// Keep the returned guard for the whole worker loop. XMA can opt out of
@@ -728,26 +749,14 @@ pub(crate) fn audio_thread(priority: Option<i32>, role: &'static str, mmcss: boo
     let policy = AudioCores::get();
     // Lightweight `DSP` (~2-4% CPU, 24 us/job) runs UNPINNED at TIME_CRITICAL so
     // Windows schedules it immediately on any free core without fighting the two
-    // title audio mixer threads pinned on `0xc000` or getting trapped behind busy
-    // render/thin threads on `0x3fff`.
-    // For `XMA` decoders (priority=2 < audEngine/DSP priority=15): when a dedicated
-    // 2-thread physical audio core is reserved, place half of the XMA workers on
-    // `audio_mask` (so heavy render threads on `worker_mask` can never starve XMA
-    // decoding while real-time TIME_CRITICAL audio always preempts XMA cleanly).
-    let xma_on_audio_core = role == "XMA" && {
-        static XMA_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        (XMA_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 1) == 0
-    };
+    // title audio mixer threads pinned on `audio_mask` (`0xc000`).
+    // All `XMA` decoders (`priority=HIGHEST=2`) run on `bind_audio` (`worker_mask`
+    // excluding the dedicated audio core) instead of sharing `audio_mask` with
+    // `TIME_CRITICAL` (priority=15) mixer threads — eliminating priority-15
+    // preemption starvation that previously caused `xma_drained` bursts.
     let apply_affinity = || -> Option<usize> {
         if role == "DSP" {
             return None;
-        }
-        if xma_on_audio_core {
-            if let Some(audio_mask) = dedicated_audio_core_mask() {
-                if unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(thread, audio_mask) } != 0 {
-                    return Some(audio_mask);
-                }
-            }
         }
         bind_audio(thread, policy)
     };

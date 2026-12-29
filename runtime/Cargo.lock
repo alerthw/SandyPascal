@@ -230,6 +230,7 @@ dependencies = [
  "larp-hle",
  "larp-loader",
  "larp-pe",
+ "larp-recomp",
  "larp-shader",
  "larp-tracy",
  "larp-ultrawide",
@@ -356,6 +357,15 @@ dependencies = [
  "larp-core",
  "larp-tracy",
  "tracing",
+]
+
+[[package]]
+name = "larp-recomp"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "tracing",
+ "windows-sys",
 ]
 
 [[package]]
