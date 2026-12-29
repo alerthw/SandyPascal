@@ -1997,12 +1997,16 @@ const THROTTLED_WORKERS: usize = 3;
 
 /// Minimum worker index paused at the given `(commit, phys)` headroom.
 /// Returns `usize::MAX` when headroom is healthy, `THROTTLED_WORKERS` (3) when
-/// under 2 GiB (with healthy commit), `2` when commit is under 2 GiB, and `1`
-/// when physical RAM drops below 768 MiB or commit drops below 1 GiB.
+/// physical RAM is under 2 GiB (with healthy commit), `2` when commit is under
+/// 2 GiB or physical RAM is critically low while commit still has >= 4 GiB
+/// headroom (prevents 500+ ms single-worker PSO stalls on 16 GB PCs during
+/// transient Standby cache dips), and `1` only when commit is critically low
+/// (< 1 GiB) or both physical RAM (< 256 MiB) and commit (< 4 GiB) are tight.
 fn headroom_worker_limit(commit: u64, phys: u64) -> usize {
-    if phys < CRITICAL_PHYS_BYTES || commit < CRITICAL_COMMIT_BYTES {
+    const SAFE_COMMIT_BYTES: u64 = 4 << 30;
+    if commit < CRITICAL_COMMIT_BYTES || (phys < CRITICAL_PHYS_BYTES && commit < SAFE_COMMIT_BYTES) {
         1
-    } else if commit < COMMIT_LOW_BYTES {
+    } else if commit < COMMIT_LOW_BYTES || phys < CRITICAL_PHYS_BYTES {
         2
     } else if phys < COMMIT_LOW_BYTES {
         THROTTLED_WORKERS
@@ -2548,7 +2552,8 @@ mod tests {
         assert_eq!(headroom_worker_limit(4 * GIB, 4 * GIB), usize::MAX);
         assert_eq!(headroom_worker_limit(COMMIT_LOW_BYTES - 1, 4 * GIB), 2);
         assert_eq!(headroom_worker_limit(4 * GIB, COMMIT_LOW_BYTES - 1), THROTTLED_WORKERS);
-        assert_eq!(headroom_worker_limit(4 * GIB, CRITICAL_PHYS_BYTES - 1), 1);
+        assert_eq!(headroom_worker_limit(4 * GIB, CRITICAL_PHYS_BYTES - 1), 2);
+        assert_eq!(headroom_worker_limit(3 * GIB, CRITICAL_PHYS_BYTES - 1), 1);
         assert_eq!(headroom_worker_limit(CRITICAL_COMMIT_BYTES - 1, 4 * GIB), 1);
         assert_eq!(headroom_worker_limit(0, 0), 1);
     }

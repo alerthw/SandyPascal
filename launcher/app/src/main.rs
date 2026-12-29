@@ -52,12 +52,14 @@ struct EngineConfig {
     smart_barriers: bool,
     pingpong_scratch: bool,
     audio_lock: bool,
+    wasapi_device_ms: u32,
     audio_buffer_ms: u32,
     xma_hold_ms: u32,
     dsp_mode: String,
     title_priority_max: i32,
     disable_ecoqos: bool,
     skip_shadow_mesh: String,
+    pipeline_precompile: String,
     mouse_smooth_ms: u32,
     prompts: String,
     rain_fix: bool,
@@ -78,12 +80,14 @@ impl Default for EngineConfig {
             smart_barriers: true,
             pingpong_scratch: true,
             audio_lock: true,
+            wasapi_device_ms: 80,
             audio_buffer_ms: 600,
             xma_hold_ms: 750,
             dsp_mode: "async".to_owned(),
             title_priority_max: 0,
             disable_ecoqos: true,
             skip_shadow_mesh: "off".to_owned(),
+            pipeline_precompile: "auto".to_owned(),
             mouse_smooth_ms: 12,
             prompts: "keys".to_owned(),
             rain_fix: true,
@@ -272,6 +276,7 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
         .env("LARP_SMART_BARRIERS", b(eng.smart_barriers))
         .env("LARP_PINGPONG_SCRATCH", b(eng.pingpong_scratch))
         .env("LARP_AUDIO_LOCK", b(eng.audio_lock))
+        .env("LARP_AUDIO_DEVICE_MS", eng.wasapi_device_ms.min(200).to_string())
         .env("LARP_AUDIO_PRIORITY", "1")
         .env("LARP_AUDIO_BUFFER_MS", eng.audio_buffer_ms.to_string())
         .env("LARP_XMA_HOLD_MS", eng.xma_hold_ms.to_string())
@@ -305,6 +310,17 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
         .env("LARP_HEAP_GAP", "4096")
         .env("LARP_ENTRY_BUSY_DIRECT", "1");
     portable::configure(&mut cmd,paths,&plan)?;
+    match eng.pipeline_precompile.trim().to_ascii_lowercase().as_str() {
+        "full" => {
+            cmd.env("LARP_LAZY_PIPELINES", "0")
+                .env("LARP_PRELOAD_NO_DEPTH", "auto");
+        }
+        "lazy" => {
+            cmd.env("LARP_LAZY_PIPELINES", "1")
+                .env("LARP_PRELOAD_NO_DEPTH", "drawn");
+        }
+        _ => {}
+    }
     let child=cmd.spawn().map_err(|e| format!("Ошибка запуска vodka.exe: {e}"))?;
     fs::write(paths.local_root.join("session.json"),child.id().to_string()).map_err(|e|e.to_string())?;
     Ok(json!({ "launched": true, "close_on_launch": eng.close_on_launch }))
@@ -375,7 +391,7 @@ fn handle_api(
             use windows_sys::Win32::UI::Controls::Dialogs::*;
             use std::os::windows::ffi::OsStringExt;
             let mut buf=vec![0u16;32768];
-            let filter:Vec<u16>="GTA VI\0game_scarlett_master.exe\0\0".encode_utf16().collect();
+            let filter:Vec<u16>="Title Executable\0game_scarlett_master.exe\0\0".encode_utf16().collect();
             let mut dlg=OPENFILENAMEW::default();
             dlg.lStructSize=std::mem::size_of::<OPENFILENAMEW>() as u32;
             dlg.hwndOwner=window.hwnd() as _;
@@ -573,7 +589,7 @@ fn main() {
     let proxy = event_loop.create_proxy();
 
     let window = WindowBuilder::new()
-        .with_title("GTA 6 · SandyPascal")
+        .with_title("SandyPascal Studio")
         .with_inner_size({let screen=event_loop.primary_monitor();let k=screen.map_or(0.70,|m|{let d=m.size().to_logical::<f64>(m.scale_factor());(d.width*0.90/1563.0).min(d.height*0.83/1006.0).clamp(0.42,0.70)});LogicalSize::new(1563.0*k,1006.0*k)})
         .with_min_inner_size(LogicalSize::new(650.0, 418.0))
         .with_visible(false)

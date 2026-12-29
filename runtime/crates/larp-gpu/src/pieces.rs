@@ -248,8 +248,8 @@ struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
-    /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    /// A large buffer's free units: first unit → units, apart, with upper-bound cache.
+    free: Option<FreeUnits>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -343,7 +343,7 @@ impl State {
             match rest {
                 Rest::Units(slot, first, n, span) => {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     drop(span);
                 }
@@ -435,7 +435,7 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let free = large.then(FreeUnits::new);
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -460,7 +460,7 @@ impl State {
         let mut found = None;
         for (&slot, b) in &mut self.buffers {
             let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
+            if let Some(first) = free.take(n) {
                 found = Some((slot, first));
                 break;
             }
@@ -470,7 +470,7 @@ impl State {
             None => {
                 let slot = self.new_buffer(1, LARGE, true)?;
                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, take_units(free, n)?)
+                (slot, free.take(n)?)
             }
         };
         let offset = u64::from(first) * UNIT;
@@ -480,7 +480,7 @@ impl State {
                 Some(span) => Some(span),
                 None => {
                     if let Some(free) = b.free.as_mut() {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     add(NO_BUFFER, 1);
                     return None;
@@ -603,30 +603,74 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
-/// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
-    if len > n {
-        free.insert(first + n, len - n);
-    }
-    Some(first)
+/// Tracks free unit runs with an upper bound on the longest remaining run
+/// so fragmented buffers are skipped in O(1) (adapted from `recompdev/tequila` `e90cf957`).
+struct FreeUnits {
+    runs: BTreeMap<u32, u32>,
+    upper: u32,
 }
 
-/// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
-        && a + len == first
-    {
-        free.remove(&a);
-        first = a;
-        n += len;
+impl FreeUnits {
+    fn new() -> Self {
+        Self {
+            runs: BTreeMap::from([(0, UNITS)]),
+            upper: UNITS,
+        }
     }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
-        n += len;
+
+    fn take(&mut self, n: u32) -> Option<u32> {
+        if n > self.upper {
+            return None;
+        }
+        let mut longest = 0;
+        for (&first, &len) in &self.runs {
+            if len >= n {
+                self.runs.remove(&first);
+                if len > n {
+                    self.runs.insert(first + n, len - n);
+                }
+                if self.runs.is_empty() {
+                    self.upper = 0;
+                }
+                return Some(first);
+            }
+            longest = longest.max(len);
+        }
+        self.upper = longest;
+        None
     }
-    free.insert(first, n);
+
+    fn give(&mut self, mut first: u32, mut n: u32) {
+        if let Some((&a, &len)) = self.runs.range(..first).next_back()
+            && a + len == first
+        {
+            self.runs.remove(&a);
+            first = a;
+            n += len;
+        }
+        if let Some(len) = self.runs.remove(&(first + n)) {
+            n += len;
+        }
+        self.upper = self.upper.max(n);
+        self.runs.insert(first, n);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fragmented_units_keep_first_fit_after_misses_and_joins() {
+    let mut free = FreeUnits::new();
+    assert_eq!(free.take(UNITS), Some(0));
+    free.give(9, 3);
+    free.give(1, 2);
+    free.give(5, 2);
+    assert_eq!(free.take(3), Some(9));
+    assert_eq!(free.take(3), None);
+    assert_eq!(free.upper, 2);
+    free.give(3, 2);
+    assert_eq!(free.take(5), Some(1));
+    assert_eq!(free.take(1), Some(6));
+    assert_eq!(free.take(1), None);
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();

@@ -901,6 +901,50 @@ impl Rotations {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn butterfly_block_avx1(
+    are: &mut [f64],
+    aim: &mut [f64],
+    bre: &mut [f64],
+    bim: &mut [f64],
+    wr: &[f64],
+    wi: &[f64],
+    len: usize,
+) {
+    use core::arch::x86_64::*;
+    let mut k = 0usize;
+    while k + 4 <= len {
+        // SAFETY: `k + 4 <= len` and all six slices were truncated to `len`.
+        unsafe {
+            let ar = _mm256_loadu_pd(are.as_ptr().add(k));
+            let ai = _mm256_loadu_pd(aim.as_ptr().add(k));
+            let br = _mm256_loadu_pd(bre.as_ptr().add(k));
+            let bi = _mm256_loadu_pd(bim.as_ptr().add(k));
+            let cr = _mm256_loadu_pd(wr.as_ptr().add(k));
+            let ci = _mm256_loadu_pd(wi.as_ptr().add(k));
+            let tr = _mm256_sub_pd(_mm256_mul_pd(br, cr), _mm256_mul_pd(bi, ci));
+            let ti = _mm256_add_pd(_mm256_mul_pd(br, ci), _mm256_mul_pd(bi, cr));
+            _mm256_storeu_pd(bre.as_mut_ptr().add(k), _mm256_sub_pd(ar, tr));
+            _mm256_storeu_pd(bim.as_mut_ptr().add(k), _mm256_sub_pd(ai, ti));
+            _mm256_storeu_pd(are.as_mut_ptr().add(k), _mm256_add_pd(ar, tr));
+            _mm256_storeu_pd(aim.as_mut_ptr().add(k), _mm256_add_pd(ai, ti));
+        }
+        k += 4;
+    }
+    while k < len {
+        let (ar, ai) = (are[k], aim[k]);
+        let (br, bi) = (bre[k], bim[k]);
+        let (cr, ci) = (wr[k], wi[k]);
+        let (tr, ti) = (br * cr - bi * ci, br * ci + bi * cr);
+        bre[k] = ar - tr;
+        bim[k] = ai - ti;
+        are[k] = ar + tr;
+        aim[k] = ai + ti;
+        k += 1;
+    }
+}
+
 /// One block of butterflies: `a + w·b` into `a`, `a − w·b` into `b`.
 #[inline(always)]
 fn butterfly_block(
@@ -924,6 +968,12 @@ fn butterfly_block(
     let bim = &mut bim[..len];
     let wr = &wr[..len];
     let wi = &wi[..len];
+    #[cfg(target_arch = "x86_64")]
+    if len >= 4 && std::arch::is_x86_feature_detected!("avx") {
+        // SAFETY: AVX1 feature checked above; all six slices have length `len`.
+        unsafe { butterfly_block_avx1(are, aim, bre, bim, wr, wi, len) };
+        return;
+    }
     for k in 0..len {
         let (ar, ai) = (are[k], aim[k]);
         let (br, bi) = (bre[k], bim[k]);

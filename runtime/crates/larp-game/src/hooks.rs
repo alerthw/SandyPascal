@@ -2069,6 +2069,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             story_cond_slots: 0x9DF_7A28,
             story_cond_table_ptr: 0x9DF_7A30,
             script_mutex: 0xAAD_44E0,
+            weather_mutex: 0xAB4_5E60,
             atmos_preset_mgr_ptr: 0x856_E340,
             on_mission_flag: 0x9E4_0E38,
             clock_paused_flag: 0x7F0_28B3,
@@ -2096,6 +2097,11 @@ const HOOKS: &[Hooks] = &[Hooks {
             weather_set_count: 0xAB4_6540,
             active_cycle_idx: 0xAB4_6548,
             active_season_idx: 0xAB4_654C,
+            type_count: 0xAB4_5E80,
+            types_ptr: 0xAB4_5EB8,
+            prev_type_idx: 0xAB4_6190,
+            next_type_idx: 0xAB4_6194,
+            type_interp: 0xAB4_6198,
         },
         // Opaque progression condition hashes -> minimum (cycle_idx, season_idx), checked highest first.
         story_stages: [
@@ -2217,7 +2223,11 @@ pub struct WeatherCalls {
 pub struct WeatherGlobals {
     pub story_cond_slots: usize,
     pub story_cond_table_ptr: usize,
+    /// The title's script mutex.
     pub script_mutex: usize,
+    /// The weather engine's own mutex, held by the title whenever it mutates the
+    /// weather globals (upstream larp-more-better v0.7.0, GPL-3.0-or-later).
+    pub weather_mutex: usize,
     pub atmos_preset_mgr_ptr: usize,
     pub on_mission_flag: usize,
     pub clock_paused_flag: usize,
@@ -2245,6 +2255,13 @@ pub struct WeatherGlobals {
     pub weather_set_count: usize,
     pub active_cycle_idx: usize,
     pub active_season_idx: usize,
+    /// The weather types' records: a u32 count and the table (layout in `apps/larp` `rain.rs`).
+    pub type_count: usize,
+    pub types_ptr: usize,
+    /// The weather on screen: a type, the type it turns to (-1: none) and how far (f32, 0 to 1).
+    pub prev_type_idx: usize,
+    pub next_type_idx: usize,
+    pub type_interp: usize,
 }
 
 /// The darker vignette when aiming or moving fast (the `aim_vignette` option, `apps/larp`
@@ -2344,6 +2361,15 @@ mod tests {
         rvas.dedup();
         assert_eq!(rvas.len(), named, "two hook sites share one offset");
         assert_eq!(named, 11, "the table names eleven sites");
+    }
+
+    #[test]
+    fn weather_mutex_is_distinct_from_script_mutex() {
+        let w = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.weather)
+            .expect("the build's weather entry");
+        assert_eq!(w.globals.script_mutex, 0xAAD_44E0);
+        assert_eq!(w.globals.weather_mutex, 0xAB4_5E60);
     }
 
     /// Each aim vignette guard ends in the short `jne` that becomes a `jmp`.

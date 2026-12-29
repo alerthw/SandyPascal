@@ -20,9 +20,9 @@ fn main() {
         println!("cargo:rustc-link-lib=advapi32");
         let mut res = winresource::WindowsResource::new();
         res.set_icon("../assets/icon.ico");
-        res.set("ProductName", "GTA 6 - SandyPascal");
-        res.set("FileDescription", "GTA 6 - SandyPascal Launcher");
-        res.set("LegalCopyright", "SandyPascal");
+        res.set("ProductName", "SandyPascal Studio");
+        res.set("FileDescription", "SandyPascal Compatibility Runtime Launcher");
+        res.set("LegalCopyright", "SandyPascal (GPL-3.0-or-later)");
         let _ = res.compile();
     }
 }

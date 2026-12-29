@@ -9,12 +9,12 @@
   via streaming Windows Schannel curl.exe --http1.1 with starter-asset cleanup.
 #>
 param(
-    [string]$Version = "1.1.1",
+    [string]$Version = "1.1.2",
     [string]$Tag = "v$Version",
-    [string]$Dependencies = "d:\Games\GTA.6.Recomp-InsaneRamZes\.vodka-sandypascal\dist\v0.5.5-sandypascal",
-    [string]$ViceHookDll = "d:\Games\GTA.6.Recomp-InsaneRamZes\SandyPascal-Studio\runtime\mods\ViceHook.dll",
-    [string]$FixNvScript = "d:\Games\GTA.6.Recomp-InsaneRamZes\SandyPascal-Studio\Fix-Nvidia-Shader-Heap-Admin.cmd",
-    [string]$OutDir = "d:\Games\GTA.6.Recomp-InsaneRamZes",
+    [string]$Dependencies = "",
+    [string]$ViceHookDll = "",
+    [string]$FixNvScript = "",
+    [string]$OutDir = "",
     [string]$ReleaseTitle = "",
     [string]$NotesFile = "",
     [string]$Repo = "alerthw/SandyPascal",
@@ -25,6 +25,19 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $root = $PSScriptRoot
+$parent = Split-Path -Parent $root
+if ([string]::IsNullOrWhiteSpace($Dependencies)) {
+    $Dependencies = if ($env:SP_DEPENDENCIES_DIR) { $env:SP_DEPENDENCIES_DIR } else { Join-Path $parent '.vodka-sandypascal\dist\v0.5.5-sandypascal' }
+}
+if ([string]::IsNullOrWhiteSpace($ViceHookDll)) {
+    $ViceHookDll = if ($env:SP_VICEHOOK_DLL) { $env:SP_VICEHOOK_DLL } else { Join-Path $parent 'SandyPascal-Studio\runtime\mods\ViceHook.dll' }
+}
+if ([string]::IsNullOrWhiteSpace($FixNvScript)) {
+    $FixNvScript = if ($env:SP_FIXNV_SCRIPT) { $env:SP_FIXNV_SCRIPT } else { Join-Path $parent 'SandyPascal-Studio\Fix-Nvidia-Shader-Heap-Admin.cmd' }
+}
+if ([string]::IsNullOrWhiteSpace($OutDir)) {
+    $OutDir = if ($env:SP_OUT_DIR) { $env:SP_OUT_DIR } else { $parent }
+}
 $expectedViceHookSha = '4BFB5C67614BFE3FEC5E1B5DA1C352CFD3C5C7EDED48DD2E4204508F92C68402'
 
 $vodkaExe = Join-Path $root 'runtime\target\release\vodka.exe'

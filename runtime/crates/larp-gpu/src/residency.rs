@@ -44,6 +44,34 @@ static PAGING: Mutex<Paging> = Mutex::new(Paging {
 /// without the lock.
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
+/// Counted negative-membership filter for descriptor lookups (`settle`),
+/// adapted from `recompdev/tequila` (`e90cf957`, GPL-3.0-or-later).
+struct PendingKeys([AtomicU64; 256]);
+
+static PENDING_KEYS: PendingKeys = PendingKeys::new();
+
+impl PendingKeys {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; 256])
+    }
+
+    fn bucket(&self, key: usize) -> &AtomicU64 {
+        &self.0[(key.wrapping_mul(0x9e37_79b9) >> 24) & 255]
+    }
+
+    fn insert(&self, key: usize) {
+        self.bucket(key).fetch_add(1, Ordering::Release);
+    }
+
+    fn remove(&self, key: usize) {
+        self.bucket(key).fetch_sub(1, Ordering::Release);
+    }
+
+    fn may_contain(&self, key: usize) -> bool {
+        self.bucket(key).load(Ordering::Acquire) != 0
+    }
+}
+
 /// Textures made resident asynchronously, enqueues refused, CPU waits in
 /// [`settle`], queue waits put by [`gate`].
 static ASYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -188,6 +216,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
         return false;
     }
     f.value = value;
+    PENDING_KEYS.insert(resource.as_raw() as usize);
     p.pending.push(Pending {
         resource: resource.clone(),
         fence: f.fence,
@@ -207,6 +236,7 @@ fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
         // SAFETY: a plain query (`u64::MAX` once the device is removed).
         if unsafe { p.pending[i].fence.GetCompletedValue() } >= p.pending[i].value {
             let done = p.pending.swap_remove(i);
+            PENDING_KEYS.remove(done.resource.as_raw() as usize);
             retired.push(done.resource);
             p.free.push(PagingFence {
                 fence: done.fence,
@@ -272,8 +302,11 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut retired = Vec::new();
     let key = resource.as_raw() as usize;
+    if !PENDING_KEYS.may_contain(key) {
+        return;
+    }
+    let mut retired = Vec::new();
     let wait = {
         let mut p = paging();
         prune(&mut p, &mut retired);
@@ -308,4 +341,26 @@ fn wait_for(fence: &ID3D12Fence, value: u64) {
 /// enqueues refused, views that waited, queue waits.
 pub(crate) fn async_counts() -> [u64; 4] {
     ASYNC_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PendingKeys;
+
+    #[test]
+    fn colliding_pending_resources_remain_visible_until_both_retire() {
+        let keys = PendingKeys::new();
+        let a = 0x1000usize;
+        keys.insert(a);
+        let b = (2..=4096)
+            .map(|i| i * 4096)
+            .find(|&key| keys.may_contain(key))
+            .unwrap();
+        assert!(!keys.may_contain(a + 4096));
+        keys.insert(b);
+        keys.remove(a);
+        assert!(keys.may_contain(b));
+        keys.remove(b);
+        assert!(!keys.may_contain(a));
+    }
 }

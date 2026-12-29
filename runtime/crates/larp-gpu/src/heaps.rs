@@ -419,6 +419,11 @@ pub(crate) fn second() {
         return;
     }
     let now = crate::host::now_ms();
+    // Under low RAM with non-critical shared VRAM, offer empty upload heaps one
+    // by one to the background release thread and leave any excess in its slot
+    // for the next second so the frame thread never blocks tens of milliseconds
+    // inside the D3D12 driver (adapted from VODKA v0.9.1 / Tequila 2fa71e6d).
+    let defer = low && !pressure;
     let mut retired = Vec::new();
     {
         let mut pools = pools();
@@ -426,7 +431,11 @@ pub(crate) fn second() {
         let empty = pool.heaps.iter().flatten().filter(|h| h.empty()).count();
         for slot in &mut pool.heaps {
             if slot.as_ref().is_some_and(|h| h.empty() && trim_upload(empty, h.empty_since, now, pressure)) {
-                retired.extend(slot.take());
+                if defer {
+                    *slot = slot.take().and_then(|heap| defer_heap(Kind::Upload, heap));
+                } else if let Some(heap) = slot.take() {
+                    retired.push((Kind::Upload, heap));
+                }
                 if !pressure {
                     break;
                 }
@@ -434,31 +443,50 @@ pub(crate) fn second() {
         }
     }
     if !retired.is_empty() {
-        retire_uploads(retired);
+        retire_heaps_bg(retired);
+    }
+}
+
+fn heap_reaper() -> Option<&'static std::sync::mpsc::SyncSender<(Kind, Heap)>> {
+    use std::sync::{OnceLock, mpsc};
+    static REAPER: OnceLock<Option<mpsc::SyncSender<(Kind, Heap)>>> = OnceLock::new();
+    REAPER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<(Kind, Heap)>(8);
+            std::thread::Builder::new()
+                .name("larp-heap-release".into())
+                .spawn(move || {
+                    for (kind, heap) in rx {
+                        release(kind, Some(heap));
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+/// Non-blocking offer to the background heap release thread. Returns `Some(heap)`
+/// back to the caller if the queue is full so the frame thread never blocks on
+/// driver heap destruction under low RAM.
+fn defer_heap(kind: Kind, heap: Heap) -> Option<Heap> {
+    use std::sync::mpsc::TrySendError::{Disconnected, Full};
+    let Some(tx) = heap_reaper() else {
+        return Some(heap);
+    };
+    match tx.try_send((kind, heap)) {
+        Ok(()) => None,
+        Err(Full((_, back)) | Disconnected((_, back))) => Some(back),
     }
 }
 
 /// Releasing a 128 MiB heap may block in the driver. Keep the sweep off the
-/// presentation thread, with a bounded backlog and a synchronous fallback.
-fn retire_uploads(heaps: Vec<Heap>) {
-    use std::sync::{OnceLock, mpsc};
-    static REAPER: OnceLock<Option<mpsc::SyncSender<Vec<Heap>>>> = OnceLock::new();
-    let release_all = |batch: Vec<Heap>| {
-        for heap in batch {
-            release(Kind::Upload, Some(heap));
+/// presentation/submit thread with a bounded 8-heap backlog.
+fn retire_heaps_bg(heaps: Vec<(Kind, Heap)>) {
+    for (kind, heap) in heaps {
+        if let Some(back) = defer_heap(kind, heap) {
+            release(kind, Some(back));
         }
-    };
-    let worker = REAPER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel(1);
-        std::thread::Builder::new().name("larp-upload-release".into())
-            .spawn(move || rx.into_iter().for_each(release_all)).ok().map(|_| tx)
-    });
-    match worker {
-        Some(tx) => match tx.try_send(heaps) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(batch) | mpsc::TrySendError::Disconnected(batch)) => release_all(batch),
-        },
-        None => release_all(heaps),
     }
 }
 
@@ -625,13 +653,30 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
             return;
         }
         if pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty)) {
-            pool.heaps[heap].take()
+            if kind == Kind::Upload && low_ram() && !PRESSURE.load(Ordering::Relaxed) {
+                // Leave for the once-per-second background sweep (`defer_heap`) so
+                // `put_back` on the frame/submit thread never destroys a 128 MiB heap.
+                None
+            } else {
+                pool.heaps[heap].take()
+            }
         } else {
             None
         }
     };
-    // Dropped outside the lock: the host's release of the heap.
-    release(kind, released);
+    // Prefer the background reaper for PC-RAM heaps when shared VRAM is not short
+    // so `put_back` never stalls the frame thread inside the D3D12 driver.
+    if let Some(h) = released {
+        let bg = matches!(kind, Kind::Upload | Kind::ReadBack | Kind::Shared)
+            && !PRESSURE.load(Ordering::Relaxed);
+        if bg {
+            if let Some(back) = defer_heap(kind, h) {
+                release(kind, Some(back));
+            }
+        } else {
+            release(kind, Some(h));
+        }
+    }
 }
 
 fn release(kind: Kind, released: Option<Heap>) {

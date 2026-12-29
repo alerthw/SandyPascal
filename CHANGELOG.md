@@ -1,3 +1,26 @@
+# SandyPascal 1.1.2 Beta — Zero-CPU WASAPI Audio Floor, Off-Frame Heap Release, Batched Sparse Tiles, Visible Falling Rain & Smart Startup Precompilation
+
+Windows x64 portable update (`SandyPascal-v1.1.2-win64.zip`). Free and open-source (**GPL-3.0-or-later**, see [LICENSE](LICENSE) & [ATTRIBUTION.md](ATTRIBUTION.md)). No game files or copyrighted assets included. Keeps **100% compatibility** with existing shader and DirectStorage caches (`0 bytes` changed in `larp-shader`).
+
+## What's new in v1.1.2
+
+- **Zero-CPU WASAPI Audio Buffer Floor & Lock-Free XMA Audio (`audio/device.rs`, `audio.rs`, `xma.rs`, `xmem.rs`):**
+  - **Shared-Mode `IAudioClient::Initialize` Buffer Floor (`LARP_AUDIO_DEVICE_MS=80` default, `0..=200 ms`, configurable in Engine & Audio):** Raises short console-sized Windows WASAPI endpoint buffers to `80 ms` at **0% extra CPU cost** (with automatic fallback if a driver refuses), preventing hardware endpoint underruns/crackles during 65–100 ms frame hitches or Windows paging (adapted from `recompdev/tequila` `f80a5b42`, GPL-3.0-or-later).
+  - **Resident APU Audio Memory (`LARP_AUDIO_LOCK=1`, 256 MiB cap) + Lock-Free XMA Ring Cache:** Keeps active XMA input/output rings in the Windows working set (`VirtualLock`) so 16 GB RAM pressure never pages out audio buffers, adds an epoch-validated `Arc<Block>` ring pointer cache in `Taken::refill` (`xma_busy → 0`), switches single-bit context flags to single-op atomic `fetch_and`/`fetch_or`, adds word-wide `trailing_ones()` scanning in `xmem.rs`, and vectorizes XMA IMDCT late butterflies with **bit-exact native 4-wide AVX1 `f64`** SIMD.
+- **Eliminated 150–434 ms Low-RAM Freezes, 45 ms Tile Spikes & MVFG `LATE` Drops (`heaps.rs`, `sparse.rs`, `residency.rs`, `pieces.rs`, `pipeline/make.rs`, `dlssfg.rs`):**
+  - **Zero On-Frame Heap Destruction (`heaps.rs`, adapted from VODKA v0.9.1 / Tequila `2fa71e6d`):** Dedicated `larp-heap-release` background reaper (`sync_channel(8)`) with non-blocking `defer_heap` under low RAM so 128 MiB D3D12 upload/readback heaps are never synchronously destroyed on the frame/submit thread.
+  - **Batched Mixed `UpdateTileMappings` & Faster Idle Drain (`sparse.rs`, `residency.rs`, `pieces.rs`, adapted from Tequila `e90cf957` & `b590b182`):** Coalesces NULL unmaps with the resource's first backing heap in a single `UpdateTileMappings` call, moves dead-buffer expansion and telemetry off the registry lock, drains idle tiles faster (`1 s`) at pressure level 2, adds a 256-bucket lock-free `PendingKeys` negative-membership filter to `residency::settle()`, and adds O(1) `FreeUnits` upper-bound skipping in `pieces.rs`.
+  - **16 GB RAM PSO Worker Floor (`pipeline/make.rs`):** Keeps `>= 2` pipeline compile workers active whenever virtual commit headroom is `>= 4 GiB` even during transient Windows physical standby-cache dips (`avail_phys_mb < 256`), preventing 500+ ms single-worker `pso_wait_ms` stalls.
+  - **Smoother `MVFG` Frame-Generation Pacer (`dlssfg.rs`):** Paces against a `92%` interval budget with `4 ms` deadline headroom so early real frames (`-8%..-12%` jitter) no longer preempt `Kept` and trigger `LATE` catch-up drops.
+- **Visible Falling Rain & Dynamic Weather Overhaul (`rain.rs`, `weather.rs`, `hooks.rs`):**
+  - Ported Tequila / `larp-more-better` `rain.rs` (`PRECIPITATION_TAGS` intensity floor `0.2–1.0` in `RAIN_FX_OVERRIDE` so falling rain is clearly visible in the air instead of `5.5e-5` intensity) and `weather.rs` (`weather_mutex = 0xAB4_5E60`, stuck-weather watchdog, smooth 2-minute transitions, `LARP_WEATHER_FIX` default ON).
+- **Smart Startup Shader Precompilation (`portable.rs`, `main.rs`, `ui`):**
+  - Fixed unexpected mid-gameplay pipeline compilation on native hardware-mesh NVIDIA RTX GPUs with 16 GB RAM (e.g., Ivy Bridge + RTX 5050): Auto mode now keeps `LARP_LAZY_PIPELINES=0` (full startup precompilation into the driver cache) with lean `LARP_PRELOAD_NO_DEPTH=drawn` RAM usage on native RTX `>= 8 GB VRAM`, while keeping fast lazy startup on Pascal/AMD/Intel/Legacy/`<= 6 GB` GPUs.
+  - Added a **Startup Shader Precompilation** (`auto` / `full` / `lazy`) control in **Engine & Audio** so any user can opt into full startup precompilation or fast lazy startup.
+- **Full GPL-3.0 & Repository Hygiene:** Added root `LICENSE` (GNU GPL v3.0) and `ATTRIBUTION.md`, removed legacy screenshots and hardcoded local paths from packaging scripts, and aligned launcher metadata and documentation to neutral open-source compatibility framing.
+
+---
+
 # SandyPascal 1.1.1 Beta (Hotfix 3) — Zero-Stutter Audio Overhaul, Surgical Rust Recompilation (`larp-recomp` + Native AVX1/SSE4.2 SIMD) & 48 MiB/Frame Mip Upload Pacing
 
 Windows x64 portable update (`SandyPascal-v1.1.1-win64.zip`). No game files. Keeps **100% compatibility** with existing shader and DirectStorage caches (`0 bytes` changed in `larp-shader`).

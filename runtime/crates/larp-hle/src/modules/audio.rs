@@ -62,6 +62,7 @@ struct Block {
     size: usize,
     apu: u32,
     layout: Layout,
+    locked: bool,
     /// Pinned packet ranges. Also serializes short writes to this allocation
     /// with pin registration and with each other, even for aliased rings.
     inputs: Mutex<Vec<Range<usize>>>,
@@ -69,11 +70,18 @@ struct Block {
 
 impl Drop for Block {
     fn drop(&mut self) {
+        if self.locked {
+            unlock_audio_pages(self.host as *mut u8, self.size);
+        }
         // SAFETY: heap_alloc owns this allocation. Unmapping drops the heap's
         // Arc, but the storage survives until the last frame copy ends.
         unsafe { std::alloc::dealloc(self.host as *mut u8, self.layout) };
     }
 }
+
+/// Bumped whenever an APU heap block is freed or a new input range is pinned.
+/// Lets `Taken::refill` on `Writer::Mixer` bypass `HEAP.try_read()` safely.
+static HEAP_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 struct Input {
     block: Arc<Block>,
@@ -91,6 +99,7 @@ impl Input {
         let start = block.host + offset;
         let block = Arc::clone(block);
         let range = start..start + len;
+        HEAP_EPOCH.fetch_add(1, Ordering::AcqRel);
         lock(&block.inputs).push(range.clone());
         Some(Self { block, range })
     }
@@ -210,6 +219,86 @@ impl Heap {
     }
 }
 
+fn audio_lock_value(value: Option<&str>) -> bool {
+    match value.map(str::trim).filter(|s| !s.is_empty()) {
+        // Default ON in SandyPascal (capped at 256 MiB) so 16 GB RAM paging never
+        // swaps out active XMA input/output rings mid-gameplay. Set =0/off to disable.
+        None => true,
+        Some(v) => !(v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")),
+    }
+}
+
+fn audio_lock() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| audio_lock_value(std::env::var("LARP_AUDIO_LOCK").ok().as_deref()))
+}
+
+static AUDIO_LOCKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const AUDIO_LOCK_CAP: usize = 256 << 20;
+
+fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
+    if !audio_lock() || size == 0 || cfg!(test) {
+        return false;
+    }
+    let held = AUDIO_LOCKED.load(Ordering::Relaxed);
+    if held.saturating_add(size) > AUDIO_LOCK_CAP {
+        tracing::debug!(size, held, "audio heap block not locked: 256 MiB cap");
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::VirtualLock;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize,
+        };
+        // SAFETY: pseudo-handle for this process.
+        let process = unsafe { GetCurrentProcess() };
+        let (mut min, mut max) = (0usize, 0usize);
+        // SAFETY: current process working-set query/update.
+        let got = unsafe { GetProcessWorkingSetSize(process, &mut min, &mut max) } != 0;
+        if got {
+            let need = size.saturating_mul(2).max(64 << 20);
+            let min = min.saturating_add(need);
+            let max = max.max(min).saturating_add(need);
+            unsafe { SetProcessWorkingSetSize(process, min, max) };
+        }
+        // SAFETY: freshly allocated heap block of `size` bytes.
+        let ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
+        if ok {
+            AUDIO_LOCKED.fetch_add(size, Ordering::Relaxed);
+            if size >= 1 << 20 {
+                tracing::info!(
+                    mb = size >> 20,
+                    "audio heap kept in working set (LARP_AUDIO_LOCK)"
+                );
+            }
+        }
+        ok
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ptr;
+        false
+    }
+}
+
+fn unlock_audio_pages(ptr: *mut u8, size: usize) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::VirtualUnlock;
+        // SAFETY: block previously locked by `lock_audio_pages`.
+        unsafe { VirtualUnlock(ptr.cast(), size) };
+        AUDIO_LOCKED.fetch_sub(size, Ordering::Relaxed);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ptr, size);
+    }
+}
+
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
@@ -218,16 +307,18 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     // Large allocations must not block the mixer's mapping lookups.
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-    let mut heap = HEAP.write().unwrap_or_else(|e| e.into_inner());
     if ptr.is_null() {
-        heap.give_back(apu, apu + bytes);
+        HEAP.write().unwrap_or_else(|e| e.into_inner()).give_back(apu, apu + bytes);
         return None;
     }
+    let locked = lock_audio_pages(ptr, size);
+    let mut heap = HEAP.write().unwrap_or_else(|e| e.into_inner());
     let block = Arc::new(Block {
         host: ptr as usize,
         size,
         apu,
         layout,
+        locked,
         inputs: Mutex::new(Vec::new()),
     });
     heap.blocks.insert(block.host, block);
@@ -246,6 +337,7 @@ fn heap_free(ptr: *mut u8) {
     let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
         return;
     };
+    HEAP_EPOCH.fetch_add(1, Ordering::AcqRel);
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
     drop(heap);
@@ -579,6 +671,14 @@ struct Trace {
     stall_said: bool,
 }
 
+struct RingCache {
+    apu: u32,
+    len: usize,
+    epoch: u64,
+    block: Arc<Block>,
+    offset: usize,
+}
+
 /// What the title took from a context's ring since it was enabled, for
 /// the debug log: blocks (command 18), how often, and how often less than
 /// the whole ring.
@@ -587,6 +687,9 @@ struct Taken {
     /// Decoded PCM ready for the mixer to copy into the guest ring without
     /// ever taking `Slot::voice` (so decoder stalls cannot block the mixer).
     ready: VecDeque<i16>,
+    /// Epoch-validated host ring mapping so `Writer::Mixer` never drops a
+    /// refill when `ApuAlloc`/`ApuFree` briefly holds `HEAP.write()`.
+    ring_cache: Option<RingCache>,
     ended: bool,
     peak: i16,
     produced: usize,
@@ -873,6 +976,15 @@ impl Context {
         // cursor in the same word. Preserve fields changed since our load.
         // SAFETY: same aligned context word as in get.
         let cell = unsafe { AtomicU32::from_ptr(self.0.add(word)) };
+        // Single-bit flags (writable, input-valid) use one atomic op without CAS retries.
+        if bits == 1 {
+            if value & 1 == 0 {
+                cell.fetch_and(!mask, Ordering::AcqRel);
+            } else {
+                cell.fetch_or(mask, Ordering::AcqRel);
+            }
+            return;
+        }
         let _ = cell.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
             Some((old & !mask) | ((value << shift) & mask))
         });
@@ -1245,14 +1357,9 @@ impl Taken {
         }
         let total_samples = self.ready.len().min(count * SAMPLES_PER_BLOCK);
         let (s0, s1) = self.ready.as_slices();
-        let heap = match writer {
-            Writer::Mixer => match HEAP.try_read() {
-                Ok(heap) => heap,
-                Err(_) => return 0,
-            },
-            Writer::Decoder | Writer::Notification => HEAP.read().unwrap_or_else(|e| e.into_inner()),
-        };
-        let copied = heap.with_writable(context.get(7), size as usize * BLOCK_BYTES, writer, |ring| {
+        let ring_apu = context.get(7);
+        let ring_bytes = size as usize * BLOCK_BYTES;
+        let write_ring = |ring: *mut u8| {
             // SAFETY: mapping covers the entire ring; each block offset < size;
             // `s0`/`s1` are private slices disjoint from title ring memory.
             unsafe {
@@ -1293,10 +1400,60 @@ impl Taken {
                     }
                 }
             }
-        });
-        drop(heap);
-        if copied.is_none() {
-            return 0;
+        };
+        let epoch = HEAP_EPOCH.load(Ordering::Acquire);
+        let fast_hit = if let Some(cached) = self.ring_cache.as_ref()
+            && cached.apu == ring_apu
+            && cached.len == ring_bytes
+            && cached.epoch == epoch
+        {
+            // SAFETY: `cached.block` keeps host allocation alive; epoch check proves no
+            // `heap_free` or `Input::pin` occurred since overlap check succeeded.
+            write_ring((cached.block.host + cached.offset) as *mut u8);
+            true
+        } else {
+            false
+        };
+        if !fast_hit {
+            let heap = match writer {
+                Writer::Mixer => match HEAP.try_read() {
+                    Ok(heap) => heap,
+                    Err(_) => return 0,
+                },
+                Writer::Decoder | Writer::Notification => HEAP.read().unwrap_or_else(|e| e.into_inner()),
+            };
+            let lookup = heap.lookup(ring_apu, ring_bytes).map(|(b, off)| (Arc::clone(b), off));
+            let copied = if let Some((block, offset)) = lookup {
+                let start = block.host + offset;
+                let inputs = match writer {
+                    Writer::Mixer => block.inputs.try_lock().ok(),
+                    Writer::Decoder | Writer::Notification => Some(lock(&block.inputs)),
+                };
+                if let Some(inputs) = inputs
+                    && !inputs.iter().any(|r| r.start < start + ring_bytes && start < r.end)
+                {
+                    write_ring(start as *mut u8);
+                    let post_epoch = HEAP_EPOCH.load(Ordering::Acquire);
+                    if post_epoch == epoch {
+                        self.ring_cache = Some(RingCache {
+                            apu: ring_apu,
+                            len: ring_bytes,
+                            epoch: post_epoch,
+                            block: Arc::clone(&block),
+                            offset,
+                        });
+                    }
+                    Some(())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            drop(heap);
+            if copied.is_none() {
+                return 0;
+            }
         }
         if cfg!(any(test, feature = "diagnostics")) || tracing::enabled!(tracing::Level::DEBUG) {
             let a_end = total_samples.min(s0.len());
@@ -2038,7 +2195,13 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
     S_OK
 }
 
+#[cfg(windows)]
+#[path = "audio/device.rs"]
+mod device;
+
 pub(crate) fn module() -> HleModule {
+    #[cfg(windows)]
+    device::install();
     HleModule {
         name: "audio",
         dlls: &["acphal.dll"],
@@ -2470,5 +2633,53 @@ mod tests {
         }
         assert!(wrapped);
         heap_free(ptr);
+    }
+
+    #[test]
+    fn flag_updates_preserve_adjacent_fields_and_mask_the_value() {
+        let mut words = [0x5a5a_5a5a; 16];
+        let context = Context(words.as_mut_ptr());
+        for shift in [20, 21, 31] {
+            let original = context.get(0);
+            context.set_field(0, shift, 1, 3);
+            assert_eq!(context.get(0), original | (1 << shift));
+            context.set_field(0, shift, 1, 2);
+            assert_eq!(context.get(0), original & !(1 << shift));
+        }
+    }
+
+    #[test]
+    fn audio_lock_defaults_on_and_honors_off_values() {
+        assert!(audio_lock_value(None));
+        assert!(audio_lock_value(Some("")));
+        assert!(audio_lock_value(Some("1")));
+        assert!(audio_lock_value(Some("on")));
+        assert!(!audio_lock_value(Some("0")));
+        assert!(!audio_lock_value(Some("off")));
+        assert!(!audio_lock_value(Some("FALSE")));
+        assert!(!audio_lock_value(Some("no")));
+    }
+
+    #[test]
+    fn taken_ring_cache_refills_without_heap_lock_and_invalidates_on_free() {
+        let (ptr, apu) = heap_alloc(BLOCK_BYTES * 4, 256).unwrap();
+        let mut words = [0u32; 16];
+        words[7] = apu;
+        let context = Context(words.as_mut_ptr());
+        context.set_field(0, 22, 5, 4); // ring size = 4 blocks
+        context.set_field(1, 31, 1, 1); // writable
+        let mut taken = Taken::default();
+        taken.ready.extend(0..SAMPLES_PER_BLOCK as i16);
+        assert_eq!(taken.refill(context, 4, Writer::Decoder), 1);
+        assert!(taken.ring_cache.is_some());
+        // Hold HEAP.write() to prove Writer::Mixer still refills via cached Arc<Block>!
+        let _hold = HEAP.write().unwrap_or_else(|e| e.into_inner());
+        taken.ready.extend(0..SAMPLES_PER_BLOCK as i16);
+        assert_eq!(taken.refill(context, 4, Writer::Mixer), 1);
+        drop(_hold);
+        heap_free(ptr);
+        // After heap_free, HEAP_EPOCH bumped so stale cache will not write into freed memory.
+        taken.ready.extend(0..SAMPLES_PER_BLOCK as i16);
+        assert_eq!(taken.refill(context, 4, Writer::Mixer), 0);
     }
 }

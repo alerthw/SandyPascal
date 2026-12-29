@@ -262,10 +262,12 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     let intel = number(&g["vendor"]) == 0x8086;
     let async_compute = false;
     let pascal = !legacy_gpu && nvidia && mesh == "emulated" && g["mesh"] == false;
-    // Selective startup compilation (~2,000-2,500 essential compute/drawn PSOs
-    // instead of all 83,489) prevents multi-hour stalls and 16 GB RAM exhaustion
-    // on Intel Arc, AMD, Pascal, <=6 GB VRAM, and <=16 GB RAM systems (Issue #4).
-    let lazy = legacy_gpu || pascal || low || intel || !nvidia || (ram > 0 && ram <= 20_000);
+    // Selective startup compilation (~2,000-2,500 essential compute/drawn PSOs)
+    // prevents multi-hour stalls on Intel Arc, AMD, Pascal software mesh-emu,
+    // <=6 GB VRAM, and legacy GPUs. On native hardware-mesh NVIDIA RTX (>=8 GB VRAM),
+    // keep full startup precompilation enabled (with `drawn` RAM preload on <=20 GB RAM)
+    // so pipelines compile into the driver cache upfront instead of mid-gameplay.
+    let lazy = legacy_gpu || pascal || low || intel || !nvidia;
     let preload_no_depth = if legacy_gpu || intel || low || (ram > 0 && ram <= 20_000) { "drawn" } else { "auto" };
     let audio_dedicated_core = cores >= 6 && threads >= 12;
     let dsp_mode = if threads <= 4 { "sync" } else { "async" };
@@ -1121,6 +1123,8 @@ fn profiles_by_vendor_and_capabilities() {
     let ivy_plan = derive(&ivy, &c).unwrap();
     assert_eq!(ivy_plan["arch"], "Blackwell");
     assert_eq!(ivy_plan["mesh"], "native");
+    assert_eq!(ivy_plan["lazy"], false);
+    assert_eq!(ivy_plan["preload_no_depth"], "drawn");
     assert_eq!(ivy_plan["kept_mips_mb"], 128);
     assert_eq!(ivy_plan["workers"], 3);
     assert_eq!(ivy_plan["world"], 2);

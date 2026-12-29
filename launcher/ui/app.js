@@ -175,7 +175,7 @@
     InvertY: ['Инверсия оси Y', 'Инвертировать вертикальный обзор', 'bool'],
     MenuMouse: ['Курсор мыши в меню и карте', 'Наведение, клик и зум карты колёсиком', 'bool'],
     Prompts: ['Подсказки кнопок', 'Показывать клавиши ПК или геймпад', 'select', ['keys', 'xbox', 'ps']],
-    AutoPadLayout: ['Авто-раскладка GTA V', 'Контекстная адаптация пешком / авто / воздух', 'bool'],
+    AutoPadLayout: ['Авто-раскладка геймпада', 'Контекстная адаптация пешком / авто / воздух', 'bool'],
     LmbMelee: ['Удар на ЛКМ без оружия', 'Полноценное комбо ближнего боя кликом мыши', 'bool'],
     KeyboardDriving: ['Вождение с клавиатуры', 'Плавный руль и газ с WASD', 'bool'],
     VehicleAutoCenter: ['Автоцентр камеры в машине', 'Возврат камеры за машиной при езде', 'select', ['auto', 'on', 'off']],
@@ -262,7 +262,7 @@
     try {
       if(!state.status?.attached){openProfile();return}
       const res = await invoke('launch_game');
-      showToast('Запуск GTA 6 · SandyPascal…');
+      showToast('Запуск SandyPascal Studio…');
       await refreshStatus();
       if (res.close_on_launch) {
         setTimeout(() => invoke('window_close'), 1100);
@@ -570,13 +570,15 @@
         { k: 'submit_ahead', t: 'Асинхронная отправка (Submit Ahead)', d: 'Упреждающая отправка командных списков', type: 'bool' },
         { k: 'defer_lists', t: 'Многопоточная трансляция (Defer Lists)', d: 'Распараллеливание списков на 8 потоков', type: 'bool' },
         { k: 'skip_shadow_mesh', t: 'Фильтр теней меш-шейдеров', d: 'Пропуск дальних каскадов теней для GTX Pascal', type: 'select', vals: ['pascal', 'far', 'off', 'all'] },
+        { k: 'pipeline_precompile', t: 'Предкомпиляция шейдеров при старте', d: 'auto: полная на RTX / быстрый старт на Pascal и AMD; full: без компиляции на лету; lazy: быстрый старт', type: 'select', vals: ['auto', 'full', 'lazy'] },
         { k: 'driver_cache_trim', t: 'Обрезка NVIDIA DXCache', d: 'Прогрев и очистка холодных страниц кэша драйвера', type: 'bool' },
       ],
     },
     {
       title: 'Звук и приоритеты потоков',
       items: [
-        { k: 'audio_lock', t: 'Блокировка аудио-потоков (Audio Lock)', d: 'Защита звука от заиканий при нагрузке CPU', type: 'bool' },
+        { k: 'audio_lock', t: 'Блокировка аудио-памяти (Audio Lock)', d: 'Удерживает буферы XMA в ОЗУ без сброса в файл подкачки', type: 'bool' },
+        { k: 'wasapi_device_ms', t: 'Аппаратный буфер WASAPI (мс)', d: 'Запас звуковой карты Windows (0% нагрузки CPU, защита от щелчков при фризах; 0 = выкл.)', type: 'select', vals: [0, 40, 64, 80, 120, 160] },
         { k: 'disable_ecoqos', t: 'Отключить Windows EcoQoS', d: 'Запрещает Windows сбрасывать частоты аудио и рендера', type: 'bool' },
         { k: 'dsp_mode', t: 'Режим DSP-реверберации', d: 'В пользовательском профиле можно выбрать обработку в очереди или в потоке игры', type: 'select', vals: ['async', 'sync'] },
         { k: 'audio_buffer_ms', t: 'Буфер звука (мс)', d: 'Запас декодированных данных. Автоматический профиль использует 600 мс.', type: 'select', vals: [60, 80, 100, 120, 150, 180, 300, 500] },
@@ -730,7 +732,7 @@
     live(st,busyLabel); document.getElementById('btn-launch').disabled = installing || running || !!st.busy || st.runtime_present===false;
     el('btn-launch-label').textContent=st.attached?'Играть':st.search?.running?'Выбрать файл…':'Подключить игру';
     el('btn-launch-label').classList.toggle('long',!st.attached);
-    el('link-status').textContent=st.attached?'Игра подключена · Изменить':'Подключить GTA VI';
+    el('link-status').textContent=st.attached?'Папка подключена · Изменить':'Подключить папку игры';
     document.getElementById('btn-stop').disabled = !running;
 
   }
@@ -889,7 +891,7 @@
   function displaySearch(st){
     const hits=st.search?.found||[];
     if(!modified && st.game_present && (st.attached || !st.search?.running && hits.length===1))fields.game.value=st.game_path;
-    el('profile-title').textContent=st.attached?'Оборудование и профиль':'Первый запуск · Подключите GTA VI';
+    el('profile-title').textContent=st.attached?'Оборудование и профиль':'Первый запуск · Подключите папку игры';
     el('save-machine').textContent=st.attached?'Сохранить для этого ПК':'Подтвердить и продолжить';
     el('telemetry').hidden=!st.game_running;
     el('setup-help').hidden=!!st.attached;

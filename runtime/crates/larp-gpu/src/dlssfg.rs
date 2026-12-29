@@ -2843,14 +2843,18 @@ fn schedule_fg_frames(
     if was_late {
         return (interval / (each + 2), Duration::ZERO, false);
     }
-    let step = interval / (each + 1);
+    // Pace against 92% of the median frame interval so natural -8..-12% real-frame
+    // jitter never arrives before `Kept` flips (eliminates continuous `MVFG LATE`
+    // catch-up drops while keeping Gen(0)..Kept evenly spaced).
+    let budget = (interval * 23 / 25).max(interval.saturating_sub(Duration::from_millis(6)));
+    let step = budget / (each + 1);
     let raw = if is_mvfg {
         mvfg_gpu_offset(fg_gpu_us, each, step)
     } else {
         Duration::ZERO
     };
-    let headroom = Duration::from_millis(2).min(step / 5);
-    let max_offset = interval.saturating_sub(step * each + headroom);
+    let headroom = Duration::from_millis(4).min(step / 3);
+    let max_offset = budget.saturating_sub(step * each + headroom);
     (step, raw.min(max_offset), true)
 }
 

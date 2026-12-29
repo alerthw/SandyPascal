@@ -623,13 +623,23 @@ impl Section {
         let at = match wanted.filter(|&i| i < n && free(&places, i)) {
             Some(i) => i,
             None => {
-                while places.next < n && !free(&places, places.next) {
-                    places.next += 1;
+                // All bits below next are occupied permanently. Skip full
+                // words when a long run of preferred offsets precedes a gap.
+                while places.next < n {
+                    let word = places.next / 64;
+                    let used = places.taken[word].trailing_ones() as usize;
+                    places.next = word * 64 + used;
+                    if used < 64 {
+                        break;
+                    }
                 }
                 places.next.min(n.saturating_sub(1))
             }
         };
         places.taken[at / 64] |= 1 << (at % 64);
+        if at == places.next {
+            places.next += 1;
+        }
         at
     }
 }
