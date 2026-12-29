@@ -89,6 +89,141 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+static LEGACY_BARRIERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Switches `crate::barriers` to the isolated Legacy D3D12 `ResourceBarrier`
+/// compatibility path for GPUs/drivers without `EnhancedBarriersSupported`
+/// (e.g. AMD Polaris / GCN / older drivers) or when `LARP_LEGACY_BARRIERS=1`.
+/// Modern Enhanced-Barrier GPUs never call this and pay zero overhead.
+pub(crate) fn enable_legacy_barriers() {
+    LEGACY_BARRIERS.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn legacy_on() -> bool {
+    LEGACY_BARRIERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Maps a D3D12 Enhanced Barrier layout to an equivalent legacy
+/// `D3D12_RESOURCE_STATES` bitmask for the isolated legacy compatibility path.
+pub(crate) fn layout_to_legacy_state(layout: u32) -> u32 {
+    match layout {
+        LAYOUT_COMMON | LAYOUT_UNDEFINED | LAYOUT_DISPLAYED | 18 | 24 => 0,
+        LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ | 25 => 0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800,
+        LAYOUT_RENDER_TARGET | 20 => 0x4,
+        LAYOUT_UNORDERED_ACCESS | 21 | 26 => 0x8,
+        LAYOUT_DEPTH_STENCIL_WRITE => 0x10,
+        LAYOUT_DEPTH_STENCIL_READ => 0x20,
+        LAYOUT_SHADER_RESOURCE | 22 | 27 => 0x40 | 0x80,
+        LAYOUT_COPY_SOURCE | 23 | 28 => 0x800,
+        LAYOUT_COPY_DEST | 29 => 0x400,
+        LAYOUT_RESOLVE_SOURCE => 0x2000,
+        LAYOUT_RESOLVE_DEST => 0x1000,
+        LAYOUT_SHADING_RATE_SOURCE => 0x100_0000,
+        _ => 0,
+    }
+}
+
+/// Emits a single legacy UAV `ResourceBarrier` (global if `buffer` is `None`).
+pub(crate) fn legacy_buffer_uav(list: &ID3D12GraphicsCommandList, buffer: Option<&ID3D12Resource>) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER,
+    };
+    let p_res = match buffer {
+        // SAFETY: borrowed COM pointer wrapped in ManuallyDrop so Release is never called.
+        Some(b) => std::mem::ManuallyDrop::new(Some(unsafe { std::mem::transmute_copy(b) })),
+        None => std::mem::ManuallyDrop::new(None),
+    };
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: p_res }),
+        },
+    };
+    // SAFETY: `list` is open and `barrier` outlives the call; ManuallyDrop prevents Release.
+    unsafe { list.ResourceBarrier(&[barrier]) };
+}
+
+fn record_legacy(list: &ID3D12GraphicsCommandList, globals: &[Global], textures: &[Texture]) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_RESOURCE_UAV_BARRIER,
+    };
+    use windows::core::Interface;
+    let mut out = smallvec::SmallVec::<[D3D12_RESOURCE_BARRIER; 8]>::new();
+    if !globals.is_empty() {
+        out.push(D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        });
+    }
+    for t in textures {
+        if t.resource.is_null() {
+            continue;
+        }
+        let before = D3D12_RESOURCE_STATES(layout_to_legacy_state(t.layout[0]) as i32);
+        let after = D3D12_RESOURCE_STATES(layout_to_legacy_state(t.layout[1]) as i32);
+        // SAFETY: borrowed raw COM pointer from caller; wrapped in ManuallyDrop so Release is never called.
+        let p_res = std::mem::ManuallyDrop::new(unsafe { ID3D12Resource::from_raw_borrowed(&t.resource).cloned() });
+        if before == after {
+            if before == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                out.push(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: p_res }),
+                    },
+                });
+            }
+            continue;
+        }
+        let sub = if t.sub[0] == ALL_SUBRESOURCES {
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+        } else {
+            t.sub[0]
+        };
+        out.push(D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: p_res,
+                    Subresource: sub,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        });
+    }
+    if !out.is_empty() {
+        // SAFETY: `list` is open and all resources are held by the caller.
+        unsafe { list.ResourceBarrier(&out) };
+    }
+    // Release the cloned COM refs from `from_raw_borrowed().cloned()`.
+    for mut b in out {
+        unsafe {
+            match b.Type {
+                D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                    std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.Transition).pResource);
+                }
+                D3D12_RESOURCE_BARRIER_TYPE_UAV => {
+                    std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
@@ -506,6 +641,10 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
 /// list of the layer's own (nothing for none).
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
     if barriers.is_empty() {
+        return;
+    }
+    if legacy_on() {
+        record_legacy(list, &[], barriers);
         return;
     }
     match list.cast::<ID3D12GraphicsCommandList7>() {
@@ -1590,6 +1729,10 @@ impl Wait {
 }
 
 pub(crate) fn compute_uav(list: &HostList) {
+    if legacy_on() {
+        legacy_buffer_uav(&list.list, None);
+        return;
+    }
     let g = Global {
         sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
         access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
@@ -1610,6 +1753,10 @@ pub(crate) fn mesh_scratch_barrier(list: &HostList, buffer: &ID3D12Resource, to_
         D3D12_BARRIER_TYPE_BUFFER, D3D12_BUFFER_BARRIER,
     };
     list.note_gpu_barrier_work();
+    if legacy_on() {
+        legacy_buffer_uav(&list.list, Some(buffer));
+        return;
+    }
     let (sync_before, sync_after, access_before, access_after) = if to_vs {
         (
             D3D12_BARRIER_SYNC_COMPUTE_SHADING,
@@ -1664,6 +1811,10 @@ pub(crate) fn mesh_scratch_barrier_group(
         return;
     }
     list.note_gpu_barrier_work();
+    if legacy_on() {
+        legacy_buffer_uav(&list.list, None);
+        return;
+    }
     let mut barriers = smallvec::SmallVec::<[D3D12_BUFFER_BARRIER; 4]>::with_capacity(buffers.len());
     for buffer in buffers {
         barriers.push(D3D12_BUFFER_BARRIER {
@@ -1706,6 +1857,10 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
         crate::passes::by(stats::SITE_CLAMP_AFTER);
     }
     list.note_gpu_barrier_work();
+    if legacy_on() {
+        legacy_buffer_uav(&list.list, Some(dst));
+        return;
+    }
     let barrier = Buffer {
         sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
         access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
@@ -1863,6 +2018,10 @@ fn sanitize_compute_texture(b: &Texture) -> Texture {
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    if legacy_on() {
+        record_legacy(list7, globals, textures);
+        return;
+    }
     let on_compute = crate::queues::async_compute()
         && unsafe { list7.GetType() }
             == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
@@ -3201,5 +3360,24 @@ mod copy_source_layout_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn legacy_layout_to_state_maps_core_layouts() {
+        assert_eq!(layout_to_legacy_state(LAYOUT_UNDEFINED), 0);
+        assert_eq!(layout_to_legacy_state(LAYOUT_COMMON), 0);
+        assert_eq!(layout_to_legacy_state(LAYOUT_DISPLAYED), 0);
+        assert_eq!(layout_to_legacy_state(LAYOUT_RENDER_TARGET), 0x4);
+        assert_eq!(layout_to_legacy_state(LAYOUT_UNORDERED_ACCESS), 0x8);
+        assert_eq!(layout_to_legacy_state(LAYOUT_DEPTH_STENCIL_WRITE), 0x10);
+        assert_eq!(layout_to_legacy_state(LAYOUT_DEPTH_STENCIL_READ), 0x20);
+        assert_eq!(layout_to_legacy_state(LAYOUT_SHADER_RESOURCE), 0x40 | 0x80);
+        assert_eq!(layout_to_legacy_state(LAYOUT_COPY_SOURCE), 0x800);
+        assert_eq!(layout_to_legacy_state(LAYOUT_COPY_DEST), 0x400);
+        assert_eq!(layout_to_legacy_state(LAYOUT_RESOLVE_SOURCE), 0x2000);
+        assert_eq!(layout_to_legacy_state(LAYOUT_RESOLVE_DEST), 0x1000);
+        assert_eq!(layout_to_legacy_state(LAYOUT_SHADING_RATE_SOURCE), 0x100_0000);
+        assert_eq!(layout_to_legacy_state(LAYOUT_GENERIC_READ), 0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800);
+        assert_eq!(layout_to_legacy_state(LAYOUT_DIRECT_GENERIC_READ), 0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800);
     }
 }

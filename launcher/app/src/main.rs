@@ -78,8 +78,8 @@ impl Default for EngineConfig {
             smart_barriers: true,
             pingpong_scratch: true,
             audio_lock: true,
-            audio_buffer_ms: 500,
-            xma_hold_ms: 600,
+            audio_buffer_ms: 600,
+            xma_hold_ms: 750,
             dsp_mode: "async".to_owned(),
             title_priority_max: 0,
             disable_ecoqos: true,
@@ -472,6 +472,7 @@ fn handle_api(
             portable::close(paths)
         }
         "run_check" => run_check(paths),
+        "clear_dstorage" => portable::clear_dstorage(paths),
         "open_path" => {
             let target = payload.get("target").and_then(|v| v.as_str()).unwrap_or("");
             open_target(paths, target)?;

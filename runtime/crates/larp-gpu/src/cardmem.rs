@@ -408,6 +408,17 @@ pub(crate) fn pressure_tick(frame: u64) {
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
     }
+    // Proactive 16 GB RAM pagefile-stall guard: if available physical RAM dips
+    // below 1.5 GiB, request a gentle retained-mip retrim before Windows stalls
+    // the render thread for 1-2 s paging out working-set buffers.
+    #[cfg(windows)]
+    if frame % 150 == 0 {
+        if let Some(avail_mb) = host_memory_mb()[2]
+            && avail_mb < 1536
+        {
+            crate::mips::request_retrim();
+        }
+    }
     if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(

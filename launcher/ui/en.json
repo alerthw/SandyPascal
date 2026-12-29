@@ -1,6 +1,10 @@
 {  "Подготовка шейдеров…": "Preparing shaders…",
   "Загрузка игры…": "Loading game…",
   "Запуск игры…": "Starting game…",
+  "Сбросить кэш DirectStorage": "Clear DirectStorage cache",
+  "Кэш DirectStorage очищен": "DirectStorage cache cleared",
+  "Кэш DirectStorage уже пуст": "DirectStorage cache is already empty",
+  "Запас декодированных данных. Автоматический профиль использует 600 мс.": "Decoded audio buffer. The automatic profile uses 600 ms.",
 
   "Обновления": "Updates",
   "Проверить на GitHub": "Check on GitHub",

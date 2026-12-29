@@ -65,6 +65,17 @@ fn supported(g: &Value) -> bool {
         && number(&g["max_lanes"]) >= 32
         && (g["uma"] == true || g["vram"].as_u64().is_none_or(|v| v >= 1024))
 }
+fn legacy_supported(g: &Value, explicit: bool) -> bool {
+    let d3d12_ok = if explicit {
+        g["d3d12_basic"] == true || g["dx12"] == true
+    } else {
+        g["d3d12_basic"] == true
+    };
+    d3d12_ok
+        && g["wave"] == true
+        && number(&g["sm"]) >= 96
+        && (g["uma"] == true || g["vram"].as_u64().is_none_or(|v| v >= 2048))
+}
 fn architecture(s: &str) -> &'static str {
     for (k, a) in [
         ("GTX 10", "Pascal"),
@@ -165,19 +176,34 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
         && selected.split('-').all(|s| !s.is_empty() && s.len() <= 8 && s.bytes().all(|b| b.is_ascii_hexdigit()));
     let automatic = selected == "auto"
         || (saved_id && !list.iter().any(|g| text(&g["id"]) == selected));
-    let g = list
-        .iter()
-        .filter(|g| supported(g) && (automatic || c["gpu"] == g["id"]))
-        .max_by_key(|g| {
-            (
-                g["uma"] == false,
-                g["mesh"] == true,
-                number(&g["bandwidth"]),
-                number(&g["vram"]),
-                number(&g["sm"]),
-            )
-        })
-        .ok_or_else(|| {
+    let mesh_req = text(&c["mesh"]);
+    let force_legacy = mesh_req == "legacy";
+    let pick_best = |pred: &dyn Fn(&Value) -> bool| {
+        list.iter()
+            .filter(|g| pred(g) && (automatic || c["gpu"] == g["id"]))
+            .max_by_key(|g| {
+                (
+                    g["uma"] == false,
+                    g["mesh"] == true,
+                    number(&g["bandwidth"]),
+                    number(&g["vram"]),
+                    number(&g["sm"]),
+                )
+            })
+    };
+    let (g, legacy_gpu) = if force_legacy {
+        (
+            pick_best(&|g| legacy_supported(g, true) || supported(g)),
+            true,
+        )
+    } else if let Some(modern) = pick_best(&supported) {
+        (Some(modern), false)
+    } else if let Some(leg) = pick_best(&|g| legacy_supported(g, false)) {
+        (Some(leg), true)
+    } else {
+        (None, false)
+    };
+    let g = g.ok_or_else(|| {
             let relevant = |g: &&Value| automatic || c["gpu"] == g["id"];
             if !list.iter().any(|g| relevant(&g)) {
                 return "Выбранный GPU не найден. Выберите доступный адаптер или режим Auto.".to_string();
@@ -200,7 +226,11 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
             }
         })?;
     let cpu = resolve(text(&c["cpu"]), h["native"] == true, "CPU")?;
-    let mesh = resolve(text(&c["mesh"]), g["mesh"] == true, "Mesh")?;
+    let mesh = if legacy_gpu {
+        "legacy"
+    } else {
+        resolve(mesh_req, g["mesh"] == true, "Mesh")?
+    };
     let cores = number(&h["cores"]).max(1);
     let threads = number(&h["threads"]).max(1);
     let arch = architecture(text(&g["name"]));
@@ -218,6 +248,7 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
         "quality" => "native",
         "balance" => "quality",
         "custom" => "F10",
+        "auto" if legacy_gpu => "performance",
         "auto" if low => "balanced",
         "auto" if mesh == "emulated" || vram < 10000 => "quality",
         "auto" => "native",
@@ -230,12 +261,12 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     let nvidia = number(&g["vendor"]) == 0x10de;
     let intel = number(&g["vendor"]) == 0x8086;
     let async_compute = false;
-    let pascal = nvidia && mesh == "emulated" && g["mesh"] == false;
+    let pascal = !legacy_gpu && nvidia && mesh == "emulated" && g["mesh"] == false;
     // Selective startup compilation (~2,000-2,500 essential compute/drawn PSOs
     // instead of all 83,489) prevents multi-hour stalls and 16 GB RAM exhaustion
     // on Intel Arc, AMD, Pascal, <=6 GB VRAM, and <=16 GB RAM systems (Issue #4).
-    let lazy = pascal || low || intel || !nvidia || (ram > 0 && ram <= 20_000);
-    let preload_no_depth = if intel || low || (ram > 0 && ram <= 20_000) { "drawn" } else { "auto" };
+    let lazy = legacy_gpu || pascal || low || intel || !nvidia || (ram > 0 && ram <= 20_000);
+    let preload_no_depth = if legacy_gpu || intel || low || (ram > 0 && ram <= 20_000) { "drawn" } else { "auto" };
     let audio_dedicated_core = cores >= 6 && threads >= 12;
     let dsp_mode = if threads <= 4 { "sync" } else { "async" };
     let driver_cache_trim = ram > 0 && ram <= 20_000;
@@ -264,12 +295,15 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     .min_by_key(|p| p.0)
     .map(|p| p.1)
     .unwrap_or("1280x720");
+    let res = if legacy_gpu { "1280x720" } else { res };
     let workers = threads.saturating_sub(if limited { 3 } else { 2 }).clamp(1, 24).min(cores);
     // Intel Arc's IGC shader compiler uses heavy per-worker LLVM heaps; cap at 2
     // concurrent startup compilers on <=16 GB RAM so Windows never pagefile-thrashes.
     // On <=16 GB RAM systems (including 4C/8T Ivy Bridge and 8C/16T Sandy Bridge),
     // also bound concurrent PSO workers so Windows physical RAM never dips into thrashing.
-    let workers = if intel && (ram == 0 || ram <= 20_000) {
+    let workers = if legacy_gpu {
+        workers.min(2)
+    } else if intel && (ram == 0 || ram <= 20_000) {
         workers.min(2)
     } else if cores <= 4 && (ram == 0 || ram <= 20_000) {
         workers.min(3)
@@ -280,16 +314,15 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     } else {
         workers
     };
-    let world = if intel || threads <= 4 || low {
+    let world = if legacy_gpu || intel || threads <= 4 || low {
         1
     } else if cores <= 9 {
         2
     } else {
         (cores / 3).clamp(2, 4)
     };
-    // v1.0.8 bulletproof audio: 2 XMA decoders on <=4T, 3 on <=8T, 4 on >8T
-    // (running at HIGHEST without MMCSS so they keep the 500 ms PCM buffer full
-    // without ever preempting TIME_CRITICAL+ProAudio DSP/mixer).
+    // v1.1.0 bulletproof audio: 2 XMA decoders on <=4T, 3 on <=8T, 4 on >8T
+    // (running at HIGHEST without MMCSS, title threads capped at NORMAL on <=16T).
     let xma_workers: u64 = if threads <= 4 {
         2
     } else if threads <= 8 {
@@ -297,9 +330,10 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     } else {
         4
     };
+    let title_priority_max: i32 = if threads <= 16 { 0 } else { 1 };
     // Bound retained texture mip footprint across ALL GPUs/RAM tiers (prevents
     // 6 GB Intel Arc A380 WDDM TDR and 16 GB RAM commit exhaustion on all cards).
-    let kept_mips_mb: u64 = if (1..=6144).contains(&vram) || g["uma"] == true {
+    let kept_mips_mb: u64 = if legacy_gpu || (1..=6144).contains(&vram) || g["uma"] == true {
         64
     } else if (1..=20_000).contains(&ram) || (1..=8192).contains(&vram) {
         128
@@ -311,6 +345,7 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
         "gpu": g,
         "cpu": cpu,
         "mesh": mesh,
+        "legacy": legacy_gpu,
         "arch": arch,
         "workers": workers,
         "world": world,
@@ -325,6 +360,7 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
         "preload_no_depth": preload_no_depth,
         "audio_dedicated_core": audio_dedicated_core,
         "xma_workers": xma_workers,
+        "title_priority_max": title_priority_max,
         "dsp_mode": dsp_mode,
         "driver_cache_trim": driver_cache_trim,
         "mesh_scratch_mb": mesh_scratch_mb,
@@ -335,7 +371,7 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
         "resolution": res,
         "scale": scale,
         "scale_num": scale_num,
-        "limit": if low { "Память" } else if limited { "CPU / AOT" } else if mesh == "emulated" { "Mesh" } else { "—" }
+        "limit": if legacy_gpu { "Legacy D3D12 / Wave64" } else if low { "Память" } else if limited { "CPU / AOT" } else if mesh == "emulated" { "Mesh" } else { "—" }
     }))
 }
 pub fn platform(p: &Paths) -> Res<Value> {
@@ -362,7 +398,9 @@ pub fn platform(p: &Paths) -> Res<Value> {
         g["id"] = json!(format!("{key}-{i}"));
         *i += 1;
         g["arch"] = json!(architecture(text(&g["name"])));
-        g["supported"] = json!(supported(g));
+        let sup = supported(g);
+        g["supported"] = json!(sup);
+        g["legacy"] = json!(!sup && legacy_supported(g, false));
     }
     let c = config(p);
     let plan = derive(&h, &c);
@@ -684,20 +722,25 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
     apply_audio_plan(cmd, a);
     sync_meshemu_shadows(&p.vodka_dir, &p.settings_ini, use_meshemu);
     sync_meshemu_cache(&p.vodka_dir, &p.local_root, &p.game_root, use_meshemu);
+    let legacy_gpu = a["legacy"] == true;
     cmd.env("LARP_SHADER_REPLACE", shader_pack(p.vodka_dir.join("shader-replace"), &p.local_root)?)
         .env("SP_CPU", text(&a["cpu"]))
         .env("SP_MESH", text(&a["mesh"]))
         .env("SP_LUID", text(&a["gpu"]["luid"]))
         .env("SP_TELEMETRY", p.local_root.join("status.json"))
+        // Isolated legacy D3D12 / Wave64 fallback (0 on all modern GPUs).
+        .env("LARP_LEGACY_BARRIERS", if legacy_gpu { "1" } else { "0" })
         // Universal MeshEmu routing: enable single-step corner meshemu ONLY for
-        // non-mesh GPUs (Pascal/Polaris/RDNA1) when d3d12.dll proxy is present;
-        // strictly disable on native mesh GPUs (RTX 20-50, GTX 16, RX 6000+, Arc).
+        // non-mesh Wave32 GPUs (Pascal/RDNA1) when d3d12.dll proxy is present;
+        // strictly disable on native mesh GPUs and isolated legacy Wave64 GPUs.
         .env("LARP_MESHEMU", if use_meshemu { "1" } else { "0" })
         // Always keep RT skip guards off so unbuilt-RT passes never blank the 3D scene
         .env("LARP_SKIP_UNBUILT_RT", "0")
         .env("LARP_SKIP_RT_SHADOW_PREP", "0")
         .env("LARP_SKIP_DEAD_RT", "0")
-        // Universal v1.0.8 stability & CPU/RAM optimizations across all GPUs/CPUs
+        // Universal v1.1.0 stability, triple-buffered swapchain, tear-free FG & CPU/RAM optimizations
+        .env("LARP_SWAP_BUFFERS", "3")
+        .env("LARP_FG_NO_TEARING", "1")
         .env("LARP_TEXTURE_AT_CACHE", "1")
         .env("LARP_ADAPTIVE_MIP_LIMITS", "1")
         .env("LARP_PSO_PREBIND", "1")
@@ -715,9 +758,21 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
         .env("LARP_MVFG_PACER_SMOOTH", "1")
         .env("LARP_GPU_FRAME_MS", "1");
     if use_meshemu {
-        cmd.env("LARP_MESH_CORNER", "1");
+        cmd.env("LARP_MESH_CORNER", "1")
+            .env("LARP_MESH_STAGE_MASK", "1")
+            .env("LARP_MESH_COMPACT_ZERO", "1")
+            .env("LARP_MESH_ARENAS", "2")
+            .env("LARP_MESH_UNIFIED_BATCH", "1")
+            .env("LARP_MESH_TRIVIAL_FAST", "1");
     }
     if a["scale"] == "F10" {
+        if legacy_gpu {
+            cmd.env("LARP_ONE_QUEUE", "1")
+                .env("LARP_LAZY_PIPELINES", "1")
+                .env("LARP_PRELOAD_NO_DEPTH", "drawn")
+                .env("LARP_KEPT_MIPS_MB", "64")
+                .env("LARP_SPARSE_NO_HAZARD", "0");
+        }
         if let Some(r) = ini::parse_settings_ini(&p.settings_ini)
             .into_iter()
             .find(|r| r.key == "resolution" && r.value != "default")
@@ -725,7 +780,7 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             cmd.env("LARP_RESOLUTION", r.value);
         }
     } else {
-        if a["arc_safe"] == true {
+        if a["arc_safe"] == true || legacy_gpu {
             // Async compute off alone still creates two direct queues.
             cmd.env("LARP_ONE_QUEUE", "1");
         }
@@ -772,19 +827,20 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             .env("LARP_FSR_PACER_TIMER", "1")
             .env("LARP_SEND_AS_PREPARED", "0")
             .env("LARP_SPARSE_DEFER_UNMAP", "1")
-            .env("LARP_SPARSE_NO_HAZARD", if a["arc_safe"] == true { "0" } else { "1" })
+            .env("LARP_SPARSE_NO_HAZARD", if a["arc_safe"] == true || legacy_gpu { "0" } else { "1" })
             .env("LARP_SPARSE_UNMAP_BUDGET", "16")
             .env("LARP_OPT_RELEASE_HELD", "1")
             .env("LARP_SUBMIT_AHEAD_COALESCE_RELEASE", "1")
             .env("LARP_SMART_BARRIERS", "1")
             .env("LARP_PINGPONG_SCRATCH", "1")
             .env("LARP_ASYNC_COMPUTE", if a["async_compute"] == true { "1" } else { "0" })
+            .env("LARP_TITLE_PRIORITY_MAX", a["title_priority_max"].to_string())
             .env("LARP_AUDIO_LOCK", "1")
             .env("LARP_AUDIO_MMCSS", "0")
             .env("LARP_AUDIO_PRIORITY", "1")
-            .env("LARP_AUDIO_BUFFER_MS", "500")
+            .env("LARP_AUDIO_BUFFER_MS", "600")
             .env("LARP_READY_PCM", "1")
-            .env("LARP_XMA_HOLD_MS", "600")
+            .env("LARP_XMA_HOLD_MS", "750")
             .env("LARP_XMA_PRIORITY", "2")
             .env("LARP_XMA_REFILL", "1")
             .env("LARP_DSP_MODE", text(&a["dsp_mode"]))
@@ -809,19 +865,24 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
         let cache_gb = a["disk"].as_u64().unwrap_or(16).max(24);
         cmd.env("LARP_DSTORAGE_CACHE_GB", cache_gb.to_string());
         let ini_rows = ini::parse_settings_ini(&p.settings_ini);
-        let ini_has = |k: &str| {
+        let ini_val = |k: &str| {
             ini_rows
                 .iter()
-                .any(|r| r.key == k && !r.value.eq_ignore_ascii_case("default"))
+                .find(|r| r.key == k && !r.value.eq_ignore_ascii_case("default"))
+                .map(|r| r.value.as_str())
         };
-        if !ini_has("resolution") {
+        if let Some(res_val) = ini_val("resolution") {
+            // Always pass user-selected resolution (including ultrawide 3440x1440)
+            // so `mods::unlisted_resolution` activates ultrawide patches cleanly.
+            cmd.env("LARP_RESOLUTION", res_val);
+        } else {
             cmd.env("LARP_RESOLUTION", text(&a["resolution"]));
         }
         if p.vodka_dir.join("fsr").is_dir() {
-            if !ini_has("upscaler") {
+            if ini_val("upscaler").is_none() {
                 cmd.env("LARP_UPSCALER", "fsr");
             }
-            if !ini_has("upscaler_mode") {
+            if ini_val("upscaler_mode").is_none() {
                 cmd.env("LARP_UPSCALER_SCALE", scale_env(text(&a["scale"])));
             }
         }
@@ -873,6 +934,61 @@ pub fn close(p: &Paths) -> Res<Value> {
     }
     Ok(json!({"requested":true}))
 }
+pub fn clear_dstorage(p: &Paths) -> Res<Value> {
+    if !find_pids("vodka.exe").is_empty() {
+        return Err("Сначала закройте игру.".into());
+    }
+    let mut removed = 0usize;
+    let mut targets: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = fs::read_dir(p.local_root.join("cache")) {
+        for entry in entries.flatten() {
+            let ds = entry.path().join("dstorage");
+            if ds.is_dir() {
+                targets.push(ds);
+            }
+        }
+    }
+    let legacy_ds = p.local_root.with_file_name("Vodka-SandyPascal").join("cache").join("dstorage");
+    if legacy_ds.is_dir() {
+        targets.push(legacy_ds);
+    }
+    for dir in targets {
+        fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        removed += 1;
+    }
+    Ok(json!({"removed": removed}))
+}
+
+#[test]
+fn v110_legacy_gpu_profile_is_isolated_and_capability_driven() {
+    let c_auto = json!({"mode":"auto","gpu":"auto","cpu":"auto","mesh":"auto"});
+    let c_legacy = json!({"mode":"auto","gpu":"auto","cpu":"auto","mesh":"legacy"});
+    // Capability-driven legacy D3D12 / Wave64 GPU (e.g., RX 580 2048SP on Windows Adrenalin).
+    let legacy_hw = json!({"avx":true,"native":false,"cores":6,"threads":12,"ram":16384,"width":1920,"height":1080,
+        "storage":[{"free":80000},{"free":80000}],
+        "gpus":[{"id":"polaris","name":"Generic Wave64 GPU","vendor":0x1002,"d3d12_basic":true,"dx12":false,"sm":103,"wave":true,"lanes":64,"max_lanes":64,"mesh":false,"vram":8170,"uma":false}]});
+    let lp = derive(&legacy_hw, &c_auto).unwrap();
+    assert_eq!(lp["legacy"], true);
+    assert_eq!(lp["mesh"], "legacy");
+    assert_eq!(lp["resolution"], "1280x720");
+    assert_eq!(lp["kept_mips_mb"], 64);
+    assert_eq!(lp["workers"], 2);
+    assert_eq!(lp["world"], 1);
+    assert_eq!(lp["title_priority_max"], 0);
+
+    // Modern GPU MUST remain on Enhanced Barriers / Wave32 in Auto, and only enter legacy if explicitly chosen.
+    let modern_hw = json!({"avx":true,"native":false,"cores":8,"threads":16,"ram":16384,"width":1920,"height":1080,
+        "storage":[{"free":80000},{"free":80000}],
+        "gpus":[{"id":"modern","name":"NVIDIA GeForce GTX 1070 Ti","vendor":0x10de,"d3d12_basic":true,"dx12":true,"sm":104,"wave":true,"lanes":32,"max_lanes":32,"mesh":false,"vram":8059,"uma":false}]});
+    let mp = derive(&modern_hw, &c_auto).unwrap();
+    assert_eq!(mp["legacy"], false);
+    assert_eq!(mp["mesh"], "emulated");
+    assert_eq!(mp["title_priority_max"], 0);
+    let mp_leg = derive(&modern_hw, &c_legacy).unwrap();
+    assert_eq!(mp_leg["legacy"], true);
+    assert_eq!(mp_leg["mesh"], "legacy");
+}
+
 #[test]
 fn modes() {
     for cpu in [true, false] {

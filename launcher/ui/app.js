@@ -579,7 +579,7 @@
         { k: 'audio_lock', t: 'Блокировка аудио-потоков (Audio Lock)', d: 'Защита звука от заиканий при нагрузке CPU', type: 'bool' },
         { k: 'disable_ecoqos', t: 'Отключить Windows EcoQoS', d: 'Запрещает Windows сбрасывать частоты аудио и рендера', type: 'bool' },
         { k: 'dsp_mode', t: 'Режим DSP-реверберации', d: 'В пользовательском профиле можно выбрать обработку в очереди или в потоке игры', type: 'select', vals: ['async', 'sync'] },
-        { k: 'audio_buffer_ms', t: 'Буфер звука (мс)', d: 'Запас декодированных данных. Автоматический профиль использует 500 мс.', type: 'select', vals: [60, 80, 100, 120, 150, 180, 300, 500] },
+        { k: 'audio_buffer_ms', t: 'Буфер звука (мс)', d: 'Запас декодированных данных. Автоматический профиль использует 600 мс.', type: 'select', vals: [60, 80, 100, 120, 150, 180, 300, 500] },
         { k: 'xma_hold_ms', t: 'Запас XMA-декодера (мс)', d: 'Предбуферизация голосовых и мировых потоков', type: 'select', vals: [120, 180, 250, 320, 350, 500, 600] },
         { k: 'title_priority_max', t: 'Потолок приоритета игры', d: 'Ограничивает потоки игры, чтобы звук не голодал', type: 'select', vals: [0, 1, 2] },
       ],
@@ -856,7 +856,8 @@
     };
   }
   el('btn-max').onclick=()=>invoke('window_max');
-  for(const key of ['cpu','mesh'])for(const v of ['Auto','Native','Emulated'])fields[key].add(new Option(v,v.toLowerCase()));
+  for(const v of ['Auto','Native','Emulated'])fields.cpu.add(new Option(v,v.toLowerCase()));
+  for(const [label,val] of [['Auto','auto'],['Native','native'],['Emulated','emulated'],['Legacy (Wave64 / Old D3D12)','legacy']])fields.mesh.add(new Option(label,val));
   let modified=false;
   const openProfile=()=>{if(!el('profile').open)el('profile').showModal()};
   el('manage-game').onclick=openProfile;
@@ -867,6 +868,8 @@
   el('btn-tools').onclick=()=>el('tools').showModal();
   el('close-tools').onclick=()=>el('tools').close();
   el('tools-game').onclick=()=>{el('tools').close();openProfile()};
+  const clearDsBtn=el('btn-clear-dstorage');
+  if(clearDsBtn) clearDsBtn.onclick=async()=>{clearDsBtn.disabled=true;try{const r=await invoke('clear_dstorage');showToast(r.removed>0?'Кэш DirectStorage очищен':'Кэш DirectStorage уже пуст');}catch(e){showToast(e.message)}finally{clearDsBtn.disabled=false}};
   el('session-card').onclick=()=>{
     const s=state.status||{};
     if(s.game_running) return report('Текущий сеанс',[s.character,s.mission,s.location,el('save-kind').textContent,el('telemetry').textContent].filter(Boolean).join('\n'));
@@ -901,7 +904,7 @@
   el('find-game').onclick=async()=>{try{await invoke('search_game');await refreshStatus()}catch(e){el('game-result').textContent=e.message}};
   function showPlatform({config:c,hardware:h,plan:a,error,game}){
     fields.gpu.replaceChildren(new Option('Автовыбор','auto'));
-    for(const g of h.gpus)fields.gpu.add(new Option(g.name+' · '+g.vram+' МиБ'+(g.supported?'':' · несовместима'),g.id));
+    for(const g of h.gpus)fields.gpu.add(new Option(g.name+' · '+g.vram+' МиБ'+(g.supported?'':g.legacy?' · Legacy (Wave64)':' · несовместима'),g.id));
     for(const k of ['cpu','mesh','gpu','mode','game'])fields[k].value=c[k]||'';
     if(state.status?.attached)fields.game.value=state.status.game_path;
     if(state.status?.search)displaySearch(state.status);
@@ -915,7 +918,7 @@
     el('cpu-name').title=h.cpu || cpu;
     const engine=document.querySelector('#panel-engine .panel-sub');
     state.autoAudio = a && c.mode !== 'custom'
-      ? {audio_lock:true, audio_buffer_ms:500, xma_hold_ms:600, dsp_mode:a.dsp_mode, heap_scatter:false}
+      ? {audio_lock:true, audio_buffer_ms:600, xma_hold_ms:750, dsp_mode:a.dsp_mode, heap_scatter:false}
       : null;
     if (state.engine) renderEngine();
     if (engine) engine.textContent = c.mode === 'custom'

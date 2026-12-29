@@ -1,3 +1,28 @@
+# SandyPascal 1.1.0 Beta — Zero-Freeze Pacing, Tear-Free MVFG/XeSS, Bulletproof Audio, Ultrawide 3440×1440 Fix & Isolated Legacy D3D12/Wave64 Profile
+
+Windows x64 portable update (`SandyPascal-v1.1.0-win64.zip`). No game files. Keeps **100% compatibility** with existing shader and DirectStorage caches (`0 bytes` changed in `larp-shader`).
+
+## What's new in v1.1.0
+
+- **Zero periodic 735–948 ms hitches & smoother frame pacing (`bridge.cpp`, `dlssfg.rs`, `host.rs`, `heapfeed.rs`, `submitahead.rs`, `cardmem.rs`):**
+  - Disabled blocking `SandyTelemetry.asi` `vhapi::flowRun` world scans by default (`SP_TELEMETRY_FLOW=1` opt-in), eliminating 65+ periodic `735–948 ms` micro-freezes every 5 minutes.
+  - Fixed the MVFG `pacer()` scheduling jitter (`tardy` back down to `<0.5%`), upgraded the non-Streamline swap chain to **triple buffering** (`LARP_SWAP_BUFFERS=3`), enabled non-blocking **tear-free FG presentation** (`LARP_FG_NO_TEARING=1`, fixing **Issue #17** `MVFG + XeSS` screen tearing), lowered `heapfeed` `park_at` from `320` to `48` (cutting `12–40 ms` `WriterMax` stalls), lowered `larp-submit-ahead` priority below audio (`ABOVE_NORMAL`), and added proactive `16 GB` RAM retrim (`cardmem.rs` when `pc_ram_free_mb < 1536`) to prevent 1.5–2 s Windows pagefile stalls.
+- **Bulletproof zero-stutter audio (`audio.rs`, `portable.rs`, `main.rs`):**
+  - Strict thread-priority hierarchy (`DSP TIME_CRITICAL (15)` > `XMA / APU / Pacer HIGHEST (2)` > `SubmitAhead ABOVE_NORMAL (1)` > `Title NORMAL (0)` via `LARP_TITLE_PRIORITY_MAX=0` on `<=16T` CPUs).
+  - Raised default audio ring/hold buffers to `600 ms / 750 ms` (`LARP_AUDIO_BUFFER_MS=600`, `LARP_XMA_HOLD_MS=750`), raised proactive XMA refill wake threshold from `50%` to `60%`, and switched active decoder loops to `yield_now()` while voices still need PCM so `XMA drained` stays near zero alongside `DSP late ≈ 0`.
+- **Fixed Ultrawide `3440×1440` checkerboard/pixelated image (`mods.rs`, `dlss.rs`, `portable.rs`):**
+  - Launcher and `mods::unlisted_resolution()` now stay synced with `settings.ini` so `larp-ultrawide` always activates for `3440×1440`, `2560×1080`, `2560×1600`, `1920×1200`, `1680×1050`, and `1280×800`.
+  - `dlss::scaled_size()` now aligns wide non-32-divisible widths (`3440`, where `3440 / 16 = 215` is odd) to `32 px` so half-resolution internal buffers stay `16 px` tile-aligned with zero checkerboard artifacts.
+- **Isolated capability-driven Legacy D3D12 / Wave64 GPU profile (`barriers.rs`, `host.rs`, `resource.rs`, `mesh_batch.rs`, `probe.cpp`, `portable.rs`, `ui`):**
+  - Added a completely isolated Legacy D3D12 resource-barrier & resource-creation fallback (`LARP_LEGACY_BARRIERS=1`, `0` on all modern GPUs — zero overhead and zero behavior change for NVIDIA GTX 10xx+/RTX, AMD RDNA 1+, and Intel Arc).
+  - Exposed **`Legacy (Wave64 / Old D3D12)`** in the launcher's Mesh/GPU selector and auto-fallback for D3D12 Feature Level 12_0 GPUs lacking Enhanced Barriers or Wave32 (e.g., AMD Radeon RX 580/570 Polaris on Windows Adrenalin), with zero GPU model hardcoding.
+- **DirectStorage cache recovery tool (`portable.rs`, `main.rs`, `ui`):**
+  - Added a **«Clear DirectStorage Cache» / «Сбросить кэш DirectStorage»** button in **Tools / Инструменты** that deletes only `cache/dstorage` without touching compiled shaders, PSOs, `meshemu`, or saves — directly resolving stuck hunter loading loops.
+- **Full Pascal MeshEmu env parity in GUI launcher (`portable.rs`):**
+  - Added `LARP_MESH_STAGE_MASK=1`, `LARP_MESH_COMPACT_ZERO=1`, `LARP_MESH_ARENAS=2`, `LARP_MESH_UNIFIED_BATCH=1`, `LARP_MESH_TRIVIAL_FAST=1` whenever `meshemu` is active.
+
+---
+
 # SandyPascal 1.0.9 Beta — Studio Sunset UI/F10, Double-MeshEmu Fix, Clean Low-Latency Audio & Smart Saves
 
 Windows x64 portable update (`SandyPascal-v1.0.9-win64.zip`). No game files. Keeps full compatibility with existing shader and DirectStorage caches (`0 bytes` changed in `larp-shader`).

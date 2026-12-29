@@ -733,37 +733,43 @@ impl Table {
             // Sample GPU peak scratch usage + overflow count once every 256 tables
             // (16-byte async copy to persistently mapped readback; 0 stall, 0 state drift).
             if (p.stats_copies.fetch_add(1, Ordering::Relaxed) & 255) == 0 {
-                let to_copy = D3D12_BUFFER_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
-                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                    pResource: std::mem::transmute_copy(&p.stats_uav),
-                    Offset: 0,
-                    Size: u64::MAX,
-                };
-                let g1 = D3D12_BARRIER_GROUP {
-                    Type: D3D12_BARRIER_TYPE_BUFFER,
-                    NumBarriers: 1,
-                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &raw const to_copy },
-                };
-                list.list7.Barrier(&[g1]);
-                l.CopyBufferRegion(&p.stats_rb, 0, &p.stats_uav, 0, 16);
-                let to_uav = D3D12_BUFFER_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_COPY,
-                    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    AccessBefore: D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                    AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    pResource: std::mem::transmute_copy(&p.stats_uav),
-                    Offset: 0,
-                    Size: u64::MAX,
-                };
-                let g2 = D3D12_BARRIER_GROUP {
-                    Type: D3D12_BARRIER_TYPE_BUFFER,
-                    NumBarriers: 1,
-                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &raw const to_uav },
-                };
-                list.list7.Barrier(&[g2]);
+                if crate::barriers::legacy_on() {
+                    crate::barriers::legacy_buffer_uav(&list.list, Some(&p.stats_uav));
+                    l.CopyBufferRegion(&p.stats_rb, 0, &p.stats_uav, 0, 16);
+                    crate::barriers::legacy_buffer_uav(&list.list, Some(&p.stats_uav));
+                } else {
+                    let to_copy = D3D12_BUFFER_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                        pResource: std::mem::transmute_copy(&p.stats_uav),
+                        Offset: 0,
+                        Size: u64::MAX,
+                    };
+                    let g1 = D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_BUFFER,
+                        NumBarriers: 1,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &raw const to_copy },
+                    };
+                    list.list7.Barrier(&[g1]);
+                    l.CopyBufferRegion(&p.stats_rb, 0, &p.stats_uav, 0, 16);
+                    let to_uav = D3D12_BUFFER_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        AccessBefore: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        pResource: std::mem::transmute_copy(&p.stats_uav),
+                        Offset: 0,
+                        Size: u64::MAX,
+                    };
+                    let g2 = D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_BUFFER,
+                        NumBarriers: 1,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &raw const to_uav },
+                    };
+                    list.list7.Barrier(&[g2]);
+                }
             }
         }
         crate::barriers::clamp_after(list, &dst);

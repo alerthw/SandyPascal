@@ -482,8 +482,8 @@ fn tuning() -> &'static Tuning {
             // v1.0.8 bulletproof audio: default 500 ms decoded PCM lead buffer
             // (up to 1000 ms) so even heavy 1-FPS / streaming stalls never drain
             // XMA voices into silence or clicks.
-            lead_ms: millis("LARP_AUDIO_BUFFER_MS", 500, 1000),
-            hold: Duration::from_millis(u64::from(millis("LARP_XMA_HOLD_MS", 500, 1500))),
+            lead_ms: millis("LARP_AUDIO_BUFFER_MS", 600, 1200),
+            hold: Duration::from_millis(u64::from(millis("LARP_XMA_HOLD_MS", 750, 1500))),
             refill: enabled("LARP_XMA_REFILL"),
         }
     })
@@ -1018,7 +1018,7 @@ impl Xma {
                     if wrote > 0 && xma_live_stats_on() {
                         XMA_LIVE_REFILLS.fetch_add(wrote as u64, Ordering::Relaxed);
                     }
-                    let want_half = (context.sample_rate() as usize * tuning().lead_ms as usize / 2000
+                    let want_half = (context.sample_rate() as usize * tuning().lead_ms as usize * 3 / 5000
                         * context.channels())
                     .max(SAMPLES_PER_BLOCK * 4);
                     need_wake = context.field(1, 31, 1) != 0 || deferred || taken.ready.len() < want_half;
@@ -1028,9 +1028,9 @@ impl Xma {
                     while let Some(write) = fill_block(context, voice, Writer::Mixer) {
                         publish(context, write);
                     }
-                    // Avoid unparking TIME_CRITICAL XMA decoder threads on every mixer tick
-                    // when the ring is already full and >= half of lead_ms PCM remains buffered.
-                    let want_half = (context.sample_rate() as usize * tuning().lead_ms as usize / 2000
+                    // Avoid unparking XMA decoder threads on every mixer tick
+                    // when the ring is already full and >= 60% of lead_ms PCM remains buffered.
+                    let want_half = (context.sample_rate() as usize * tuning().lead_ms as usize * 3 / 5000
                         * context.channels())
                     .max(SAMPLES_PER_BLOCK * 4);
                     need_wake = context.field(1, 31, 1) != 0 || voice.pcm.len() < want_half;
@@ -1722,6 +1722,13 @@ fn wake_decoder_slot(index: u32) {
                     let mut busy = Vec::new();
                     loop {
                         let active = xma().pump_partition(&mut busy, worker, workers);
+                        // If pump_partition stopped early at its 1.5 ms rescan slice
+                        // with voices still needing PCM, yield immediately instead of
+                        // sleeping 1-2 ms so active voices never drain under load.
+                        if !busy.is_empty() {
+                            std::thread::yield_now();
+                            continue;
+                        }
                         #[cfg(feature = "diagnostics")]
                         let rested = Instant::now();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.

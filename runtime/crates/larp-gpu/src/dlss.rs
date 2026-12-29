@@ -376,15 +376,20 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
 }
 
 fn scaled_size(width: i32, height: i32, scale: f32, backend: u32) -> (i32, i32) {
-    // Scaled render targets must agree with the number of full 16x16 tiles.
-    // For example, 3440x1440 Balanced rounded to 1995x835 in 0.6.2 (#807).
-    // Native DLAA uses the output rectangle itself, including 1080-line modes.
-    let unit = if backend == DLSS && scale == 1.0 { 1 } else { GRID };
-    let side = |output: i32| {
+    // Scaled render targets must agree with full 16x16 tiles (and for ultrawide
+    // outputs like 3440x1440 where width/16 = 215 is odd, half-res passes need
+    // 32-pixel horizontal alignment so half-res tiles stay 16-aligned and avoid
+    // checkerboard/pixelation artifacts). Native DLAA uses the output rectangle.
+    if backend == DLSS && scale == 1.0 {
+        return (width, height);
+    }
+    let unit_x = if width > 2560 && width % 32 != 0 && scale < 1.0 { GRID * 2 } else { GRID };
+    let unit_y = GRID;
+    let side = |output: i32, unit: i32| {
         let lines = (f64::from(output) * f64::from(scale) / f64::from(unit)).round() as i32;
         lines.min(output / unit).max(1) * unit
     };
-    (side(width), side(height))
+    (side(width, unit_x), side(height, unit_y))
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -2012,13 +2017,17 @@ mod tests {
 
     #[test]
     fn scaled_reflection_buffers_have_no_partial_tiles() {
-        assert_eq!(scaled_size(3440, 1440, 0.58, DLSS), (2000, 832));
+        // 3440x1440 scaled widths align to 32 px so half-res passes stay 16-aligned (no checkerboard).
+        assert_eq!(scaled_size(3440, 1440, 0.58, DLSS), (1984, 832));
         assert_eq!(scaled_size(2560, 1440, 0.58, DLSS), (1488, 832));
-        assert_eq!(scaled_size(3440, 1440, 0.6003, DLSS), (2064, 864));
+        assert_eq!(scaled_size(3440, 1440, 0.6003, DLSS), (2080, 864));
         for (width, height) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
             for scale in [0.77, QUALITY, 0.58, 0.5, 1.0 / 3.0] {
                 let (w, h) = scaled_size(width, height, scale, DLSS);
                 assert_eq!((w % 16, h % 16), (0, 0));
+                if width == 3440 {
+                    assert_eq!(w % 32, 0);
+                }
                 assert!(w <= width && h <= height);
             }
             assert_eq!(scaled_size(width, height, 1.0, DLSS), (width, height));

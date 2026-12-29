@@ -544,11 +544,12 @@ fn worker() {
     WORKER.set(true);
     crate::host::frame_thread();
     crate::host::disable_thread_power_throttling();
-    // Match the title's submit thread priority so queued submissions are not delayed behind bulk workers.
+    // Stay strictly above capped title threads (NORMAL=0) without ever
+    // preempting XMA/APU/pacer (HIGHEST=2) or DSP (TIME_CRITICAL=15).
     // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
     unsafe {
         use windows::Win32::System::Threading::*;
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
     let mut last_done = 0u64;
     let mut last_active: Option<Instant> = None;

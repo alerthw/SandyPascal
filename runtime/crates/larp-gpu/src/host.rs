@@ -2058,6 +2058,10 @@ fn create() -> windows::core::Result<Host> {
 /// made in the layout the title names, which `ID3D12Device10` takes. The
 /// error names the missing one; a device without it is no host device.
 fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
+    let force_legacy = matches!(
+        std::env::var("LARP_LEGACY_BARRIERS").ok().as_deref().map(str::trim),
+        Some("1" | "on" | "true" | "yes")
+    );
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
     // SAFETY: writes `options` of the given size.
     let ok = unsafe {
@@ -2065,28 +2069,30 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut options).cast(), size_of_val(&options) as u32)
             .is_ok()
     };
-    if !ok || !options.EnhancedBarriersSupported.as_bool() {
-        return Err(windows::core::Error::new(
-            DXGI_ERROR_UNSUPPORTED,
-            "the host device has no D3D12 enhanced barriers (D3D12_OPTIONS12.EnhancedBarriersSupported), which \
-             the layer requires",
-        ));
+    let supported = ok && options.EnhancedBarriersSupported.as_bool();
+    if force_legacy || !supported {
+        crate::barriers::enable_legacy_barriers();
+        tracing::info!(
+            forced = force_legacy,
+            enhanced_supported = supported,
+            "host device: isolated Legacy D3D12 ResourceBarrier compatibility path enabled (LARP_LEGACY_BARRIERS)"
+        );
+    } else {
+        device.cast::<ID3D12Device10>().map_err(|e| {
+            windows::core::Error::new(
+                e.code(),
+                "the host device is no ID3D12Device10 (D3D12 enhanced barriers: a texture made in a layout), which the \
+                 layer requires",
+            )
+        })?;
     }
-    device.cast::<ID3D12Device10>().map_err(|e| {
-        windows::core::Error::new(
-            e.code(),
-            "the host device is no ID3D12Device10 (D3D12 enhanced barriers: a texture made in a layout), which the \
-             layer requires",
-        )
-    })?;
     crate::allocators::closed_list(crate::allocators::DIRECT, device)?
         .cast::<ID3D12GraphicsCommandList7>()
         .map(drop)
         .map_err(|e| {
             windows::core::Error::new(
                 e.code(),
-                "the host device's command lists are no ID3D12GraphicsCommandList7 (D3D12 enhanced barriers), \
-                 which the layer requires",
+                "the host device's command lists are no ID3D12GraphicsCommandList7 (requires D3D12 Agility SDK 620)",
             )
         })
 }
@@ -9263,13 +9269,9 @@ impl Host {
                 }
                 crate::barriers::record_textures(&list, &back);
                 if !ahead {
-                    // Subresources already in a COPY_DEST-compatible layout
-                    // (COMMON / DIRECT_QUEUE_COMMON / COPY_DEST) are skipped by
-                    // `barriers::bracket`. In a standalone ExecuteCommandLists
-                    // the submit boundary synced those writes; in a coalesced
-                    // batch, emit an explicit global enhanced barrier so
-                    // subsequent lists in the same batch observe the copies.
-                    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+                    if crate::barriers::legacy_on() {
+                        crate::barriers::legacy_buffer_uav(&list, None);
+                    } else if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
                         let global = D3D12_GLOBAL_BARRIER {
                             SyncBefore: D3D12_BARRIER_SYNC_COPY,
                             SyncAfter: D3D12_BARRIER_SYNC_ALL,
@@ -15326,13 +15328,26 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+/// Swap chain back-buffer count for non-Streamline flip-discard paths.
+/// Triple-buffering (`3`, override via `LARP_SWAP_BUFFERS=2..=4`) lets MVFG/FSR
+/// pacer queue `Gen(0) -> Gen(1) -> Kept` cleanly without double-buffer front stalls.
+const BUFFERS: u32 = 3;
+
+fn swap_buffers() -> u32 {
+    static COUNT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::env::var("LARP_SWAP_BUFFERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(BUFFERS, |n| n.clamp(2, 4))
+    })
+}
 
 fn buffers() -> u32 {
     if !crate::xefg::on() && crate::streamline::active() {
         crate::streamline::buffers()
     } else {
-        BUFFERS
+        swap_buffers()
     }
 }
 
@@ -15365,12 +15380,30 @@ pub(crate) fn vsync_requested() -> bool {
     })
 }
 
+/// Whether frame-generation presents avoid `DXGI_PRESENT_ALLOW_TEARING`
+/// (`LARP_FG_NO_TEARING`, default ON; `=0` restores tearing flips for VRR).
+/// On triple-buffered `FLIP_DISCARD`, `Present(0, 0)` is non-blocking mailbox
+/// presentation: zero horizontal tearing (Issue #17) and zero vblank stall.
+fn fg_no_tearing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_FG_NO_TEARING")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
 /// Resolved `(sync_interval, flags)` for `IDXGISwapChain::Present`.
 /// When `LARP_VSYNC=1`, uses `Present(1, 0)` on plain/FSR/XeSS paths and on
 /// Streamline DLSS-G when `is_vsync_support_available` is supported (falling
 /// back to `Present(0, 0)` if Streamline explicitly reports VSync unsupported).
+/// When MVFG/FSR pacer is active, uses tear-free non-blocking `Present(0, 0)`
+/// by default (`LARP_FG_NO_TEARING=0` re-enables tearing flips).
 pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
     if vsync_requested() {
+        if crate::dlssfg::running().is_some() {
+            return (0, DXGI_PRESENT(0));
+        }
         if crate::streamline::active()
             && crate::dlssfg::dlss_wanted()
             && crate::streamline::dlssg_vsync_supported() == Some(false)
@@ -15385,6 +15418,9 @@ pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
             return (0, DXGI_PRESENT(0));
         }
         return (1, DXGI_PRESENT(0));
+    }
+    if fg_no_tearing() && crate::dlssfg::running().is_some() {
+        return (0, DXGI_PRESENT(0));
     }
     (0, present_flags())
 }
@@ -17019,7 +17055,8 @@ impl Host {
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
     ) -> Option<ID3D12Resource> {
-        let device = self.device.cast::<ID3D12Device10>().ok()?;
+        let legacy = crate::barriers::legacy_on();
+        let device10 = if legacy { None } else { Some(self.device.cast::<ID3D12Device10>().ok()?) };
         let desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
@@ -17032,25 +17069,52 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
+        let plain_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
         // SAFETY: a plain buffer, with a live heap for a placed allocation.
         let made = unsafe {
             if let Some((heap, offset)) = placement {
-                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
+                if let Some(device) = device10.as_ref() {
+                    device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
+                } else {
+                    self.device.CreatePlacedResource(heap, offset, &plain_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+                }
             } else {
                 crate::made::at("card buffer", size);
                 MADE[4].fetch_add(1, Ordering::Relaxed);
                 MADE[5].fetch_add(size, Ordering::Relaxed);
                 let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                device.CreateCommittedResource3(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_BARRIER_LAYOUT_UNDEFINED,
-                    None,
-                    None,
-                    None,
-                    &mut buffer,
-                ).map(|()| {
+                let res = if let Some(device) = device10.as_ref() {
+                    device.CreateCommittedResource3(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_BARRIER_LAYOUT_UNDEFINED,
+                        None,
+                        None,
+                        None,
+                        &mut buffer,
+                    )
+                } else {
+                    self.device.CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &plain_desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buffer,
+                    )
+                };
+                res.map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
                         note_buffer("unordered access", buffer, size);
@@ -17070,19 +17134,35 @@ impl Host {
     /// [`Host::owned_title_buffer`]'s buffer reserved, its memory the tiles
     /// its caller maps (`crate::poolheap::map`) (larpcity/larp#5693).
     pub(crate) fn owned_title_buffer_reserved(&self, size: u64) -> Option<ID3D12Resource> {
-        let device = self.device.cast::<ID3D12Device10>().ok()?;
-        let desc = crate::poolheap::buffer_desc(size);
         let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: a plain reserved buffer; the out pointer is ours.
-        let made = unsafe {
-            device.CreateReservedResource2(
-                &desc,
-                D3D12_BARRIER_LAYOUT_UNDEFINED,
-                None,
-                None::<&ID3D12ProtectedResourceSession>,
-                None,
-                &mut buffer,
-            )
+        let made = if crate::barriers::legacy_on() {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size.max(1),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            // SAFETY: a plain reserved buffer on legacy D3D12; the out pointer is ours.
+            unsafe { self.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) }
+        } else {
+            let device = self.device.cast::<ID3D12Device10>().ok()?;
+            let desc = crate::poolheap::buffer_desc(size);
+            // SAFETY: a plain reserved buffer; the out pointer is ours.
+            unsafe {
+                device.CreateReservedResource2(
+                    &desc,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    None,
+                    None::<&ID3D12ProtectedResourceSession>,
+                    None,
+                    &mut buffer,
+                )
+            }
         };
         match made {
             Ok(()) => buffer,

@@ -2606,32 +2606,19 @@ fn pacer() {
         None
     };
     let spin = fg_spin_margin();
-    let mut last_show: Option<Instant> = None;
     let mut presenting = held(&PRESENTING);
     loop {
-        let Some((at, is_generated, step_hint)) = presenting.as_ref().and_then(|p| {
-            let (at, shown) = p.waiting.front()?;
-            let each = p.waiting.len().max(1) as u32;
-            Some((*at, matches!(shown, Shown::Generated(_)), p.interval / each.max(2)))
-        }) else {
+        let Some(at) = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at)) else {
             presenting = WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner());
             continue;
         };
-        // Anti-bunching: after a delayed Present(), never fire a generated frame
-        // back-to-back (<55% of step, clamped 2..10 ms). Never delay real Kept frames.
-        let target = if is_generated && let Some(prev) = last_show {
-            let min_gap = (step_hint / 2).clamp(Duration::from_millis(2), Duration::from_millis(10));
-            at.max(prev + min_gap)
-        } else {
-            at
-        };
         let now = Instant::now();
-        if now < target {
-            let sleep = (target - now).saturating_sub(spin);
+        if now < at {
+            let sleep = (at - now).saturating_sub(spin);
             if sleep.is_zero() {
                 // Instant uses QPC on Windows. Never spin while holding PRESENTING.
                 drop(presenting);
-                while Instant::now() < target {
+                while Instant::now() < at {
                     std::hint::spin_loop();
                 }
             } else if let Some(clock) = timer {
@@ -2666,7 +2653,6 @@ fn pacer() {
         drop(presenting);
         if let Some(sc) = sc {
             present_swap_chain(&sc);
-            last_show = Some(Instant::now());
         }
         drop(_sc_lock);
         presenting = held(&PRESENTING);

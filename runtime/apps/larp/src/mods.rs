@@ -173,14 +173,39 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
     }
 }
 
-/// The Resolution option's size (`LARP_RESOLUTION`) when the title's own
-/// mode list does not have it (the 16:10 sizes): those need
-/// [`larp_ultrawide`]'s any-resolution patches, which this then starts
+/// The Resolution option's size (`LARP_RESOLUTION`, or `resolution = ...` in
+/// `settings.ini` when `LARP_RESOLUTION` is unset) when the title's own mode
+/// list does not have it (16:10 / 21:9 ultrawide such as `3440x1440`): those
+/// need [`larp_ultrawide`]'s any-resolution patches, which this then starts
 /// with that size whatever the Ultrawide toggle says.
 fn unlisted_resolution() -> Option<(u32, u32)> {
-    let text = std::env::var("LARP_RESOLUTION").ok()?;
+    let text = std::env::var("LARP_RESOLUTION")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(settings_ini_resolution)?;
     let (w, h) = larp_game::settings::output_choice(&text)?;
     (!larp_game::settings::title_lists(w, h)).then_some((w, h))
+}
+
+fn settings_ini_resolution() -> Option<String> {
+    let data_dir = std::env::var_os("LARP_DATA_DIR")?;
+    let ini_path = PathBuf::from(data_dir).join("7952987A").join("settings.ini");
+    let raw = std::fs::read_to_string(ini_path).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("resolution") {
+                let val = v.trim();
+                if !val.is_empty() && !val.eq_ignore_ascii_case("default") {
+                    return Some(val.to_owned());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless

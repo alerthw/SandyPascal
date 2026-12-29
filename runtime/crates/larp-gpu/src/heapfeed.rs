@@ -2291,9 +2291,10 @@ fn writers_done(generation: usize) {
             || active_shards.iter().any(|w| w.0[generation].load(Ordering::Acquire) != 0)
     };
     // Writers can be lower-priority title threads. Repeated yields under
-    // pressure do not necessarily schedule them. Park on their completion
-    // address sooner. The completion check and wake protocol stay unchanged.
-    let park_at = if crate::hybrid18::on() { 72 } else { 320 };
+    // pressure starve them for 12-40 ms (observed in WriterMax telemetry).
+    // Park on their completion address quickly so the OS immediately schedules
+    // the writer and cuts 1% low submission stalls.
+    let park_at = 48;
     let mut since = None;
     while busy() {
         spins += 1;

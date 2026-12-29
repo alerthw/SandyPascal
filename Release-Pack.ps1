@@ -9,7 +9,7 @@
   via streaming Windows Schannel curl.exe --http1.1 with starter-asset cleanup.
 #>
 param(
-    [string]$Version = "1.0.9",
+    [string]$Version = "1.1.0",
     [string]$Tag = "v$Version",
     [string]$Dependencies = "d:\Games\GTA.6.Recomp-InsaneRamZes\.vodka-sandypascal\dist\v0.5.5-sandypascal",
     [string]$ViceHookDll = "d:\Games\GTA.6.Recomp-InsaneRamZes\SandyPascal-Studio\runtime\mods\ViceHook.dll",
