@@ -311,6 +311,8 @@ const PRESET_KEYS: &[&str] = &[
     "water_quality",
     "water_surface_wave_sim_quality",
     "water_tessellation_quality",
+    "directional_screen_space_shadow_quality",
+    "world_height_shadow_quality",
     "tree_quality",
     "decal_quality",
     "imposter_quality",
@@ -424,6 +426,13 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         "shadow_long_shadows" | "shadow_particle_shadows" => match preset {
             High | Ultra => "on",
             _ => "off",
+        },
+        "directional_screen_space_shadow_quality" | "world_height_shadow_quality" => match preset {
+            UltraLow | VeryLow | Low | SandyPascalBoost => "0",
+            PrettyLow | SandyPascalPc | Medium => "1",
+            High => "2",
+            Ultra => "3",
+            Custom => "default",
         },
         "max_tex_upgrades_per_frame" => match preset {
             UltraLow | VeryLow | Low | SandyPascalBoost => "10",

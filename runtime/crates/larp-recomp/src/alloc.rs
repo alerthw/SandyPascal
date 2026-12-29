@@ -290,10 +290,28 @@ pub extern "win64" fn recomp_fill_buffer_nt_0xff(dst: *mut u8, len: u32) {
 }
 
 /// Replacement for `AUDIO_ZeroBuffer1024NonTemporal` (`+0x4d9f6c0`, 13 xrefs):
-/// replaces 32 cache-evicting `VMOVNTPS` stores + `SFENCE` with cached zeroing.
+/// replaces 32 cache-evicting `VMOVNTPS` stores + `SFENCE` with cached native
+/// AVX1 256-bit zeroing (zero `memset` call overhead, Sandy Bridge safe).
 pub extern "win64" fn recomp_zero_buffer_1024_nt(dst: *mut u8) {
     // SAFETY: verified against `+0x4d9f6c0` (writes 32 * 32 = 1024 bytes).
-    unsafe { std::ptr::write_bytes(dst, 0, 1024) };
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx"))]
+    unsafe {
+        use std::arch::x86_64::{_mm256_setzero_ps, _mm256_storeu_ps};
+        let z = _mm256_setzero_ps();
+        let d = dst.cast::<f32>();
+        let mut off = 0usize;
+        while off < 256 {
+            _mm256_storeu_ps(d.add(off), z);
+            _mm256_storeu_ps(d.add(off + 8), z);
+            _mm256_storeu_ps(d.add(off + 16), z);
+            _mm256_storeu_ps(d.add(off + 24), z);
+            off += 32;
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx")))]
+    unsafe {
+        std::ptr::write_bytes(dst, 0, 1024);
+    }
 }
 
 type TlsInitHelperFn = unsafe extern "win64" fn();

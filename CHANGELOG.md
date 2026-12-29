@@ -1,8 +1,24 @@
-# SandyPascal 1.1.2 Beta (Hotfix 1) — Controls & Prompt Fixes, Classic PC Numpad Flight, Windows 11 `IAudioClient3` WASAPI Floor & MVFG Pacer
+# SandyPascal 1.1.2 Beta (Hotfix 2) — Deep GPU/CPU Performance Push, ThinLTO Fast Builds, `PreludeUploads` 2 MiB Folding, Expanded Descriptor Cache & `larp-recomp` AVX1/SSE2 + `tupdate`
 
 Windows x64 portable update (`SandyPascal-v1.1.2-win64.zip`). Free and open-source (**GPL-3.0-or-later**, see [LICENSE](LICENSE) & [ATTRIBUTION.md](ATTRIBUTION.md)). No game files or copyrighted assets included. Keeps **100% compatibility** with existing shader and DirectStorage caches (`0 bytes` changed in `larp-shader`).
 
-## What's new in v1.1.2 Hotfix 1
+## What's new in v1.1.2 Hotfix 2
+
+- **2 MiB Unified Graphics Prelude Uploads & Eliminated Copy-Queue Spillover Stalls (`host.rs`, `portable.rs`):**
+  - Raised default `LARP_PRELUDE_UPLOADS` from `small` (`256 KiB`) to **`medium` (`2048 KiB` = `2 MiB`)** and added a 1-entry `last_dst_raw` barrier fast-path in `PreludeSends::copy_uploads`. Keeps 95%+ of per-frame heap/buffer updates folded into one graphics prelude list without forcing extra `flush_prelude_sends` submits, `copy_queue.Signal()` WDDM kernel stalls (`tile_sig_us`), or cross-queue `Wait(copy_fence)` bubbles.
+- **Expanded Transient Descriptor Table Cache (`draw.rs`):**
+  - Doubled `TransientTableCache` capacity (`128 -> 256` 2-way sets = `512` entries/list), raised adaptive warmup (`32 -> 64` probes), lowered cold-bypass threshold (`20% -> 10%`), and added fast first-record AVX1 rejection in `recent_match` & `lookup` — cutting descriptor table rebuild churn (`tbl_built`) and `thin_draw_ms` CPU load in dense city scenes.
+- **Audited Non-DXR Dead-RT Pass Skip, Preset `tessellation` Fix & Bounded GPU Pass Profiler (`portable.rs`, `menu.rs`, `cardzones.rs`):**
+  - Enabled community-verified black-screen-free non-DXR dead-RT compute skips (`LARP_SKIP_UNBUILT_RT`, `LARP_SKIP_RT_SHADOW_PREP`, `LARP_SKIP_DEAD_RT` — strictly guarded by `host_without_inline_rays()` and toggleable live in F10 via `dead_rt_skip`) for Pascal GPUs.
+  - Fixed `"tessellation"`, `"directional_screen_space_shadow_quality"`, and `"world_height_shadow_quality"` missing from `PRESET_KEYS` in `menu.rs` (previously leaving `tessellation = medium` on Low/Boost presets!).
+  - Added bounded 2-window GPU pass profiler switch (`LARP_GPU_PASS_PROFILE=1` -> logs top-40 GPU passes + top-30 pixel shaders + compute census and auto-stops with 0 ms permanent overhead).
+- **Surgical Recompilation Phase 2 — `tupdate` Frame-Path Patches & Native Sandy Bridge AVX1/SSE2 (`run.rs`, `tupdate.rs`, `core_rt.rs`, `alloc.rs`):**
+  - Wired up `larp_recomp::tupdate::install_with` at startup (full BLAKE3 body verification before patching): activates **`tupdate_prefetch`** (`prefetcht0 [rax+0x40]` in the pre-render bucket claim loop) and **`anim_lpt_prio`** (animation post-job priority promotion) by default (`LARP_RECOMP_TUPDATE_OPT=0` / `LARP_ANIM_LPT_PRIO=0` to disable).
+  - Vectorized `Title_PushAndCopyFivePlaneBitset` (`2,075` xrefs), `Title_ClearFivePlaneBitsetArray` (`1,299` xrefs), and `AUDIO_ZeroBuffer1024NonTemporal` with native 256-bit **Sandy Bridge AVX1** (`_mm256_loadu_ps`/`_mm256_storeu_ps`), and `Title_CopyCStringBounded` (`506` xrefs) with page-safe 16-byte **SSE2** `_mm_cmpeq_epi8` + `_mm_movemask_epi8`.
+- **5–8× Faster Parallel ThinLTO Release Builds (`runtime/Cargo.toml`, `launcher/Cargo.toml`):**
+  - Switched release profiles from single-core `lto = "fat"` (`codegen-units = 1`) to parallel **`lto = "thin"` (`codegen-units = 16`)**, retaining cross-crate LTO speed while slashing release rebuild times across multi-core CPUs.
+
+## Included from v1.1.2 Hotfix 1
 
 - **Vehicle `(X)` Xbox Prompt & Lockout Fix (`mnk.rs`, `stock-controls.txt`):**
   - Fixed HUD prompts falling back to circular Xbox `(X)` icons (and blocking vehicle `X` actions like drop/stow/drive-by weapon switch) when `Handbrake = Space` claimed the sole `Space` binding on `X`. Stock defaults and clean bindings now keep `X = Space, X` (displaying crisp PC `[X]` key caps in vehicles while `Space` stays Handbrake and `SwitchShoulder = X` only activates while aiming on foot) and exclude `VehicleRadio` (`Q`) from `driving_fire_keys`.

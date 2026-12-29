@@ -112,11 +112,37 @@ pub unsafe fn install<E: std::fmt::Display>(
     size: usize,
     patch: impl Fn(usize, &[u8], &[u8]) -> Result<(), E>,
 ) {
-    if flag("LARP_RECOMP_TUPDATE_OPT") {
+    // SAFETY: delegated to caller.
+    unsafe {
+        install_with(
+            base,
+            size,
+            flag("LARP_RECOMP_TUPDATE_OPT"),
+            flag("LARP_ANIM_LPT_PRIO"),
+            flag("LARP_STREAM_BIT_TEST_OR"),
+            patch,
+        );
+    }
+}
+
+/// Same as [`install`] with explicit per-patch toggles so callers can default
+/// verified frame-path patches ON without mutating process environment variables.
+///
+/// # Safety
+/// Same requirements as [`install`].
+pub unsafe fn install_with<E: std::fmt::Display>(
+    base: usize,
+    size: usize,
+    tupdate_prefetch: bool,
+    anim_lpt_prio: bool,
+    stream_bit_test_or: bool,
+    patch: impl Fn(usize, &[u8], &[u8]) -> Result<(), E>,
+) {
+    if tupdate_prefetch {
         // SAFETY: delegated to caller.
         unsafe { install_prefetch(base, size, &patch) };
     }
-    if flag("LARP_ANIM_LPT_PRIO") {
+    if anim_lpt_prio {
         // SAFETY: delegated to caller.
         match unsafe { install_anim_lpt_prio(base, size, LPT_BUILDER_HASH, &patch) } {
             Ok(stub) => tracing::info!(
@@ -126,7 +152,7 @@ pub unsafe fn install<E: std::fmt::Display>(
             Err(error) => tracing::warn!(?error, "T_update anim priority promotion unavailable"),
         }
     }
-    if flag("LARP_STREAM_BIT_TEST_OR") {
+    if stream_bit_test_or {
         // SAFETY: delegated to caller.
         match unsafe { install_stream_bit_test_or(base, size, &patch) } {
             StreamBit::Installed => {

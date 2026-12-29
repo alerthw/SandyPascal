@@ -5,7 +5,7 @@
 
 **A Windows x64 D3D12 compatibility runtime and desktop launcher for legacy CPUs (AVX1 / SSE4.2) and GPUs (Pascal, Polaris, Arc, RTX)**
 
-Windows x64 &nbsp; · &nbsp; v1.1.2 Beta (Hotfix 1) &nbsp; · &nbsp; English / Русский
+Windows x64 &nbsp; · &nbsp; v1.1.2 Beta (Hotfix 2) &nbsp; · &nbsp; English / Русский
 
 ### [Download Portable ZIP (v1.1.2)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.2/SandyPascal-v1.1.2-win64.zip)
 
@@ -21,7 +21,13 @@ SandyPascal pairs a lightweight WebView2 desktop launcher with an adapted D3D12 
 
 Extract the full portable ZIP into a fresh folder (or use the launcher's built-in auto-updater). Keep the launcher, `runtime/`, and `sp-probe.exe` together. Existing shader, `meshemu`, and DirectStorage caches are reused automatically with **0% shader rebuild** (`0 bytes` changed in `larp-shader`).
 
-### What's new in v1.1.2 (Hotfix 1)
+### What's new in v1.1.2 (Hotfix 2)
+
+- **Deep GPU/CPU Performance Push & Zero-Stutter Streaming (`host.rs`, `draw.rs`, `portable.rs`, `menu.rs`, `cardzones.rs`, `larp-recomp`):**
+  - Raised default `LARP_PRELUDE_UPLOADS` to **`medium` (`2 MiB`)** with a fast barrier dedup path to eliminate per-frame copy-queue spillovers and `copy_queue.Signal()` WDDM stalls (`tile_sig_us`).
+  - Doubled `TransientTableCache` (`256` sets / `512` entries) with tuned cold-bypass (`64` probes / `10%`) and fast AVX1 first-record checks to cut descriptor table rebuild churn (`thin_draw_ms`).
+  - Enabled community-verified black-screen-free non-DXR dead-RT compute pass skips on Pascal GPUs (toggleable live in F10 via `dead_rt_skip`), fixed missing `tessellation` / shadow keys in F10 presets, and added a bounded 2-window GPU pass profiler (`LARP_GPU_PASS_PROFILE=1`).
+  - Activated BLAKE3-verified `tupdate_prefetch` + `anim_lpt_prio` frame-path patches and native **AVX1 / SSE2** SIMD kernels in `larp-recomp` (`core_rt.rs`, `alloc.rs`), plus switched release builds to parallel **ThinLTO** (`codegen-units = 16`).
 
 - **Controls, HUD Prompts & Classic PC Numpad Flight (`mnk.rs`, `stock-controls.txt`, `launcher`):**
   - Fixed vehicle HUD prompts falling back to circular Xbox `(X)` icons and blocking vehicle `X` actions when `Handbrake = Space` claimed the sole `Space` key on `X` (`X = Space, X` now keeps PC `[X]` working in cars while `Space` stays Handbrake), and excluded `VehicleRadio` (`Q`) from car fire prompts.

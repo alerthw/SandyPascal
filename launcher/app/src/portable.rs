@@ -732,10 +732,15 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
         // non-mesh Wave32 GPUs (Pascal/RDNA1) when d3d12.dll proxy is present;
         // strictly disable on native mesh GPUs and isolated legacy Wave64 GPUs.
         .env("LARP_MESHEMU", if use_meshemu { "1" } else { "0" })
-        // Always keep RT skip guards off so unbuilt-RT passes never blank the 3D scene
-        .env("LARP_SKIP_UNBUILT_RT", "0")
-        .env("LARP_SKIP_RT_SHADOW_PREP", "0")
-        .env("LARP_SKIP_DEAD_RT", "0")
+        // Audited black-screen-free non-DXR dead-RT compute pass skip ONLY on
+        // Pascal (`host_without_inline_rays()`); strictly off on DXR GPUs and
+        // toggleable live in F10 (`dead_rt_skip`).
+        .env("LARP_SKIP_UNBUILT_RT", if a["pascal"] == true { "1" } else { "0" })
+        .env("LARP_SKIP_RT_SHADOW_PREP", if a["pascal"] == true { "1" } else { "0" })
+        .env("LARP_SKIP_DEAD_RT", if a["pascal"] == true { "1" } else { "0" })
+        // Verified frame-path CPU patches (`tupdate_prefetch` + `anim_lpt_prio`).
+        .env("LARP_RECOMP_TUPDATE_OPT", "1")
+        .env("LARP_ANIM_LPT_PRIO", "1")
         // Universal v1.1.0 stability, triple-buffered swapchain, tear-free FG & CPU/RAM optimizations
         .env("LARP_SWAP_BUFFERS", "3")
         .env("LARP_FG_NO_TEARING", "auto")
@@ -815,7 +820,7 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             .env("LARP_THIN_TABLE_MASK", "1")
             .env("LARP_QUEUE_COALESCE", "1")
             .env("LARP_UNIFIED_PRELUDE", "1")
-            .env("LARP_PRELUDE_UPLOADS", "small")
+            .env("LARP_PRELUDE_UPLOADS", "medium")
             .env("LARP_COALESCE_COPYBACK", "0")
             .env("LARP_TRANSIENT_TABLE_CACHE", "1")
             .env("LARP_TRANSIENT_ADAPTIVE", "1")

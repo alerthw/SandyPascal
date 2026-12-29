@@ -207,6 +207,61 @@ type PushBitsetFrameFn = unsafe extern "win64" fn(*mut u8, *const [u8; 32], u32)
 type EngineAllocFn = unsafe extern "win64" fn(u32, u32) -> *mut usize;
 type EngineFreeFn = unsafe extern "win64" fn(*mut usize);
 
+/// Native Sandy Bridge AVX1 256-bit copy for 384-byte (`12 * 32B`) bitset planes
+/// (zero `memcpy` call overhead, strictly AVX1 — no AVX2 instructions).
+#[inline(always)]
+unsafe fn copy_384b_fast(src: *const u8, dst: *mut u8) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx"))]
+    // SAFETY: caller guarantees 384 readable bytes at `src` and 384 writable bytes at `dst`.
+    unsafe {
+        use std::arch::x86_64::{_mm256_loadu_ps, _mm256_storeu_ps};
+        let s = src.cast::<f32>();
+        let d = dst.cast::<f32>();
+        let mut off = 0usize;
+        while off < 96 {
+            let v0 = _mm256_loadu_ps(s.add(off));
+            let v1 = _mm256_loadu_ps(s.add(off + 8));
+            let v2 = _mm256_loadu_ps(s.add(off + 16));
+            let v3 = _mm256_loadu_ps(s.add(off + 24));
+            _mm256_storeu_ps(d.add(off), v0);
+            _mm256_storeu_ps(d.add(off + 8), v1);
+            _mm256_storeu_ps(d.add(off + 16), v2);
+            _mm256_storeu_ps(d.add(off + 24), v3);
+            off += 32;
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx")))]
+    // SAFETY: caller guarantees 384 non-overlapping bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src, dst, 0x180);
+    }
+}
+
+/// Native Sandy Bridge AVX1 256-bit zeroing for `0x780` (1920B = `60 * 32B`) bitset arrays.
+#[inline(always)]
+unsafe fn zero_1920b_fast(dst: *mut u8) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx"))]
+    // SAFETY: caller guarantees 1920 writable bytes at `dst`.
+    unsafe {
+        use std::arch::x86_64::{_mm256_setzero_ps, _mm256_storeu_ps};
+        let z = _mm256_setzero_ps();
+        let d = dst.cast::<f32>();
+        let mut off = 0usize;
+        while off < 480 {
+            _mm256_storeu_ps(d.add(off), z);
+            _mm256_storeu_ps(d.add(off + 8), z);
+            _mm256_storeu_ps(d.add(off + 16), z);
+            _mm256_storeu_ps(d.add(off + 24), z);
+            off += 32;
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx")))]
+    // SAFETY: caller guarantees 1920 writable bytes.
+    unsafe {
+        std::ptr::write_bytes(dst, 0, 0x780);
+    }
+}
+
 /// Replacement for `Title_PushAndCopyFivePlaneBitset` (`+0x1c86590`, 2,075 xrefs).
 pub extern "win64" fn recomp_push_and_copy_five_plane_bitset(
     desc: *const [u8; 32],
@@ -254,7 +309,7 @@ pub extern "win64" fn recomp_push_and_copy_five_plane_bitset(
         let dst = frame_bitset_element(new_frame);
         let src = ctx.add(0x128);
         for p in 0..5usize {
-            std::ptr::copy_nonoverlapping(src, dst.add(p * 0x180), 0x180);
+            copy_384b_fast(src, dst.add(p * 0x180));
         }
         (ctx.add(0x478) as *mut u16).write(0);
         new_frame
@@ -268,7 +323,7 @@ pub extern "win64" fn recomp_clear_five_plane_bitset_array() {
         let ctx = tls_bitset_ctx();
         let frame = top_bitset_frame(ctx);
         let elem = frame_bitset_element(frame);
-        std::ptr::write_bytes(elem, 0, 0x780);
+        zero_1920b_fast(elem);
     }
 }
 
@@ -321,6 +376,30 @@ pub extern "win64" fn recomp_copy_cstring_bounded(
             return dst;
         }
         let mut i = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{
+                _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_setzero_si128, _mm_storeu_si128,
+            };
+            let zero = _mm_setzero_si128();
+            // Safe 16-byte SSE2 chunks whenever at least 16 bytes remain in `max_copy`
+            // and the chunk does not cross a 4 KiB page boundary (avoids reading past
+            // an unmapped guard page if `src` is a short string near page end).
+            while i + 16 <= max_copy && ((src.add(i) as usize) & 0xFFF) <= 0xFF0 {
+                let chunk = _mm_loadu_si128(src.add(i).cast());
+                let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, zero)) as u32;
+                if mask == 0 {
+                    _mm_storeu_si128(dst.add(i).cast(), chunk);
+                    i += 16;
+                } else {
+                    let tail = mask.trailing_zeros() as usize;
+                    std::ptr::copy_nonoverlapping(src.add(i), dst.add(i), tail);
+                    i += tail;
+                    dst.add(i).write(0);
+                    return dst;
+                }
+            }
+        }
         while i < max_copy {
             let b = src.add(i).read();
             if b == 0 {

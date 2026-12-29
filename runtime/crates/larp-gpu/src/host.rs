@@ -7261,18 +7261,18 @@ enum PreludeUploads {
 impl PreludeUploads {
     fn parse(raw: Option<&str>) -> Self {
         let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Self::Small;
+            return Self::Medium;
         };
         let lower = s.to_ascii_lowercase();
         match lower.as_str() {
             "0" | "off" | "false" | "no" => Self::Off,
-            "1" | "on" | "true" | "small" => Self::Small,
-            "medium" | "med" => Self::Medium,
+            "1" | "on" | "true" | "medium" | "med" => Self::Medium,
+            "small" => Self::Small,
             "all" => Self::All,
             other => match other.parse::<u64>() {
                 Ok(0) => Self::Off,
                 Ok(kb) => Self::CustomKb(kb.min(32 * 1024)),
-                Err(_) => Self::Small,
+                Err(_) => Self::Medium,
             },
         }
     }
@@ -7406,6 +7406,7 @@ impl PreludeSends {
         seen.clear();
         let mut to_common = PRELUDE_BARRIERS.take();
         to_common.clear();
+        let mut last_dst_raw = 0usize;
         // SAFETY: `list` is an open graphics command list held by `PreludeSends`;
         // callers retire source and destination buffers under submission `number`.
         let recorded = unsafe {
@@ -7414,12 +7415,16 @@ impl PreludeSends {
                     let copy = &copies[index];
                     let dst = copy.to.borrow();
                     list.CopyBufferRegion(dst, at, copy.from.borrow(), offset, len);
-                    if seen.insert(dst.as_raw() as usize) {
-                        to_common.push(transition(
-                            dst,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                            D3D12_RESOURCE_STATE_COMMON,
-                        ));
+                    let raw = dst.as_raw() as usize;
+                    if raw != last_dst_raw {
+                        last_dst_raw = raw;
+                        if seen.insert(raw) {
+                            to_common.push(transition(
+                                dst,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_COMMON,
+                            ));
+                        }
                     }
                     counts[2 * copy.class as usize] += 1;
                     counts[2 * copy.class as usize + 1] += len;
@@ -18779,10 +18784,10 @@ mod prelude_sends_tests {
     #[test]
     fn prelude_uploads_mode_parses_all_values() {
         use super::PreludeUploads;
-        assert_eq!(PreludeUploads::parse(None), PreludeUploads::Small);
-        assert_eq!(PreludeUploads::parse(Some("")), PreludeUploads::Small);
+        assert_eq!(PreludeUploads::parse(None), PreludeUploads::Medium);
+        assert_eq!(PreludeUploads::parse(Some("")), PreludeUploads::Medium);
         assert_eq!(PreludeUploads::parse(Some("all")), PreludeUploads::All);
-        assert_eq!(PreludeUploads::parse(Some("1")), PreludeUploads::Small);
+        assert_eq!(PreludeUploads::parse(Some("1")), PreludeUploads::Medium);
         assert_eq!(PreludeUploads::parse(Some("medium")), PreludeUploads::Medium);
         assert_eq!(PreludeUploads::parse(Some("small")), PreludeUploads::Small);
         assert_eq!(PreludeUploads::parse(Some("1024")), PreludeUploads::CustomKb(1024));

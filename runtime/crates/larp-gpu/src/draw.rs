@@ -2134,7 +2134,7 @@ fn records_eq_nonzero(a: &[u64; 4], b: &[u64; 4]) -> bool {
     }
 }
 
-const TRANSIENT_SETS: usize = 128;
+const TRANSIENT_SETS: usize = 256;
 const TRANSIENT_MAX_ENTRIES: usize = 32;
 const TRANSIENT_MAX_SLOTS: u32 = 256;
 const TABLE_SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
@@ -2202,7 +2202,7 @@ impl TransientTableCache {
         ((layout ^ (layout >> 16) ^ (layout >> 32)) as usize) & (LAYOUT_STAT_SLOTS - 1)
     }
 
-    /// Returns `false` when `layout` is proven cold (`probes >= 32` and `< 20%` hit rate),
+    /// Returns `false` when `layout` is proven cold (`probes >= 64` and `< 10%` hit rate),
     /// with automatic periodic decay so layouts that turn hot re-enter the cache.
     #[inline]
     fn should_probe(&mut self, layout: u64) -> bool {
@@ -2214,10 +2214,10 @@ impl TransientTableCache {
             *slot = (layout, 0, 0);
             return true;
         }
-        if slot.1 < 32 {
+        if slot.1 < 64 {
             return true;
         }
-        if u32::from(slot.2) * 5 >= u32::from(slot.1) {
+        if u32::from(slot.2) * 10 >= u32::from(slot.1) {
             return true;
         }
         // Cold layout: skip cache 15 out of 16 times, probing 1/16 to detect phase changes.
@@ -2322,8 +2322,9 @@ impl TransientTableCache {
             && b.count == count
             && b.records.len() == records.len()
             && b.entries.len() == entries.len()
-            && b.records.iter().zip(records).all(|(a, b)| records_eq_nonzero(a, b))
+            && (records.is_empty() || records_eq_nonzero(&b.records[0], &records[0]))
             && b.entries.iter().zip(entries).all(|(a, b)| (a ^ b) & TABLE_SHAPE == 0)
+            && b.records.iter().skip(1).zip(records.iter().skip(1)).all(|(a, b)| records_eq_nonzero(a, b))
             && Self::revalidate_built(b, seq, records)
         {
             Some(b)
@@ -2345,8 +2346,9 @@ impl TransientTableCache {
                 && b.count == count
                 && b.entries.len() == entries.len()
                 && b.records.len() == records.len()
+                && (records.is_empty() || records_eq_nonzero(&b.records[0], &records[0]))
                 && b.entries.iter().zip(entries).all(|(a, b)| (a ^ b) & TABLE_SHAPE == 0)
-                && b.records.iter().zip(records).all(|(a, b)| records_eq_nonzero(a, b))
+                && b.records.iter().skip(1).zip(records.iter().skip(1)).all(|(a, b)| records_eq_nonzero(a, b))
                 && Self::revalidate_built(b, seq, records)
             {
                 set.mru = i;
@@ -11700,8 +11702,8 @@ fn hybrid28_transient_adaptive_skips_cold_layout_and_keeps_hot_layout() {
     let mut c = TransientTableCache::default();
     let cold_layout = 0x1111_u64;
     let hot_layout = 0x2222_u64;
-    // Warm up cold layout with 32 consecutive misses (0% hit rate).
-    for _ in 0..32 {
+    // Warm up cold layout with 64 consecutive misses (0% hit rate).
+    for _ in 0..64 {
         assert!(c.should_probe(cold_layout));
         c.note_outcome(cold_layout, false);
     }

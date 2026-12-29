@@ -121,7 +121,27 @@ fn configured() -> bool {
 #[cold]
 #[inline(never)]
 fn times_init(on: &OnceLock<bool>) -> bool {
-    *on.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    *on.get_or_init(|| {
+        std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0")
+            || std::env::var("LARP_GPU_PASS_PROFILE")
+                .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+fn card_windows_limit() -> Option<u64> {
+    if let Ok(raw) = std::env::var("LARP_CARD_WINDOWS")
+        && let Ok(limit) = raw.parse::<u64>()
+        && limit > 0
+    {
+        return Some(limit);
+    }
+    if std::env::var("LARP_GPU_PASS_PROFILE")
+        .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    {
+        // Bounded 2-window capture (~10 s of open-world gameplay) with zero permanent overhead.
+        return Some(2);
+    }
+    None
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -987,9 +1007,8 @@ pub(crate) fn report(draws_per_frame: f64) {
                 compute.len(), compute.join("; ")
             );
             if full == 0 && draws_per_frame >= 3000.0 && !larp_tracy::ON
-                && let Ok(raw) = std::env::var("LARP_CARD_WINDOWS")
-                && let Ok(limit) = raw.parse::<u64>()
-                && limit > 0 && SAMPLES.fetch_add(1, Ordering::Relaxed) + 1 >= limit
+                && let Some(limit) = card_windows_limit()
+                && SAMPLES.fetch_add(1, Ordering::Relaxed) + 1 >= limit
             {
                 CAPTURE_DONE.store(1, Ordering::Relaxed);
                 tracing::info!("GPU timestamp capture complete after {limit} gameplay windows");

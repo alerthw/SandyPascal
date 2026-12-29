@@ -4,7 +4,7 @@ members = ["rpc", "app"]
 
 [profile.release]
 opt-level = "s"
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 strip = "symbols"
 panic = "abort"

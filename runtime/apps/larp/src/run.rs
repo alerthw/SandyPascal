@@ -350,6 +350,54 @@ pub fn run(
                 "surgical recomp active (LARP_RECOMP=0 disables)"
             );
         }
+        // Frame-path title patches (`tupdate_prefetch` + `anim_lpt_prio`): full BLAKE3
+        // body verification before writing, opt-out via `LARP_RECOMP_TUPDATE_OPT=0` /
+        // `LARP_ANIM_LPT_PRIO=0` or `LARP_RECOMP=0`.
+        if cfg.any() {
+            use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+            use windows_sys::Win32::System::Memory::{
+                PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, VirtualProtect,
+            };
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let env_default_on = |name: &str| {
+                !std::env::var(name)
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+            };
+            let env_opt_in = |name: &str| {
+                std::env::var(name)
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            };
+            // SAFETY: title image is mapped and no title thread executes yet.
+            unsafe {
+                larp_recomp::tupdate::install_with(
+                    image.base(),
+                    image.info().size_of_image as usize,
+                    env_default_on("LARP_RECOMP_TUPDATE_OPT"),
+                    env_default_on("LARP_ANIM_LPT_PRIO"),
+                    env_opt_in("LARP_STREAM_BIT_TEST_OR"),
+                    |at, old, new| -> Result<(), String> {
+                        if old.len() != new.len() {
+                            return Err("patch length mismatch".into());
+                        }
+                        let cur = std::slice::from_raw_parts(at as *const u8, old.len());
+                        if cur != old {
+                            return Err("live bytes differ from expected".into());
+                        }
+                        let mut prev: PAGE_PROTECTION_FLAGS = 0;
+                        if VirtualProtect(at as *mut _, new.len(), PAGE_EXECUTE_READWRITE, &mut prev) == 0 {
+                            return Err("VirtualProtect RWX failed".into());
+                        }
+                        std::ptr::copy_nonoverlapping(new.as_ptr(), at as *mut u8, new.len());
+                        let mut dummy: PAGE_PROTECTION_FLAGS = 0;
+                        let _ = VirtualProtect(at as *mut _, new.len(), prev, &mut dummy);
+                        let _ = FlushInstructionCache(GetCurrentProcess(), at as *const _, new.len());
+                        Ok(())
+                    },
+                );
+            }
+        }
     }
     let late = LateDlls {
         host: resolver.host.clone(),
