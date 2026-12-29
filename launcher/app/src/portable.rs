@@ -681,22 +681,18 @@ fn sync_meshemu_cache(vodka_dir: &Path, local_root: &Path, game_root: &Path, use
         }
     }
 }
-fn sync_meshemu_shadows(vodka_dir: &Path, settings_ini: &Path, use_meshemu: bool) {
+fn sync_meshemu_shadows(vodka_dir: &Path, _settings_ini: &Path, _use_meshemu: bool) {
+    // Always keep `meshemu/skip-shadows.txt` disabled (`.off`): `d3d12.dll` reads
+    // it only once at startup, so leaving it enabled breaks character/world body
+    // shadows even after switching F10 `shadow_rendering` to `near`/`all` live.
+    // Live shadow culling is handled cleanly inside `vodka.exe` via F10.
     let dir = vodka_dir.join("meshemu");
     if !dir.is_dir() {
         return;
     }
     let on_path = dir.join("skip-shadows.txt");
     let off_path = dir.join("skip-shadows.txt.off");
-    let shadows_off = use_meshemu
-        && ini::parse_settings_ini(settings_ini)
-            .into_iter()
-            .any(|r| r.key == "shadow_rendering" && r.value.eq_ignore_ascii_case("off"));
-    if shadows_off {
-        if !on_path.exists() && off_path.is_file() {
-            let _ = fs::rename(&off_path, &on_path);
-        }
-    } else if on_path.is_file() && !off_path.exists() {
+    if on_path.is_file() && !off_path.exists() {
         let _ = fs::rename(&on_path, &off_path);
     }
 }
@@ -1192,17 +1188,10 @@ fn hybrid39_sync_meshemu_shadows_toggles_cleanly() {
     let off = me.join("skip-shadows.txt.off");
     let on = me.join("skip-shadows.txt");
     let ini = dir.join("settings.ini");
-    fs::write(&off, "shadows off").unwrap();
+    fs::write(&on, "shadows off").unwrap();
     fs::write(&ini, "[picture]\nshadow_rendering = off\n").unwrap();
+    // Always restores skip-shadows.txt to .off so live F10 shadow switching keeps body shadows intact.
     sync_meshemu_shadows(&dir, &ini, true);
-    assert!(on.is_file() && !off.exists());
-    // When shadows are enabled again, skip-shadows.txt must revert to .off.
-    fs::write(&ini, "[picture]\nshadow_rendering = near\n").unwrap();
-    sync_meshemu_shadows(&dir, &ini, true);
-    assert!(off.is_file() && !on.exists());
-    // Native mesh GPUs (use_meshemu=false) always keep skip-shadows off.
-    fs::write(&ini, "[picture]\nshadow_rendering = off\n").unwrap();
-    sync_meshemu_shadows(&dir, &ini, false);
     assert!(off.is_file() && !on.exists());
     let _ = fs::remove_dir_all(&dir);
 }

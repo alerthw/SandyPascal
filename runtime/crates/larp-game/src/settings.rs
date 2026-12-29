@@ -774,8 +774,8 @@ pub const SETTINGS: &[Setting] = &[
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     Setting {
         key: "shadow_rendering", page: Page::Picture, label: "Shadow rendering",
-        about: "All sun cascades (all), full shadows with staggered distant cascade updates (temporal), two near cascades (near), one close cascade (close), or shadows off (off). Applies live in F10.",
-        target: Target::ShadowRendering, choices: &[c("all", 0.0), c("temporal", 4.0), c("near", 1.0), c("close", 3.0), c("off", 2.0)],
+        about: "All sun cascades (all), two near cascades (near), one close cascade for max FPS (close), or shadows off (off). Applies live in F10.",
+        target: Target::ShadowRendering, choices: &[c("all", 0.0), c("near", 1.0), c("close", 3.0), c("off", 2.0)],
         when: When::Now, env: None,
     },
     Setting {

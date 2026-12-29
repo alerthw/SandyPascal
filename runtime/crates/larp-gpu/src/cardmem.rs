@@ -408,13 +408,14 @@ pub(crate) fn pressure_tick(frame: u64) {
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
     }
-    // Proactive 16 GB RAM pagefile-stall guard: if available physical RAM dips
-    // below 1.5 GiB, request a gentle retained-mip retrim before Windows stalls
-    // the render thread for 1-2 s paging out working-set buffers.
+    // Emergency 16 GB RAM OOM guard: only request a mip retrim if available
+    // physical RAM drops into genuine critical territory (< 256 MiB), throttled
+    // to once every 900 frames so normal driving never triggers periodic retrim
+    // + re-stream stutters (`mips=5ms / sweep=10ms / tiles=3.7ms`).
     #[cfg(windows)]
-    if frame % 150 == 0 {
+    if frame % 900 == 0 {
         if let Some(avail_mb) = host_memory_mb()[2]
-            && avail_mb < 1536
+            && avail_mb < 256
         {
             crate::mips::request_retrim();
         }

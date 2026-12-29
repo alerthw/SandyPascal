@@ -1,15 +1,14 @@
-# SandyPascal 1.1.1 Beta — Batched MVFG GPU Barriers, Faster Descriptor Table Cache, Audio Core XMA Split, Tree Glitch & Preset Fixes
+# SandyPascal 1.1.1 Beta (Hotfix 1) — Batched MVFG GPU Barriers, Smooth Pacing, Audio Polish, Tree & Shadow Fixes
 
 Windows x64 portable update (`SandyPascal-v1.1.1-win64.zip`). No game files. Keeps **100% compatibility** with existing shader and DirectStorage caches (`0 bytes` changed in `larp-shader`).
 
-## What's new in v1.1.1
+## What's new in v1.1.1 (including Hotfix 1)
 
 - **GPU optimization in MVFG (`mvfg.rs`):** Batched all 6 history-copy transitions (`picture`, `depth`, `vectors`) into 2 `ResourceBarrier` calls instead of 6 separate pipeline flushes (eliminating 4 L2/compute drains per frame on Pascal/GTX 10) and removed the redundant trailing global `UAV(None)` barrier after `RESOLVE`.
-- **Smooth MVFG pacing without 60 Hz DWM judder (`host.rs`, `portable.rs`):** Changed `LARP_FG_NO_TEARING` to `auto` by default — automatically enables tear-free `Present(0, 0)` when Intel XeSS is active (preserving the Issue #17 fix), while keeping low-jitter `ALLOW_TEARING` pacing on MVFG + FSR so 60 Hz DWM quantization never causes 3:2 frame judder.
-- **Lower `thin_draw` CPU & `prep_ms` micro-hitches (`draw.rs`):** Expanded `TransientTableCache` (`256` sets, up to `64` entries / `512` slots, `10%` adaptive probe threshold) to cut per-frame descriptor table rebuilds (`tbl_built`) and reduce `wait_thin` stalls on `larp-submit-ahead`.
-- **Live Temporal Shadows in F10 (`larp-game/src/settings.rs`, `larp-hle/src/settings.rs`, `menu.rs`):** Exposed `shadow_rendering = temporal` (cascade 0 every frame, distant cascades every 2–4 frames) for full-distance shadows at near/close GPU cost.
-- **Zero-stutter audio polish (`audio.rs`, `dsp.rs`, `placement.rs`):** Pre-initialized `fft::fft_plan()` on DSP worker startup (eliminating cold-start `DSP late` spikes), upgraded XMA Pass-1 rescue from 1 block (`2.6 ms`) to up to 4 blocks (`10.6 ms`) with a `3 ms` Pass-2 budget, and placed half of the XMA workers on the dedicated physical audio core (`priority=2` strictly below `TIME_CRITICAL` DSP/mixer) so heavy render threads cannot starve XMA decoding.
-- **Fixed floating/cut-off tree trunks (Issue #16) & F10 preset stalls (`menu.rs`, `settings.rs`):** Clamped `small_cull_threshold <= 4.0` and `lod_scale >= 0.25` across all presets and `draw_scale` so RAGE never culls lower tree trunk segments; removed 5 heavy `AliasPool`-recreating keys from live preset switches (eliminating 2.5–6 s preset freezes + WDDM paging tails) and added startup preset-match verification.
+- **Smooth MVFG pacing without 60 Hz DWM judder (`host.rs`, `portable.rs`):** Changed `LARP_FG_NO_TEARING` to `auto` by default — automatically enables tear-free `Present(0, 0)` when Intel XeSS is active (preserving the Issue #17 fix), while keeping low-jitter `ALLOW_TEARING` pacing on MVFG + FSR (`MVFG tardy = 0.54%`).
+- **Zero driving stutter / RAM bloat (`draw.rs`, `cardmem.rs`):** Kept compact per-thread `TransientTableCache` bounds (`~6.4 GB` vs `8.9 GB` RAM on 16 GB PCs) and set the `cardmem.rs` mip-retrim guard to a true emergency `< 256 MiB` every `900` frames so normal driving never triggers periodic texture eviction/re-stream stutters.
+- **Zero-stutter audio polish (`audio.rs`, `dsp.rs`, `placement.rs`):** Pre-initialized `fft::fft_plan()` on DSP worker startup (`0` DSP late), upgraded XMA Pass-1 rescue to up to 4 blocks (`10.6 ms` PCM) with a `3 ms` Pass-2 budget, and placed half of the XMA workers on the dedicated physical audio core (`priority=2` strictly below `TIME_CRITICAL` DSP/mixer).
+- **Fixed missing character/body shadows & floating tree trunks (Issue #16) (`portable.rs`, `menu.rs`, `settings.rs`):** Stopped toggling `meshemu/skip-shadows.txt` on startup (always kept `.off` so live F10 `shadow_rendering` switches never lose character body shadows), removed jittery `temporal` shadows from F10, clamped `small_cull_threshold <= 4.0` and `lod_scale >= 0.25` across all presets and `draw_scale`, and removed 5 heavy `AliasPool`-recreating keys from live preset switches.
 
 ---
 

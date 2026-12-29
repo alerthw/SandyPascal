@@ -370,9 +370,8 @@ fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
         "shadow_rendering" => match preset {
             UltraLow => "off",
             VeryLow | SandyPascalBoost => "close",
-            PrettyLow | Low | SandyPascalPc => "near",
-            Medium | High => "temporal",
-            Ultra => "all",
+            PrettyLow | Low | SandyPascalPc | Medium => "near",
+            High | Ultra => "all",
             Custom => "default",
         },
         "global_illumination_quality"
@@ -718,7 +717,6 @@ fn value_en(text: &str) -> String {
         "high" => "High".to_owned(),
         "ultra" => "Ultra".to_owned(),
         "all" => "All".to_owned(),
-        "temporal" => "Temporal".to_owned(),
         "near" => "Near (2)".to_owned(),
         "close" => "1 Cascade".to_owned(),
         "full" => "Full".to_owned(),
@@ -952,7 +950,6 @@ fn value_ru(text: &str) -> String {
         "high" => "Высокое".to_owned(),
         "ultra" => "Ультра".to_owned(),
         "all" => "Все".to_owned(),
-        "temporal" => "Темпоральные".to_owned(),
         "near" => "Ближние (2)".to_owned(),
         "close" => "1 каскад".to_owned(),
         "full" => "Полное".to_owned(),

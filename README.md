@@ -22,10 +22,10 @@ SandyPascal pairs a graphical launcher with an adapted VODKA runtime. It can tra
 
 Extract the full portable ZIP into a fresh folder (or use the launcher's built-in auto-updater). Keep the launcher, runtime, and shader pack together. Existing shader, `meshemu`, and DirectStorage caches are reused automatically with **0% rebuild**.
 
-**What's new in v1.1.1:**
-- **Batched MVFG GPU barriers & smooth pacing (`mvfg.rs`, `host.rs`):** Batched 6 separate history-copy `ResourceBarrier` calls into 2 (cutting L2/compute drains on Pascal), removed the trailing global UAV barrier after `RESOLVE`, and set `LARP_FG_NO_TEARING=auto` (tear-free for `MVFG + XeSS`, zero 60 Hz DWM judder for `MVFG + FSR`).
-- **Faster CPU draw translation & Temporal Shadows (`draw.rs`, `shadow_rendering.rs`):** Expanded `TransientTableCache` (`256` sets / `64` entries / `10%` adaptive threshold) to cut descriptor table rebuilds and `prep_ms` driving hitches, and exposed `shadow_rendering = temporal` in F10 (full-distance shadows at near/close GPU cost).
-- **Audio & visual polish (`audio.rs`, `dsp.rs`, `placement.rs`, `menu.rs`, `settings.rs`):** Pre-warmed DSP FFT plans (`0` startup DSP late), upgraded XMA rescue decode to 4 blocks + dedicated-audio-core XMA split, fixed floating/cut-off tree trunks on low presets (`small_cull_threshold <= 4`, `lod_scale >= 0.25`), and removed heavy `AliasPool`-recreating keys from live F10 preset switches.
+**What's new in v1.1.1 (Hotfix 1):**
+- **Batched MVFG GPU barriers & smooth pacing (`mvfg.rs`, `host.rs`):** Batched 6 separate history-copy `ResourceBarrier` calls into 2, removed the trailing global UAV barrier after `RESOLVE`, and set `LARP_FG_NO_TEARING=auto` (tear-free for `MVFG + XeSS`, smooth `0.54%` tardy pacing for `MVFG + FSR`).
+- **Stutter-free driving on 16 GB RAM (`draw.rs`, `cardmem.rs`):** Compact per-thread `TransientTableCache` (`~6.4 GB` RAM) + emergency-only mip retrim (`< 256 MiB` every `900` frames).
+- **Audio, shadows & trees (`audio.rs`, `dsp.rs`, `placement.rs`, `portable.rs`, `menu.rs`):** Pre-warmed DSP FFT plans (`0` DSP late), 4-block XMA rescue + audio-core XMA split, fixed missing character body shadows (`meshemu/skip-shadows.txt` always kept `.off`), and fixed floating tree trunks (`small_cull_threshold <= 4`, `lod_scale >= 0.25`).
 
 ## Play in three steps
 

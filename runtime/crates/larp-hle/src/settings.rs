@@ -295,7 +295,6 @@ fn shadow_mode_from_value(value: Option<f64>) -> larp_gpu::shadow_rendering::Mod
         Some(1.0) => larp_gpu::shadow_rendering::Mode::Near,
         Some(2.0) => larp_gpu::shadow_rendering::Mode::Off,
         Some(3.0) => larp_gpu::shadow_rendering::Mode::Close,
-        Some(4.0) => larp_gpu::shadow_rendering::Mode::Temporal,
         _ => larp_gpu::shadow_rendering::Mode::All,
     }
 }

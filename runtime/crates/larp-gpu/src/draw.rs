@@ -2119,9 +2119,9 @@ fn records_eq_nonzero(a: &[u64; 4], b: &[u64; 4]) -> bool {
     (diff == 0) & ((b[0] | b[1] | b[2] | b[3]) != 0)
 }
 
-const TRANSIENT_SETS: usize = 256;
-const TRANSIENT_MAX_ENTRIES: usize = 64;
-const TRANSIENT_MAX_SLOTS: u32 = 512;
+const TRANSIENT_SETS: usize = 128;
+const TRANSIENT_MAX_ENTRIES: usize = 32;
+const TRANSIENT_MAX_SLOTS: u32 = 256;
 const TABLE_SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
 
 fn transient_table_cache_on() -> bool {
@@ -2199,10 +2199,10 @@ impl TransientTableCache {
             *slot = (layout, 0, 0);
             return true;
         }
-        if slot.1 < 48 {
+        if slot.1 < 32 {
             return true;
         }
-        if u32::from(slot.2) * 10 >= u32::from(slot.1) {
+        if u32::from(slot.2) * 5 >= u32::from(slot.1) {
             return true;
         }
         // Cold layout: skip cache 15 out of 16 times, probing 1/16 to detect phase changes.
