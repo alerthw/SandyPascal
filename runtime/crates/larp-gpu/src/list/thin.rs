@@ -1475,9 +1475,9 @@ fn claim_pending(
             weight = w;
         }
     }
-    crate::hybrid16::SCANNED.fetch_add(ready.len() as u64, Relaxed);
+    crate::hybrid16::add_hot(crate::hybrid16::Hot::Scanned, ready.len() as u64);
     let index = best?;
-    crate::hybrid16::CLAIMS.fetch_add(1, Relaxed);
+    crate::hybrid16::add_hot(crate::hybrid16::Hot::Claims, 1);
     ready.remove(index)
 }
 

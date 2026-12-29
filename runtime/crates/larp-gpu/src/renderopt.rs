@@ -4,6 +4,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
 
+#[allow(dead_code)]
 fn enabled(var: &str) -> bool {
     // The other render options remain opt-in. They are independent of slot locking.
     std::env::var(var).is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
@@ -166,7 +167,10 @@ impl Mirror {
     pub(crate) fn new(words: usize, slots: usize) -> Option<Box<Self>> {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         ENABLED
-            .get_or_init(|| enabled("LARP_OPT_VIEW_MIRROR"))
+            .get_or_init(|| {
+                !std::env::var("LARP_OPT_VIEW_MIRROR")
+                    .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
+            })
             .then(|| {
                 Box::new(Self {
                     strides: (0..words).map(|_| AtomicU32::new(0)).collect(),

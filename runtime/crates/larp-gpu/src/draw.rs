@@ -2115,8 +2115,23 @@ fn stand_prefetch_on() -> bool {
 
 #[inline(always)]
 fn records_eq_nonzero(a: &[u64; 4], b: &[u64; 4]) -> bool {
-    let diff = (a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]);
-    (diff == 0) & ((b[0] | b[1] | b[2] | b[3]) != 0)
+    // Native AVX1 (Sandy Bridge+) 256-bit exact bitwise compare + non-zero test:
+    // `vmovupd + vxorpd + 2x vptest` (no AVX2 instructions, no FP exceptions).
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx"))]
+    // SAFETY: `a` and `b` are 32-byte `[u64; 4]` references; compiled with AVX1.
+    unsafe {
+        use core::arch::x86_64::{_mm256_castpd_si256, _mm256_loadu_pd, _mm256_testz_si256, _mm256_xor_pd};
+        let va = _mm256_loadu_pd(a.as_ptr().cast::<f64>());
+        let vb = _mm256_loadu_pd(b.as_ptr().cast::<f64>());
+        let diff = _mm256_castpd_si256(_mm256_xor_pd(va, vb));
+        let vb_i = _mm256_castpd_si256(vb);
+        _mm256_testz_si256(diff, diff) != 0 && _mm256_testz_si256(vb_i, vb_i) == 0
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx")))]
+    {
+        let diff = (a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]);
+        (diff == 0) & ((b[0] | b[1] | b[2] | b[3]) != 0)
+    }
 }
 
 const TRANSIENT_SETS: usize = 128;
@@ -2279,12 +2294,19 @@ impl TransientTableCache {
 
     #[inline]
     fn hash(layout: u64, count: u32, entries: &[u32], records: &[[u64; 4]]) -> u64 {
-        let mut h = layout ^ u64::from(count);
+        // 2-way ILP multiply-mix: breaks the 5-deep serial imul chain per entry on Sandy Bridge.
+        const K0: u64 = 0x9e37_79b9_7f4a_7c15;
+        const K1: u64 = 0xbf58_476d_1ce4_e5b9;
+        let mut h0 = layout ^ u64::from(count);
+        let mut h1 = layout.rotate_left(27) ^ K1;
         for (&entry, record) in entries.iter().zip(records) {
-            for word in [u64::from(entry & TABLE_SHAPE), record[0], record[1], record[2], record[3]] {
-                h = (h ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            }
+            let e = u64::from(entry & TABLE_SHAPE);
+            h0 = (h0 ^ e ^ record[0]).wrapping_mul(K0);
+            h1 = (h1 ^ record[1]).wrapping_mul(K1);
+            h0 = (h0 ^ record[2]).wrapping_mul(K0);
+            h1 = (h1 ^ record[3]).wrapping_mul(K1);
         }
+        let h = (h0 ^ h1.rotate_left(19)).wrapping_mul(K0);
         h ^ (h >> 32)
     }
 
@@ -5508,7 +5530,7 @@ impl State {
                 {
                     dst.copy_from_slice(src);
                     skip_range = Some((ud_start, ud_start + len));
-                    crate::hybrid16::SPANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::hybrid16::add_hot(crate::hybrid16::Hot::Spans, 1);
                 }
                 for (ud_idx, u) in ud.iter().enumerate() {
                     if let Some((s, e)) = skip_range
@@ -8001,7 +8023,7 @@ impl State {
                         }
                         crate::tablefill::add(crate::tablefill::N::Skipped, 1);
                     }
-                    crate::hybrid16::TBL_FAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::hybrid16::add_hot(crate::hybrid16::Hot::TblFast, 1);
                     starts.push(Placed {
                         slot,
                         source: Source::Table(at),
@@ -8074,7 +8096,7 @@ impl State {
                             crate::tablefill::add(crate::tablefill::N::Skipped, 1);
                         }
                         if let Some((own_chunk, own_offset, own_len)) = cached_own {
-                            crate::hybrid16::TBL_OWN_HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            crate::hybrid16::add_hot(crate::hybrid16::Hot::TblOwnHit, 1);
                             starts.push(Placed {
                                 slot,
                                 source: if single_table_stage {
@@ -8087,7 +8109,7 @@ impl State {
                                 offset: own_offset,
                             });
                         } else {
-                            crate::hybrid16::TBL_FAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            crate::hybrid16::add_hot(crate::hybrid16::Hot::TblFast, 1);
                             starts.push(Placed {
                                 slot,
                                 source: Source::Table(at),
@@ -8115,7 +8137,7 @@ impl State {
                 }
             }
             *stage_counts = None;
-            crate::hybrid16::TBL_STAND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::hybrid16::add_hot(crate::hybrid16::Hot::TblStand, 1);
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let merged_bits = if !t.stores { p.merged_bits_for(slot) } else { None };
             let lent = self.lent.take().unwrap_or_default();
@@ -8511,7 +8533,7 @@ impl State {
         }
         let record_at = |i: usize, k: u32| if persistent || transient_captured { snapshot.entries[i] } else { read(k) };
         if !stands && !transient_hit {
-            crate::hybrid16::TBL_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::hybrid16::add_hot(crate::hybrid16::Hot::TblBuilt, 1);
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
             // fill: it stood when this fill was bound, in the same part of
@@ -10509,8 +10531,13 @@ impl Built {
 
     /// Sets `owed`, `lasts_mask`, and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
-        self.owing.clear();
-        self.owing.resize(self.words.len().div_ceil(64), 0);
+        let need = self.words.len().div_ceil(64);
+        if self.owing.len() == need {
+            self.owing.fill(0);
+        } else {
+            self.owing.clear();
+            self.owing.resize(need, 0);
+        }
         self.owed = 0;
         let mut mask = 0u8;
         for &e in &self.entries {
@@ -11695,6 +11722,29 @@ fn hybrid28_transient_adaptive_skips_cold_layout_and_keeps_hot_layout() {
     }
     for _ in 0..16 {
         assert!(c.should_probe(hot_layout));
+    }
+}
+
+#[test]
+fn avx1_records_eq_nonzero_exact_bitwise_parity() {
+    let zero = [0u64; 4];
+    assert!(!records_eq_nonzero(&zero, &zero));
+    let neg_zero_f64 = [0x8000_0000_0000_0000u64, 0, 0, 0];
+    assert!(records_eq_nonzero(&neg_zero_f64, &neg_zero_f64));
+    assert!(!records_eq_nonzero(&zero, &neg_zero_f64));
+    let nan_bits = [0x7FF8_0000_0000_0001u64, 0xFFFF_FFFF_FFFF_FFFF, 0xDEAD_BEEF, 1];
+    assert!(records_eq_nonzero(&nan_bits, &nan_bits));
+    for lane in 0..4 {
+        for bit in [0u32, 31, 63] {
+            let mut diff = nan_bits;
+            diff[lane] ^= 1u64 << bit;
+            assert!(!records_eq_nonzero(&nan_bits, &diff), "missed diff at lane {lane} bit {bit}");
+        }
+    }
+    for lane in 0..4 {
+        let mut one_bit = [0u64; 4];
+        one_bit[lane] = 1u64 << 63;
+        assert!(records_eq_nonzero(&one_bit, &one_bit));
     }
 }
 

@@ -258,3 +258,16 @@ pub(crate) unsafe fn unmap(base: *mut u8) {
         unsafe { sandy_unmap(base) };
     }
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    unsafe extern "C" {
+        fn sandy_aot_selftest() -> i32;
+    }
+
+    #[test]
+    fn sandy_bridge_aot_dead_reg_and_dead_flags_live_execution_parity() {
+        let code = unsafe { sandy_aot_selftest() };
+        assert_eq!(code, 0, "sandy_aot_selftest failed with code {code}");
+    }
+}

@@ -1,8 +1,21 @@
-# SandyPascal 1.1.1 Beta (Hotfix 1) — Batched MVFG GPU Barriers, Smooth Pacing, Audio Polish, Tree & Shadow Fixes
+# SandyPascal 1.1.1 Beta (Hotfix 2) — Deep CPU Optimization (Dead-Reg/Dead-Flags AOT, AVX1 SIMD, Unthrottled Thin Workers, Fat LTO)
 
 Windows x64 portable update (`SandyPascal-v1.1.1-win64.zip`). No game files. Keeps **100% compatibility** with existing shader and DirectStorage caches (`0 bytes` changed in `larp-shader`).
 
-## What's new in v1.1.1 (including Hotfix 1)
+## What's new in v1.1.1 Hotfix 2 (Deep CPU Optimization)
+
+- **Sandy Bridge / Ivy Bridge AOT Compiler Overhaul (`isa_jit_patch.h`, `sandy_bridge.cpp`):**
+  - **Exact Intra-Block Dead-YMM Register Analysis (`SANDY_DEAD_REG_OPT=1`):** Proves which `YMM0..15` registers are unconditionally overwritten before any read in the same basic block and uses them as zero-spill scratch registers — eliminating 32/64-byte stack frames (`lea rsp`, unaligned `vmovdqu` store/load + Sandy Bridge store-forwarding stalls) across `vfmadd231*`, aliased `132`/`213` FMA3, 256-bit AVX2 ops (`vpadd*`, `vpmul*`, `vpshuf*`, shifts, `vpmovmskb`), and coalesced `fma_run` blocks!
+  - **Exact Intra-Block Dead-EFLAGS Analysis:** Eliminates ~20-cycle serializing `pushfq`/`popfq` pairs on `rorx`, `shlx`, `shrx`, `sarx`, `mulx`, 16-bit `movbe`, and `vpmovmskb` whenever arithmetic flags are unconditionally overwritten before any read (`cmp`/`test`/`add`/`sub`/`and`/`or`/`xor`/`neg`/`ucomis*`).
+  - **Expanded `fma_run` Coalescing + Single-Scratch AVX2:** Widens `fma_run` bridge window (`4 -> 6`), allows pure non-RSP GPR instructions and zero-spill RSP-relative FMA3 loads inside coalesced runs, and skips spilling unused `t1` on register-only AVX2 shifts/broadcasts/shuffles/extends.
+  - Verified with live-execution machine-code unit tests (`sandy_aot_selftest`) on real AVX1 hardware.
+- **Unthrottled Thin GPU Translation Workers (`portable.rs`):** Switched `SP_H19` from `adaptive` to `audio` when `LARP_AUDIO_DEDICATED_CORE=1` is active (6+ core / 8+ thread CPUs), stopping `scheduler19` from throttling 2 of the 7 `larp-list` workers (`reduction=2`) while audio is clean (`DSP late = 0`), while preserving instant emergency back-off on real audio pressure.
+- **Hot-Path `larp-gpu` CPU & Cache-Line Optimization (`hybrid16.rs`, `draw.rs`, `renderopt.rs`):**
+  - Replaced ~650,000/s contended cross-core `LOCK XADD` telemetry increments across all 7 Thin workers with thread-local 256-batching and 64-byte cache-line padding between audio (`DSP`, `XMA_*`) and GPU counters.
+  - Vectorized `records_eq_nonzero` with native Sandy Bridge **AVX1** (`vmovupd` + `vxorpd` + `2× vptest`, zero AVX2 instructions), upgraded `TransientTableCache::hash` to 2-way ILP multiply-mix, enabled `LARP_OPT_VIEW_MIRROR=1` by default (skipping redundant WC PCIe stride writes and `AtomicSlotSet` updates), and reused `Built::owing` buffers in place.
+- **Whole-Program Fat LTO (`Build.ps1`):** Compiled `vodka.exe` with `lto = "fat"` and `codegen-units = 1` (still 100% universal `-C target-cpu=sandybridge -C target-feature=-pclmulqdq`).
+
+## Included from v1.1.1 & Hotfix 1
 
 - **GPU optimization in MVFG (`mvfg.rs`):** Batched all 6 history-copy transitions (`picture`, `depth`, `vectors`) into 2 `ResourceBarrier` calls instead of 6 separate pipeline flushes (eliminating 4 L2/compute drains per frame on Pascal/GTX 10) and removed the redundant trailing global `UAV(None)` barrier after `RESOLVE`.
 - **Smooth MVFG pacing without 60 Hz DWM judder (`host.rs`, `portable.rs`):** Changed `LARP_FG_NO_TEARING` to `auto` by default — automatically enables tear-free `Present(0, 0)` when Intel XeSS is active (preserving the Issue #17 fix), while keeping low-jitter `ALLOW_TEARING` pacing on MVFG + FSR (`MVFG tardy = 0.54%`).

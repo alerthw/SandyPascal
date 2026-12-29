@@ -388,9 +388,10 @@ extern "C" int sandy_prepare(uint8_t* base, uint32_t size) noexcept {
             ready = restored && FlushInstructionCache(GetCurrentProcess(), base, size);
             char summary[512]{};
             std::snprintf(summary, sizeof(summary),
-                "guest ISA: %zu in-place, %zu BMI, %zu AVX2 (%zu 4B), %zu FMA3 (%zu zero-spill, %zu fused/%zu zsp), %zu F16C, %zu CNT4B; %zu TZCNT, %zu LZCNT",
-                isa.inplace_sites, isa.bmi_stubs, isa.avx2_stubs, isa.avx2_fused_4b, isa.fma3_stubs,
-                isa.fma3_zero_spill, isa.fma3_leaf_funcs, isa.fma3_runs_zero_spill,
+                "guest ISA: %zu in-place, %zu BMI (%zu dead-flags), %zu AVX2 (%zu 4B, %zu dead-reg), %zu FMA3 (%zu zero-spill, %zu dead-reg, %zu fused/%zu zsp), %zu F16C, %zu CNT4B; %zu TZCNT, %zu LZCNT",
+                isa.inplace_sites, isa.bmi_stubs, isa.bmi_dead_flags, isa.avx2_stubs, isa.avx2_fused_4b,
+                isa.avx2_dead_reg, isa.fma3_stubs, isa.fma3_zero_spill, isa.fma3_dead_reg,
+                isa.fma3_leaf_funcs, isa.fma3_runs_zero_spill,
                 isa.f16c_stubs, isa.cnt_fused_4b, counts.tzcnt_sites, counts.lzcnt_sites);
             std::fprintf(stderr, "%s\n", summary);
             {
@@ -443,4 +444,170 @@ extern "C" void sandy_unmap(uint8_t* base) noexcept {
         release_mapping(base, it->second);
         mappings.erase(it);
     }
+}
+
+// Live execution self-test for Sandy Bridge AOT dead-YMM, dead-EFLAGS, and zero-spill passes.
+// Returns 0 on full pass, or a non-zero failing test code.
+extern "C" int sandy_aot_selftest() noexcept {
+    using namespace rt::isa_jit_patch::detail;
+    const rt::bmi_emulation::Host no_bmi{false, false, false, false};
+    const rt::avx2_emulation::Host no_avx2{false, false, false};
+
+    auto exec_stub = [](const std::vector<uint8_t>& body, auto fn_call) -> bool {
+        void* mem = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (!mem) return false;
+        std::memcpy(mem, body.data(), body.size());
+        FlushInstructionCache(GetCurrentProcess(), mem, body.size());
+        const bool ok = fn_call(mem);
+        VirtualFree(mem, 0, MEM_RELEASE);
+        return ok;
+    };
+
+    // Test 1: vfmadd231ps xmm0, xmm1, xmm2 (C4 E2 71 B8 C2) with dead YMM3 -> ZERO stack ops, exact math, YMM4 untouched.
+    {
+        const uint8_t code[] = {
+            0xC4, 0xE2, 0x71, 0xB8, 0xC2,  // vfmadd231ps xmm0, xmm1, xmm2
+            0xC5, 0xE4, 0x57, 0xDB,        // vxorps ymm3, ymm3, ymm3 (kills ymm3!)
+            0xC3                           // ret
+        };
+        struct Ins { uint32_t pos; uint8_t ilen; uint8_t tz_lz; };
+        const std::vector<Ins> insns = {{0, 5, 0}, {5, 4, 0}, {9, 1, 0}};
+        const uint16_t dead = find_dead_ymms_after(code, insns, 1);
+        if ((dead & (1u << 3)) == 0) return 101;
+        if ((dead & (1u << 4)) != 0) return 102;
+        const auto d = rt::avx2_emulation::decode(code, 5);
+        std::vector<uint8_t> stub;
+        if (!emit_avx2_fma_body(stub, d, 0x1000, 0x2000, no_avx2, dead, false)) return 103;
+        // Must contain NO lea rsp (0x48 0x8D 0x64 0x24)!
+        for (std::size_t i = 0; i + 3 < stub.size(); ++i) {
+            if (stub[i] == 0x48 && stub[i + 1] == 0x8D && stub[i + 2] == 0x64 && stub[i + 3] == 0x24) return 104;
+        }
+        // Build callable wrapper: float* in RCX (a=xmm1, b=xmm2, c=xmm0 -> out=[rcx])
+        std::vector<uint8_t> fn;
+        // vmovups xmm0, [rcx]; vmovups xmm1, [rcx+16]; vmovups xmm2, [rcx+32]; vmovups xmm4, [rcx+48]
+        fn.insert(fn.end(), {0xC5, 0xF8, 0x10, 0x01, 0xC5, 0xF8, 0x10, 0x49, 0x10,
+                             0xC5, 0xF8, 0x10, 0x51, 0x20, 0xC5, 0xF8, 0x10, 0x61, 0x30});
+        fn.insert(fn.end(), stub.begin(), stub.end());
+        // vmovups [rcx], xmm0; vmovups [rcx+48], xmm4; vzeroupper; ret
+        fn.insert(fn.end(), {0xC5, 0xF8, 0x11, 0x01, 0xC5, 0xF8, 0x11, 0x61, 0x30, 0xC5, 0xF8, 0x77, 0xC3});
+        float buf[16] = {
+            1.5f, -2.0f, 3.0f, 4.0f,    // c (xmm0)
+            2.0f,  5.0f, -1.0f, 0.5f,   // a (xmm1)
+            3.0f,  4.0f, 6.0f, 8.0f,    // b (xmm2)
+            9.0f, 10.0f, 11.0f, 12.0f   // sentinel (xmm4)
+        };
+        const bool ok = exec_stub(fn, [&](void* p) {
+            reinterpret_cast<void(*)(float*)>(p)(buf);
+            return buf[0] == 7.5f && buf[1] == 18.0f && buf[2] == -3.0f && buf[3] == 8.0f &&
+                   buf[12] == 9.0f && buf[13] == 10.0f && buf[14] == 11.0f && buf[15] == 12.0f;
+        });
+        if (!ok) return 105;
+    }
+
+    // Test 2: Live YMM3 (read before write) must NOT be marked dead!
+    {
+        const uint8_t code[] = {
+            0xC4, 0xE2, 0x71, 0xB8, 0xC2,  // vfmadd231ps xmm0, xmm1, xmm2
+            0xC5, 0xE0, 0x58, 0xDB,        // vaddps xmm3, xmm3, xmm3 (reads ymm3 first!)
+            0xC3
+        };
+        struct Ins { uint32_t pos; uint8_t ilen; uint8_t tz_lz; };
+        const std::vector<Ins> insns = {{0, 5, 0}, {5, 4, 0}, {9, 1, 0}};
+        const uint16_t dead = find_dead_ymms_after(code, insns, 1);
+        if ((dead & (1u << 3)) != 0) return 201;
+    }
+
+    // Test 3: RORX eax, ecx, 5 (C4 E3 7B F0 C1 05) with dead EFLAGS -> NO pushfq/popfq (0x9C/0x9D) & exact rotate!
+    {
+        const uint8_t code[] = {
+            0xC4, 0xE3, 0x7B, 0xF0, 0xC1, 0x05,  // rorx eax, ecx, 5
+            0x85, 0xC0,                          // test eax, eax (kills all arithmetic flags!)
+            0xC3
+        };
+        struct Ins { uint32_t pos; uint8_t ilen; uint8_t tz_lz; };
+        const std::vector<Ins> insns = {{0, 6, 0}, {6, 2, 0}, {8, 1, 0}};
+        if (!are_flags_dead_after(code, insns, 1)) return 301;
+        const auto bd = rt::bmi_emulation::decode(code, 6);
+        std::vector<uint8_t> stub;
+        if (!emit_bmi_body(stub, bd, 0x1000, 0x2000, no_bmi, true)) return 302;
+        for (uint8_t b : stub) {
+            if (b == 0x9C || b == 0x9D) return 303;  // must NOT emit pushfq/popfq
+        }
+        stub.push_back(0xC3);
+        const bool ok = exec_stub(stub, [](void* p) {
+            const uint32_t res = reinterpret_cast<uint32_t(*)(uint32_t)>(p)(0x12345678u);
+            return res == ((0x12345678u >> 5) | (0x12345678u << 27));
+        });
+        if (!ok) return 304;
+    }
+
+    // Test 4: ADC reads CF -> flags must NOT be marked dead!
+    {
+        const uint8_t code[] = {
+            0xC4, 0xE3, 0x7B, 0xF0, 0xC1, 0x05,  // rorx eax, ecx, 5
+            0x11, 0xD0,                          // adc eax, edx (reads CF!)
+            0xC3
+        };
+        struct Ins { uint32_t pos; uint8_t ilen; uint8_t tz_lz; };
+        const std::vector<Ins> insns = {{0, 6, 0}, {6, 2, 0}, {8, 1, 0}};
+        if (are_flags_dead_after(code, insns, 1)) return 401;
+    }
+
+    // Test 5: 256-bit vpaddd ymm0, ymm1, ymm2 (C5 F5 FE C2) with dead YMM3+YMM4 -> ZERO stack ops & exact 8x i32 sum!
+    {
+        const uint8_t code[] = {
+            0xC5, 0xF5, 0xFE, 0xC2,        // vpaddd ymm0, ymm1, ymm2
+            0xC5, 0xE4, 0x57, 0xDB,        // vxorps ymm3, ymm3, ymm3
+            0xC5, 0xDC, 0x57, 0xE4,        // vxorps ymm4, ymm4, ymm4
+            0xC3
+        };
+        struct Ins { uint32_t pos; uint8_t ilen; uint8_t tz_lz; };
+        const std::vector<Ins> insns = {{0, 4, 0}, {4, 4, 0}, {8, 4, 0}, {12, 1, 0}};
+        const uint16_t dead = find_dead_ymms_after(code, insns, 1);
+        if ((dead & ((1u << 3) | (1u << 4))) != ((1u << 3) | (1u << 4))) return 501;
+        const auto d = rt::avx2_emulation::decode(code, 4);
+        std::vector<uint8_t> stub;
+        if (!emit_avx2_fma_body(stub, d, 0x1000, 0x2000, no_avx2, dead, false)) return 502;
+        for (std::size_t i = 0; i + 3 < stub.size(); ++i) {
+            if (stub[i] == 0x48 && stub[i + 1] == 0x8D && stub[i + 2] == 0x64 && stub[i + 3] == 0x24) return 503;
+        }
+        std::vector<uint8_t> fn;
+        // vmovdqu ymm1, [rcx]; vmovdqu ymm2, [rcx+32]
+        fn.insert(fn.end(), {0xC5, 0xFE, 0x6F, 0x09, 0xC5, 0xFE, 0x6F, 0x51, 0x20});
+        fn.insert(fn.end(), stub.begin(), stub.end());
+        // vmovdqu [rcx+64], ymm0; vzeroupper; ret
+        fn.insert(fn.end(), {0xC5, 0xFE, 0x7F, 0x41, 0x40, 0xC5, 0xF8, 0x77, 0xC3});
+        alignas(32) int32_t buf[24] = {
+            1, 2, 3, 4, 5, 6, 7, 8,
+            10, 20, 30, 40, 50, 60, 70, 80,
+            0, 0, 0, 0, 0, 0, 0, 0
+        };
+        const bool ok = exec_stub(fn, [&](void* p) {
+            reinterpret_cast<void(*)(int32_t*)>(p)(buf);
+            for (int k = 0; k < 8; ++k) {
+                if (buf[16 + k] != buf[k] + buf[8 + k]) return false;
+            }
+            return true;
+        });
+        if (!ok) return 504;
+    }
+
+    // Test 6: 256-bit vpslld ymm1, ymm2, 3 (C5 F5 72 F2 03) with NO dead YMM -> only 32B stack (only_t0 skips t1!).
+    {
+        const uint8_t code[] = {0xC5, 0xF5, 0x72, 0xF2, 0x03};
+        const auto d = rt::avx2_emulation::decode(code, 5);
+        std::vector<uint8_t> stub;
+        if (!emit_avx2_fma_body(stub, d, 0x1000, 0x2000, no_avx2, 0, false)) return 601;
+        // Must have lea rsp, [rsp - 32] (0xE0), NOT -64 (0xC0)!
+        bool found_neg32 = false;
+        for (std::size_t i = 0; i + 4 < stub.size(); ++i) {
+            if (stub[i] == 0x48 && stub[i + 1] == 0x8D && stub[i + 2] == 0x64 && stub[i + 3] == 0x24) {
+                if (stub[i + 4] == 0xC0) return 602;
+                if (stub[i + 4] == 0xE0) found_neg32 = true;
+            }
+        }
+        if (!found_neg32) return 603;
+    }
+
+    return 0;
 }

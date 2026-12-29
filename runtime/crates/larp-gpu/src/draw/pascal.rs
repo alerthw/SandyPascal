@@ -948,9 +948,9 @@ impl State {
             }
         }
         let _mesh_timer = MeshFlushTimer(crate::hybrid16::sample_mesh_flush());
-        crate::hybrid16::MESH_FLUSH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::hybrid16::add_hot(crate::hybrid16::Hot::MeshFlush, 1);
         if matches!(reason, FlushReason::Capacity) {
-            crate::hybrid16::MESH_CAPACITY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::hybrid16::add_hot(crate::hybrid16::Hot::MeshCapacity, 1);
         }
         if mesh_stats_on() {
             MESH_FLUSH_REASONS[reason as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

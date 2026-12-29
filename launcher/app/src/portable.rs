@@ -802,7 +802,7 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             .env("LARP_THIN_CHUNK", "2048")
             .env("LARP_THIN_PRIORITY", "normal")
             .env("LARP_THIN_URGENT_LPT", "1")
-            .env("SP_H19", "adaptive")
+            .env("SP_H19", if a["audio_dedicated_core"] == true { "audio" } else { "adaptive" })
             .env("LARP_SUBMIT_AHEAD", "1")
             .env("LARP_ASYNC_PRESENT", "1")
             .env("LARP_DEDICATED_PRESENT", "1")

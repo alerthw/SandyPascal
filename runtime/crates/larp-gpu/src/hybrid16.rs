@@ -1,12 +1,89 @@
 //! A/B control is local to the CPU runtime. Never set shader environment keys.
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+#[repr(align(64))]
+pub struct PaddedAtomic(AtomicU64);
+
+impl PaddedAtomic {
+    pub const fn new(v: u64) -> Self {
+        Self(AtomicU64::new(v))
+    }
+}
+impl std::ops::Deref for PaddedAtomic {
+    type Target = AtomicU64;
+    #[inline]
+    fn deref(&self) -> &AtomicU64 {
+        &self.0
+    }
+}
 
 static ACTIVE: AtomicBool = AtomicBool::new(true);
 
-pub(crate) static CLAIMS: AtomicU64 = AtomicU64::new(0);
-pub(crate) static SCANNED: AtomicU64 = AtomicU64::new(0);
-pub(crate) static MESH_FLUSH: AtomicU64 = AtomicU64::new(0);
-pub(crate) static MESH_CAPACITY: AtomicU64 = AtomicU64::new(0);
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(crate) enum Hot {
+    Claims = 0,
+    Scanned = 1,
+    MeshFlush = 2,
+    MeshCapacity = 3,
+    Spans = 4,
+    TblFast = 5,
+    TblOwnHit = 6,
+    TblStand = 7,
+    TblBuilt = 8,
+}
+
+const HOT_LEN: usize = 9;
+const HOT_FLUSH_AT: u32 = 256;
+
+#[repr(align(64))]
+struct HotTotals([AtomicU64; HOT_LEN]);
+
+static HOT_TOTALS: HotTotals = HotTotals([const { AtomicU64::new(0) }; HOT_LEN]);
+
+struct HotLocal {
+    counts: [Cell<u64>; HOT_LEN],
+    adds: Cell<u32>,
+}
+
+thread_local! {
+    static HOT_LOCAL: HotLocal = const {
+        HotLocal {
+            counts: [const { Cell::new(0) }; HOT_LEN],
+            adds: Cell::new(0),
+        }
+    };
+}
+
+/// Thread-local batched counter update: avoids ~650k/s contended cross-core
+/// `LOCK XADD` cache-line bouncing across the 7 `larp-list` Thin workers.
+#[inline(always)]
+pub(crate) fn add_hot(kind: Hot, by: u64) {
+    HOT_LOCAL.with(|l| {
+        let c = &l.counts[kind as usize];
+        c.set(c.get() + by);
+        let n = l.adds.get() + 1;
+        if n < HOT_FLUSH_AT {
+            l.adds.set(n);
+            return;
+        }
+        flush_hot_slow(l);
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn flush_hot_slow(l: &HotLocal) {
+    l.adds.set(0);
+    for (dst, src) in HOT_TOTALS.0.iter().zip(&l.counts) {
+        let v = src.replace(0);
+        if v != 0 {
+            dst.fetch_add(v, Relaxed);
+        }
+    }
+}
+
 pub(crate) static BINDS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BIND_US: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BIND_PRE_US: AtomicU64 = AtomicU64::new(0);
@@ -17,17 +94,23 @@ pub(crate) static BIND_SAMPLES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static TILE_SPARSE_US: AtomicU64 = AtomicU64::new(0);
 pub(crate) static TILE_POOL_US: AtomicU64 = AtomicU64::new(0);
 pub(crate) static TILE_SIG_US: AtomicU64 = AtomicU64::new(0);
-pub(crate) static TBL_FAST: AtomicU64 = AtomicU64::new(0);
-pub(crate) static TBL_OWN_HIT: AtomicU64 = AtomicU64::new(0);
-pub(crate) static TBL_STAND: AtomicU64 = AtomicU64::new(0);
-pub(crate) static TBL_BUILT: AtomicU64 = AtomicU64::new(0);
 /// 1-in-16 stream-sampled Thin CPU breakdown (microseconds across sampled streams):
 /// [0]=draw/dispatch/indirect, [1]=dispatch_mesh, [2]=barriers/sync,
 /// [3]=roots/pipeline/state, [4]=reset/close/upload, [5]=copies/clears/other.
 pub(crate) static THIN_PROF_US: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// 1-in-16 sampled `flush_mesh_batch` CPU microseconds.
 pub(crate) static MESH_FLUSH_US: AtomicU64 = AtomicU64::new(0);
-pub static DSP: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+#[repr(align(64))]
+pub struct AudioDspCounters(pub [AtomicU64; 8]);
+impl std::ops::Deref for AudioDspCounters {
+    type Target = [AtomicU64; 8];
+    #[inline]
+    fn deref(&self) -> &[AtomicU64; 8] {
+        &self.0
+    }
+}
+pub static DSP: AudioDspCounters = AudioDspCounters([const { AtomicU64::new(0) }; 8]);
 
 #[inline]
 pub fn active() -> bool { ACTIVE.load(Relaxed) }
@@ -36,9 +119,9 @@ pub fn active() -> bool { ACTIVE.load(Relaxed) }
 #[cfg(test)]
 fn phase(step: usize) -> bool { matches!(step, 4..=11 | 16..) }
 
-pub static XMA_READS: AtomicU64 = AtomicU64::new(0);
-pub static XMA_DRAINED: AtomicU64 = AtomicU64::new(0);
-pub static XMA_BUSY: AtomicU64 = AtomicU64::new(0);
+pub static XMA_READS: PaddedAtomic = PaddedAtomic::new(0);
+pub static XMA_DRAINED: PaddedAtomic = PaddedAtomic::new(0);
+pub static XMA_BUSY: PaddedAtomic = PaddedAtomic::new(0);
 
 pub(crate) fn process_us() -> Option<u64> {
         #[link(name = "kernel32")]
@@ -82,24 +165,25 @@ pub(crate) fn report(draws: f64, frames: f64, ms: f64) {
     let [jobs, late, over, queue_us, lock_us, run_us, chained, delayed] =
         std::array::from_fn(|i| DSP[i].swap(0, Relaxed));
     let take = |v: &AtomicU64| v.swap(0, Relaxed);
-    let xma_reads = take(&XMA_READS);
-    let xma_drained = take(&XMA_DRAINED);
+    let take_hot = |k: Hot| HOT_TOTALS.0[k as usize].swap(0, Relaxed);
+    let xma_reads = XMA_READS.swap(0, Relaxed);
+    let xma_drained = XMA_DRAINED.swap(0, Relaxed);
     let bind_samples = take(&BIND_SAMPLES);
     let tp: [u64; 6] = std::array::from_fn(|i| take(&THIN_PROF_US[i]));
     let mf_us = take(&MESH_FLUSH_US);
     let f = frames.max(1.0);
     let thin_ms = |us: u64| us as f64 * 16.0 / 1000.0 / f;
     tracing::info!(active, step, eligible, draws, frames, last_second_ms = ms, cpu,
-        xma_reads, xma_drained, xma_busy = take(&XMA_BUSY), jobs, late, over, queue_us, lock_us,
-        run_us, chained, delayed, claims = take(&CLAIMS), scanned = take(&SCANNED),
-        mesh_flush = take(&MESH_FLUSH), mesh_capacity = take(&MESH_CAPACITY),
-        spans = take(&SPANS), binds_approx = take(&BINDS), bind_us = take(&BIND_US), bind_samples,
+        xma_reads, xma_drained, xma_busy = XMA_BUSY.swap(0, Relaxed), jobs, late, over, queue_us, lock_us,
+        run_us, chained, delayed, claims = take_hot(Hot::Claims), scanned = take_hot(Hot::Scanned),
+        mesh_flush = take_hot(Hot::MeshFlush), mesh_capacity = take_hot(Hot::MeshCapacity),
+        spans = take_hot(Hot::Spans), binds_approx = take(&BINDS), bind_us = take(&BIND_US), bind_samples,
         bind_pre_us = take(&BIND_PRE_US), bind_tables_us = take(&BIND_TABLES_US),
         bind_ud_us = take(&BIND_UD_US), bind_views_us = take(&BIND_VIEWS_US),
         tile_sig_us = take(&TILE_SIG_US), tile_sparse_us = take(&TILE_SPARSE_US),
         tile_pool_us = take(&TILE_POOL_US),
-        tbl_fast = take(&TBL_FAST), tbl_own_hit = take(&TBL_OWN_HIT),
-        tbl_stand = take(&TBL_STAND), tbl_built = take(&TBL_BUILT),
+        tbl_fast = take_hot(Hot::TblFast), tbl_own_hit = take_hot(Hot::TblOwnHit),
+        tbl_stand = take_hot(Hot::TblStand), tbl_built = take_hot(Hot::TblBuilt),
         thin_draw_ms = thin_ms(tp[0]), thin_mesh_ms = thin_ms(tp[1]), thin_bar_ms = thin_ms(tp[2]),
         thin_state_ms = thin_ms(tp[3]), thin_rc_ms = thin_ms(tp[4]), thin_other_ms = thin_ms(tp[5]),
         mesh_flush_ms = thin_ms(mf_us),
@@ -113,8 +197,6 @@ fn hybrid16_schedule_returns_to_optimized() {
         "AAAABBBBBBBBAAAA");
     assert!(phase(16) && phase(usize::MAX));
 }
-
-pub(crate) static SPANS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct BindSample {
     phase_at: std::time::Instant,

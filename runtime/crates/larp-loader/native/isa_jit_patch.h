@@ -92,13 +92,26 @@ inline bool exact_fma_enabled() {
     return enabled;
 }
 
+inline bool dead_reg_opt_enabled() {
+    static const bool enabled = []() {
+        char v[8]{};
+        std::size_t n = 0;
+        if (getenv_s(&n, v, "SANDY_DEAD_REG_OPT") == 0 && n == 2 && v[0] == '0') return false;
+        return true;
+    }();
+    return enabled;
+}
+
 struct Stats {
     std::size_t inplace_sites = 0;
     std::size_t bmi_stubs = 0;
+    std::size_t bmi_dead_flags = 0;
     std::size_t avx2_stubs = 0;
     std::size_t avx2_fused_4b = 0;
+    std::size_t avx2_dead_reg = 0;
     std::size_t fma3_stubs = 0;
     std::size_t fma3_zero_spill = 0;
+    std::size_t fma3_dead_reg = 0;
     std::size_t fma3_leaf_funcs = 0;
     std::size_t fma3_runs_zero_spill = 0;
     std::size_t f16c_stubs = 0;
@@ -219,6 +232,17 @@ inline uint8_t pick_scratch_ymm(uint32_t used_mask) {
     return 0xFF;
 }
 
+// Prefers a scratch YMM register that is proven dead after the patched site (zero stack spill!).
+inline uint8_t pick_scratch_ymm_prefer(uint32_t used_mask, uint16_t dead_mask) {
+    const uint32_t avail_dead = uint32_t(dead_mask) & ~used_mask;
+    if (avail_dead != 0) {
+        for (uint8_t r = 0; r < 16; ++r) {
+            if ((avail_dead >> r) & 1u) return r;
+        }
+    }
+    return pick_scratch_ymm(used_mask);
+}
+
 // Emits `mov dst_gpr, r/m` (32-bit or 64-bit) for a BMI/MOVBE decoded operand.
 inline bool emit_bmi_load_rm(std::vector<uint8_t>& o, const bmi_emulation::Decoded& d, uint8_t dst_gpr,
                              int32_t stack_adj, uint64_t orig_next_va, uint64_t stub_base_va) {
@@ -235,8 +259,9 @@ inline bool emit_bmi_load_rm(std::vector<uint8_t>& o, const bmi_emulation::Decod
 }
 
 // Emits a native x86-64 machine-code body (without trailing jmp) for a BMI1/BMI2/MOVBE instruction.
+// When `dead_flags` is true (proven by intra-block EFLAGS liveness), omits ~20-cycle `pushfq`/`popfq`.
 inline bool emit_bmi_body(std::vector<uint8_t>& o, const bmi_emulation::Decoded& d, uint64_t orig_va,
-                          uint64_t stub_base_va, const bmi_emulation::Host& host) {
+                          uint64_t stub_base_va, const bmi_emulation::Host& host, bool dead_flags = false) {
     using bmi_emulation::Op;
     if (d.addr32 || d.seg != 0) return false;
     if (d.size == 2 && d.op == Op::movbe_load) {
@@ -249,13 +274,13 @@ inline bool emit_bmi_body(std::vector<uint8_t>& o, const bmi_emulation::Decoded&
         emit_u8(o, 0x8B);  // mov r16, [mem] (preserves dst[63:16])
         if (!emit_mem_modrm(o, d.dst & 7, d.base, d.index, d.scale, d.disp, 0, orig_next_va, stub_base_va))
             return false;
-        emit_u8(o, 0x9C);  // pushfq
+        if (!dead_flags) emit_u8(o, 0x9C);  // pushfq
         emit_u8(o, 0x66);
         emit_rex(o, false, 0, 0, d.dst);
         emit_u8(o, 0xC1);
         emit_u8(o, uint8_t(0xC0 | (d.dst & 7)));  // rol r16, 8 (byte-swaps 16-bit register)
         emit_u8(o, 8);
-        emit_u8(o, 0x9D);  // popfq
+        if (!dead_flags) emit_u8(o, 0x9D);  // popfq
         return true;
     }
     if (d.size == 2 && d.op == Op::movbe_store) {
@@ -268,13 +293,13 @@ inline bool emit_bmi_body(std::vector<uint8_t>& o, const bmi_emulation::Decoded&
         if (tmp == 0xFF) return false;
         emit_push_gpr(o, tmp);
         emit_mov_rr(o, false, tmp, d.src1);
-        emit_u8(o, 0x9C);  // pushfq
+        if (!dead_flags) emit_u8(o, 0x9C);  // pushfq
         emit_u8(o, 0x66);
         emit_rex(o, false, 0, 0, tmp);
         emit_u8(o, 0xC1);
         emit_u8(o, uint8_t(0xC0 | (tmp & 7)));  // rol tmp16, 8
         emit_u8(o, 8);
-        emit_u8(o, 0x9D);  // popfq
+        if (!dead_flags) emit_u8(o, 0x9D);  // popfq
         const uint8_t idx_r = d.index >= 0 ? uint8_t(d.index) : 0u;
         const uint8_t base_r = d.base >= 0 ? uint8_t(d.base) : 0u;
         emit_u8(o, 0x66);
@@ -395,12 +420,12 @@ inline bool emit_bmi_body(std::vector<uint8_t>& o, const bmi_emulation::Decoded&
         const uint8_t cnt = d.imm & (bits - 1u);
         if (!emit_bmi_load_rm(o, d, d.dst, 0, orig_next_va, stub_base_va)) return false;
         if (cnt != 0) {
-            emit_u8(o, 0x9C);  // pushfq
+            if (!dead_flags) emit_u8(o, 0x9C);  // pushfq
             emit_rex(o, w64, 0, 0, d.dst);
             emit_u8(o, 0xC1);
             emit_u8(o, uint8_t(0xC8 | (d.dst & 7)));  // ror dst, imm8
             emit_u8(o, cnt);
-            emit_u8(o, 0x9D);  // popfq
+            if (!dead_flags) emit_u8(o, 0x9D);  // popfq
         }
         return true;
     }
@@ -411,11 +436,11 @@ inline bool emit_bmi_body(std::vector<uint8_t>& o, const bmi_emulation::Decoded&
         if (d.src1 == 1 && d.dst != 1) {
             // Fast path: count is already in RCX/CL and dst != RCX.
             if (!emit_bmi_load_rm(o, d, d.dst, 0, orig_next_va, stub_base_va)) return false;
-            emit_u8(o, 0x9C);  // pushfq
+            if (!dead_flags) emit_u8(o, 0x9C);  // pushfq
             emit_rex(o, w64, 0, 0, d.dst);
             emit_u8(o, 0xD3);
             emit_u8(o, uint8_t(0xC0 | (shift_sub << 3) | (d.dst & 7)));
-            emit_u8(o, 0x9D);  // popfq
+            if (!dead_flags) emit_u8(o, 0x9D);  // popfq
             return true;
         }
         const uint8_t tmp = pick_scratch_gpr(used | (1u << 1));
@@ -423,12 +448,12 @@ inline bool emit_bmi_body(std::vector<uint8_t>& o, const bmi_emulation::Decoded&
         emit_push_gpr(o, tmp);
         if (!emit_bmi_load_rm(o, d, tmp, 8, orig_next_va, stub_base_va)) return false;
         emit_u8(o, 0x51);  // push rcx
-        emit_u8(o, 0x9C);  // pushfq
+        if (!dead_flags) emit_u8(o, 0x9C);  // pushfq
         if (d.src1 != 1) emit_mov_rr(o, false, 1, d.src1);  // mov ecx, src1_32
         emit_rex(o, w64, 0, 0, tmp);
         emit_u8(o, 0xD3);
         emit_u8(o, uint8_t(0xC0 | (shift_sub << 3) | (tmp & 7)));
-        emit_u8(o, 0x9D);  // popfq
+        if (!dead_flags) emit_u8(o, 0x9D);  // popfq
         emit_u8(o, 0x59);  // pop rcx
         emit_mov_rr(o, w64, d.dst, tmp);
         emit_pop_gpr(o, tmp);
@@ -439,14 +464,14 @@ inline bool emit_bmi_body(std::vector<uint8_t>& o, const bmi_emulation::Decoded&
         if (tmp == 0xFF) return false;
         emit_push_gpr(o, tmp);
         if (!emit_bmi_load_rm(o, d, tmp, 8, orig_next_va, stub_base_va)) return false;
-        emit_u8(o, 0x50);  // push rax ([rsp+16] after pushfq)
-        emit_u8(o, 0x52);  // push rdx ([rsp+8] after pushfq)
-        emit_u8(o, 0x9C);  // pushfq
+        emit_u8(o, 0x50);  // push rax ([rsp+16] after pushfq, [rsp+8] after popfq)
+        emit_u8(o, 0x52);  // push rdx ([rsp+8] after pushfq, [rsp] after popfq)
+        if (!dead_flags) emit_u8(o, 0x9C);  // pushfq
         emit_mov_rr(o, w64, 0, 2);  // mov rax/eax, rdx/edx
         emit_rex(o, w64, 0, 0, tmp);
         emit_u8(o, 0xF7);
         emit_u8(o, uint8_t(0xE0 | (tmp & 7)));  // mul tmp -> rax=lo (zero-ext), rdx=hi (zero-ext)
-        emit_u8(o, 0x9D);  // popfq -> now [rsp] = saved rdx, [rsp+8] = saved rax
+        if (!dead_flags) emit_u8(o, 0x9D);  // popfq -> now [rsp] = saved rdx, [rsp+8] = saved rax
         // Write low half (rax) to dst2 first, then high half (rdx) to dst (so dst wins when dst == dst2).
         const auto write_mulx_out = [&](uint8_t target_reg, uint8_t val_reg) {
             if (target_reg == 2) {
@@ -1298,7 +1323,8 @@ inline bool emit_f16c_body(std::vector<uint8_t>& o, const avx2_emulation::Decode
 
 // Emits a native AVX1 machine-code body (without trailing jmp) for an AVX2 or FMA3 instruction.
 inline bool emit_avx2_fma_body(std::vector<uint8_t>& o, const avx2_emulation::Decoded& d, uint64_t orig_va,
-                               uint64_t stub_base_va, const avx2_emulation::Host& host) {
+                               uint64_t stub_base_va, const avx2_emulation::Host& host,
+                               uint16_t dead_ymms = 0, bool dead_flags = false) {
     using avx2_emulation::Category;
     if (d.addr32 || d.seg != 0) return false;
     if (d.cat == Category::f16c) {
@@ -1329,32 +1355,40 @@ inline bool emit_avx2_fma_body(std::vector<uint8_t>& o, const avx2_emulation::De
 
         // Fast native AVX1 FMA3 path (default; SANDY_EXACT_FMA=1 / LARP_EXACT_FMA=1 forces f64 widening):
         // 1. Zero-spill direct-to-dst path for 132/213 (2 AVX1 ALU ops, 0 stack ops, 0 scratch YMMs).
-        // 2. 1-scratch direct-memory AVX1 path for 231 & aliased 132/213 (32B stack instead of 64B).
+        // 2. 1-scratch direct-memory AVX1 path for 231 & aliased 132/213 (0B stack when dead YMM exists, else 32B).
         if (is_f64 || !exact_fma_enabled()) {
             if (can_fma_zero_spill(d)) {
                 return emit_fma_zero_spill_ops(o, d, 0, orig_next_va, stub_base_va);
             }
-            const uint8_t t0 = pick_scratch_ymm(used_ymm);
+            const uint8_t t0 = pick_scratch_ymm_prefer(used_ymm, dead_ymms);
             if (t0 == 0xFF) return false;
+            const bool t0_dead = ((dead_ymms >> t0) & 1u) != 0;
 
             if (can_fma_fast_1scratch(d)) {
-                emit_lea_rsp(o, -32);
-                emit_vmovdqu_rsp(o, true, t0, 0);
-                if (!emit_fma_fast_1scratch_ops(o, d, t0, 32, orig_next_va, stub_base_va)) return false;
-                emit_vmovdqu_rsp(o, false, t0, 0);
-                emit_lea_rsp(o, 32);
+                if (!t0_dead) {
+                    emit_lea_rsp(o, -32);
+                    emit_vmovdqu_rsp(o, true, t0, 0);
+                }
+                if (!emit_fma_fast_1scratch_ops(o, d, t0, t0_dead ? 0 : 32, orig_next_va, stub_base_va)) return false;
+                if (!t0_dead) {
+                    emit_vmovdqu_rsp(o, false, t0, 0);
+                    emit_lea_rsp(o, 32);
+                }
                 return true;
             }
 
             const bool is_fnmsub = (lo_nib == 0x0E || lo_nib == 0x0F);
             const bool need_t1 = d.mem || is_fnmsub;
-            const uint8_t t1 = need_t1 ? pick_scratch_ymm(used_ymm | (1u << t0)) : 0xFF;
+            const uint8_t t1 = need_t1 ? pick_scratch_ymm_prefer(used_ymm | (1u << t0), dead_ymms) : 0xFF;
             if (need_t1 && t1 == 0xFF) return false;
-
-            const int32_t frame = need_t1 ? 64 : 32;
-            emit_lea_rsp(o, -frame);
-            emit_vmovdqu_rsp(o, true, t0, 0);
-            if (need_t1) emit_vmovdqu_rsp(o, true, t1, 32);
+            const bool save_t0 = !t0_dead;
+            const bool save_t1 = need_t1 && (((dead_ymms >> t1) & 1u) == 0);
+            const int32_t frame = (save_t0 ? 32 : 0) + (save_t1 ? 32 : 0);
+            const int8_t off_t0 = 0;
+            const int8_t off_t1 = save_t0 ? 32 : 0;
+            if (frame > 0) emit_lea_rsp(o, -frame);
+            if (save_t0) emit_vmovdqu_rsp(o, true, t0, off_t0);
+            if (save_t1) emit_vmovdqu_rsp(o, true, t1, off_t1);
 
             uint8_t r3 = d.rm;
             if (d.mem) {
@@ -1397,9 +1431,9 @@ inline bool emit_avx2_fma_body(std::vector<uint8_t>& o, const avx2_emulation::De
                 emit_vex_rr(o, 1, 0, 0, pp_movs, 0x10, d.reg, d.reg, t0);  // vmovss/sd d.reg, d.reg, t0
             }
 
-            if (need_t1) emit_vmovdqu_rsp(o, false, t1, 32);
-            emit_vmovdqu_rsp(o, false, t0, 0);
-            emit_lea_rsp(o, frame);
+            if (save_t1) emit_vmovdqu_rsp(o, false, t1, off_t1);
+            if (save_t0) emit_vmovdqu_rsp(o, false, t0, off_t0);
+            if (frame > 0) emit_lea_rsp(o, frame);
             return true;
         }
 
@@ -1543,9 +1577,9 @@ inline bool emit_avx2_fma_body(std::vector<uint8_t>& o, const avx2_emulation::De
         return true;
     }
 
-    // Remaining AVX2 stubs allocate stack scratch for t0, t1 (flag-preserving via lea rsp).
-    const uint8_t t0 = pick_scratch_ymm(used_ymm);
-    const uint8_t t1 = pick_scratch_ymm(used_ymm | (1u << t0));
+    // Remaining AVX2 stubs prefer proven-dead YMMs as scratch (avoiding stack spills!).
+    const uint8_t t0 = pick_scratch_ymm_prefer(used_ymm, dead_ymms);
+    const uint8_t t1 = pick_scratch_ymm_prefer(used_ymm | (1u << t0), dead_ymms);
     if (t0 == 0xFF || t1 == 0xFF) return false;
 
     // 2. vpmovmskb r32/64, ymm (vmap=1, op=0xD7, !d.mem)
@@ -1553,10 +1587,13 @@ inline bool emit_avx2_fma_body(std::vector<uint8_t>& o, const avx2_emulation::De
         if (d.reg == 4) return false;
         const uint8_t tgpr = pick_scratch_gpr((1u << 4) | (1u << d.reg));
         if (tgpr == 0xFF) return false;
-        emit_lea_rsp(o, -32);
-        emit_vmovdqu_rsp(o, true, t0, 0);
+        const bool save_t0 = ((dead_ymms >> t0) & 1u) == 0;
+        if (save_t0) {
+            emit_lea_rsp(o, -32);
+            emit_vmovdqu_rsp(o, true, t0, 0);
+        }
         emit_push_gpr(o, tgpr);
-        emit_u8(o, 0x9C);  // pushfq
+        if (!dead_flags) emit_u8(o, 0x9C);  // pushfq
         emit_vextractf128_hi(o, t0, d.rm);
         emit_vex_rr(o, 1, 0, 0, 1, 0xD7, tgpr, 0, t0);    // vpmovmskb tgpr32, xmm_t0
         emit_vex_rr(o, 1, 0, 0, 1, 0xD7, d.reg, 0, d.rm); // vpmovmskb reg32, xmm(d.rm) (zero-extends reg64)
@@ -1564,10 +1601,12 @@ inline bool emit_avx2_fma_body(std::vector<uint8_t>& o, const avx2_emulation::De
         emit_u8(o, 0xC1); emit_u8(o, uint8_t(0xE0 | (tgpr & 7))); emit_u8(o, 16);  // shl tgpr32, 16
         emit_rex(o, false, tgpr, 0, d.reg);
         emit_u8(o, 0x09); emit_u8(o, uint8_t(0xC0 | ((tgpr & 7) << 3) | (d.reg & 7)));  // or reg32, tgpr32
-        emit_u8(o, 0x9D);  // popfq
+        if (!dead_flags) emit_u8(o, 0x9D);  // popfq
         emit_pop_gpr(o, tgpr);
-        emit_vmovdqu_rsp(o, false, t0, 0);
-        emit_lea_rsp(o, 32);
+        if (save_t0) {
+            emit_vmovdqu_rsp(o, false, t0, 0);
+            emit_lea_rsp(o, 32);
+        }
         return true;
     }
 
@@ -1729,13 +1768,30 @@ inline bool emit_avx2_fma_body(std::vector<uint8_t>& o, const avx2_emulation::De
         return false;
     if (d.vmap == 3 && d.op == 0x4C) return false;
 
-    emit_lea_rsp(o, -64);
-    emit_vmovdqu_rsp(o, true, t0, 0);
-    emit_vmovdqu_rsp(o, true, t1, 32);
+    // Determine whether this AVX2 op actually writes `t1` (register-only shifts,
+    // broadcasts, sign/zero-extends, shuffles, and abs only touch `t0`!).
+    const bool only_t0 = !d.mem && (
+        (d.vmap == 2 && (d.op == 0x78 || d.op == 0x79 ||
+                         (d.op >= 0x1C && d.op <= 0x1E) ||
+                         (d.op >= 0x20 && d.op <= 0x25) ||
+                         (d.op >= 0x30 && d.op <= 0x35))) ||
+        (d.vmap == 1 && (d.op == 0x70 || d.op == 0x71 || d.op == 0x72 || d.op == 0x73 ||
+                         d.op == 0xD1 || d.op == 0xD2 || d.op == 0xD3 ||
+                         d.op == 0xE1 || d.op == 0xE2 ||
+                         d.op == 0xF1 || d.op == 0xF2 || d.op == 0xF3))
+    );
+    const bool save_t0 = ((dead_ymms >> t0) & 1u) == 0;
+    const bool save_t1 = !only_t0 && (((dead_ymms >> t1) & 1u) == 0);
+    const int32_t frame = (save_t0 ? 32 : 0) + (save_t1 ? 32 : 0);
+    const int8_t off_t0 = 0;
+    const int8_t off_t1 = save_t0 ? 32 : 0;
+    if (frame > 0) emit_lea_rsp(o, -frame);
+    if (save_t0) emit_vmovdqu_rsp(o, true, t0, off_t0);
+    if (save_t1) emit_vmovdqu_rsp(o, true, t1, off_t1);
 
     uint8_t s2 = d.rm;
     if (d.mem) {
-        if (!emit_avx1_load_mem(o, d, t1, 64, orig_next_va, stub_base_va)) return false;
+        if (!emit_avx1_load_mem(o, d, t1, frame, orig_next_va, stub_base_va)) return false;
         s2 = t1;
     }
 
@@ -1826,9 +1882,9 @@ inline bool emit_avx2_fma_body(std::vector<uint8_t>& o, const avx2_emulation::De
         return false;
     }
 
-    emit_vmovdqu_rsp(o, false, t1, 32);
-    emit_vmovdqu_rsp(o, false, t0, 0);
-    emit_lea_rsp(o, 64);
+    if (save_t1) emit_vmovdqu_rsp(o, false, t1, off_t1);
+    if (save_t0) emit_vmovdqu_rsp(o, false, t0, off_t0);
+    if (frame > 0) emit_lea_rsp(o, frame);
     return true;
 }
 
@@ -2023,6 +2079,373 @@ inline uint8_t* reserve_stub_region(uint64_t lo, uint64_t hi, std::size_t size) 
     return nullptr;
 }
 
+// Returns true if `p[0..len)` is a non-VEX pure GPR instruction that cannot read or write any XMM/YMM register.
+// If `forbid_rsp` is true, also rejects any instruction that reads or writes RSP (for stack-adjusted `fma_run` bridges).
+inline bool is_pure_gpr_no_xmm(const uint8_t* p, std::size_t len, bool forbid_rsp = false) {
+    if (len == 0) return false;
+    std::size_t i = 0;
+    uint8_t rex = 0;
+    for (; i < len && i < 14; ++i) {
+        const uint8_t b = p[i];
+        if ((b & 0xF0u) == 0x40u) { rex = b; continue; }
+        if (b == 0x66 || b == 0x26 || b == 0x2E || b == 0x36 || b == 0x3E || b == 0x64 || b == 0x65 || b == 0xF0)
+            continue;
+        if (b == 0x67 || b == 0xF2 || b == 0xF3) return false;
+        break;
+    }
+    if (i >= len) return false;
+    const uint8_t op = p[i++];
+    const bool rex_r = (rex & 4u) != 0;
+    const bool rex_x = (rex & 2u) != 0;
+    const bool rex_b = (rex & 1u) != 0;
+
+    auto modrm_touches_rsp = [&](std::size_t pos, bool reg_is_gpr) -> bool {
+        if (!forbid_rsp) return false;
+        if (pos >= len) return true;
+        const uint8_t m = p[pos];
+        const uint8_t mod = m >> 6;
+        const uint8_t reg = uint8_t(((m >> 3) & 7u) | (rex_r ? 8u : 0u));
+        const uint8_t rm_low = m & 7u;
+        if (reg_is_gpr && reg == 4u) return true;
+        if (mod == 3) {
+            const uint8_t rm = uint8_t(rm_low | (rex_b ? 8u : 0u));
+            return rm == 4u;
+        }
+        if (rm_low == 4u) {
+            if (pos + 1 >= len) return true;
+            const uint8_t sib = p[pos + 1];
+            const uint8_t base = uint8_t((sib & 7u) | (rex_b ? 8u : 0u));
+            const uint8_t idx = uint8_t(((sib >> 3) & 7u) | (rex_x ? 8u : 0u));
+            if ((mod != 0 || (sib & 7u) != 5u) && base == 4u) return true;
+            if (idx == 4u && rex_x) return false;  // R12 index is fine; RSP cannot be SIB index
+        }
+        return false;
+    };
+
+    if (op == 0x90) return true;  // nop
+    if (op >= 0x50 && op <= 0x5F) return !forbid_rsp;  // push/pop GPR
+    if (op >= 0xB0 && op <= 0xBF) {
+        if (forbid_rsp && !rex_b && (op & 7u) == 4u) return false;
+        return true;  // mov r, imm
+    }
+    if (op <= 0x3Du && (op & 7u) <= 5u) {
+        // add/or/adc/sbb/and/sub/xor/cmp
+        if ((op & 7u) >= 4u) return true;  // imm to al/rax
+        return !modrm_touches_rsp(i, true);
+    }
+    if (op == 0x63 || op == 0x69 || op == 0x6B || (op >= 0x84 && op <= 0x8B) || op == 0x8D) {
+        return !modrm_touches_rsp(i, true);
+    }
+    if (op == 0x80 || op == 0x81 || op == 0x83 || op == 0xC1 || op == 0xC6 || op == 0xC7 || op == 0xD1 || op == 0xD3 ||
+        op == 0xF6 || op == 0xF7) {
+        return !modrm_touches_rsp(i, false);
+    }
+    if (op == 0xFF && i < len) {
+        const uint8_t sub = (p[i] >> 3) & 7u;
+        if (sub <= 1u) return !modrm_touches_rsp(i, false);  // inc/dec
+        return false;
+    }
+    if (op == 0x0F && i < len) {
+        const uint8_t op2 = p[i++];
+        if (op2 == 0x1F) return !modrm_touches_rsp(i, false);  // multi-byte nop
+        if ((op2 >= 0x40 && op2 <= 0x4F) || op2 == 0xAF || op2 == 0xB6 || op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF ||
+            op2 == 0xA3 || op2 == 0xAB || op2 == 0xB3 || op2 == 0xBB || op2 == 0xBC || op2 == 0xBD) {
+            return !modrm_touches_rsp(i, true);
+        }
+        if ((op2 >= 0x90 && op2 <= 0x9F) || op2 == 0xBA) return !modrm_touches_rsp(i, false);
+        if (op2 >= 0xC8 && op2 <= 0xCF) {
+            if (forbid_rsp && !rex_b && (op2 & 7u) == 4u) return false;
+            return true;  // bswap
+        }
+    }
+    return false;
+}
+
+// Conservative exact YMM read/write sets for a single VEX instruction (`p[0] == 0xC4 || 0xC5`).
+// Returns false if the instruction is unknown or unsafe (caller stops forward scan).
+inline bool analyze_vex_ymm_rw(const uint8_t* p, std::size_t len, uint16_t& reads, uint16_t& writes) {
+    reads = 0;
+    writes = 0;
+    if (len < 4) return false;
+    uint8_t vmap = 1, op = 0, pp = 0, vvvv = 0, modrm = 0;
+    bool r_ext = false, b_ext = false;
+    if (p[0] == 0xC5) {
+        const uint8_t b1 = p[1];
+        op = p[2];
+        modrm = p[3];
+        r_ext = (b1 & 0x80u) == 0;
+        vvvv = uint8_t(((~b1) >> 3) & 0xFu);
+        pp = b1 & 3u;
+    } else if (p[0] == 0xC4 && len >= 5) {
+        const uint8_t b1 = p[1];
+        const uint8_t b2 = p[2];
+        vmap = b1 & 0x1Fu;
+        if (vmap < 1 || vmap > 3) return false;
+        op = p[3];
+        modrm = p[4];
+        r_ext = (b1 & 0x80u) == 0;
+        b_ext = (b1 & 0x20u) == 0;
+        vvvv = uint8_t(((~b2) >> 3) & 0xFu);
+        pp = b2 & 3u;
+    } else {
+        return false;
+    }
+
+    // GPR-only BMI1/BMI2 VEX instructions touch zero YMM registers.
+    if ((vmap == 2 && (op == 0xF2 || op == 0xF3 || op == 0xF5 || op == 0xF6 || op == 0xF7)) ||
+        (vmap == 3 && op == 0xF0)) {
+        return true;
+    }
+
+    const uint8_t reg = uint8_t((r_ext ? 8u : 0u) | ((modrm >> 3) & 7u));
+    const uint8_t mod = modrm >> 6;
+    const uint8_t rm = uint8_t((b_ext ? 8u : 0u) | (modrm & 7u));
+    const uint16_t reg_bit = uint16_t(1u << reg);
+    const uint16_t vvvv_bit = uint16_t(1u << vvvv);
+    const uint16_t rm_bit = (mod == 3) ? uint16_t(1u << rm) : 0u;
+
+    if (vmap == 1) {
+        if (op == 0x77) return false;  // vzeroupper / vzeroall
+        // Exact zero/all-ones same-source idioms (result independent of inputs):
+        if (mod == 3 && vvvv == rm) {
+            if ((pp == 0 && (op == 0x57 || op == 0x55)) ||
+                (pp == 1 && (op == 0x57 || op == 0x55 || op == 0xEF || op == 0xDF ||
+                             op == 0x64 || op == 0x65 || op == 0x66 ||
+                             op == 0x74 || op == 0x75 || op == 0x76 ||
+                             op == 0xF8 || op == 0xF9 || op == 0xFA || op == 0xFB))) {
+                writes = reg_bit;
+                return true;
+            }
+        }
+        if (op == 0x10) {
+            // vmovups/upd (pp<=1), vmovss/sd (pp>=2): mem load kills full ymm[reg]; reg-reg scalar reads vvvv+rm.
+            if (pp <= 1) { reads = rm_bit; writes = reg_bit; return true; }
+            reads = (mod == 3) ? uint16_t(vvvv_bit | rm_bit) : 0u;
+            writes = reg_bit;
+            return true;
+        }
+        if (op == 0x11) {
+            // vmovups/upd/ss/sd store (mem) or reg-reg move into rm.
+            if (mod != 3) { reads = reg_bit; return true; }
+            reads = (pp <= 1) ? reg_bit : uint16_t(reg_bit | vvvv_bit);
+            writes = rm_bit;
+            return true;
+        }
+        if (op == 0x28 || op == 0x6F) { reads = rm_bit; writes = reg_bit; return true; }
+        if (op == 0x29 || op == 0x7F) {
+            reads = reg_bit;
+            writes = rm_bit;  // 0 if mem store
+            return true;
+        }
+        if (op == 0x2B || (op == 0xD6 && pp == 1) || (op == 0x7E && pp == 1)) {
+            reads = reg_bit;
+            return true;
+        }
+        if (op == 0x6E && pp == 1) { writes = reg_bit; return true; }
+        if (op == 0x7E && pp == 2) { reads = rm_bit; writes = reg_bit; return true; }
+        if ((op == 0x12 && (pp == 2 || pp == 3)) || (op == 0x16 && pp == 2) ||
+            (op == 0x70 && pp >= 1) || op == 0x5B || op == 0xE6) {
+            reads = rm_bit;
+            writes = reg_bit;
+            return true;
+        }
+        if ((op == 0x12 || op == 0x16) && pp <= 1) {
+            reads = uint16_t(vvvv_bit | rm_bit);
+            writes = reg_bit;
+            return true;
+        }
+        if (op == 0x13 || op == 0x17) { reads = reg_bit; return true; }
+        if (op == 0x51 || op == 0x52 || op == 0x53 || op == 0x5A) {
+            reads = (pp <= 1) ? rm_bit : uint16_t(vvvv_bit | rm_bit);
+            writes = reg_bit;
+            return true;
+        }
+        if (op == 0x2A && pp >= 2) { reads = vvvv_bit; writes = reg_bit; return true; }
+        if (op == 0x2C || op == 0x2D || op == 0x50 || op == 0xD7) { reads = rm_bit; return true; }
+        if (op == 0x2E || op == 0x2F) { reads = uint16_t(reg_bit | rm_bit); return true; }
+        if (op == 0x14 || op == 0x15 || (op >= 0x54 && op <= 0x59) || (op >= 0x5C && op <= 0x5F) ||
+            op == 0xC2 || op == 0xC6 || op == 0xD0) {
+            reads = uint16_t(vvvv_bit | rm_bit);
+            writes = reg_bit;
+            return true;
+        }
+        if (pp == 1 && (op == 0x71 || op == 0x72 || op == 0x73)) {
+            if (mod != 3) return false;
+            reads = rm_bit;
+            writes = vvvv_bit;
+            return true;
+        }
+        if (pp == 1 && ((op >= 0x60 && op <= 0x6D) || (op >= 0x74 && op <= 0x76) ||
+                        (op >= 0xD1 && op <= 0xD5) || (op >= 0xD8 && op <= 0xDF) ||
+                        (op >= 0xE0 && op <= 0xE5) || (op >= 0xE8 && op <= 0xEF) ||
+                        (op >= 0xF1 && op <= 0xF6) || (op >= 0xF8 && op <= 0xFE))) {
+            reads = uint16_t(vvvv_bit | rm_bit);
+            writes = reg_bit;
+            return true;
+        }
+        return false;
+    }
+
+    if (vmap == 2 && pp == 1) {
+        if (op >= 0x90 && op <= 0x93) return false;  // vgather*
+        if (op == 0x2C || op == 0x2D || op == 0x2E || op == 0x2F || op == 0x8C || op == 0x8E) return false;  // maskmov
+        if (op >= 0x96 && op <= 0xBF) {
+            // FMA3 reads reg, vvvv, and rm (if !mem) and writes reg.
+            reads = uint16_t(reg_bit | vvvv_bit | rm_bit);
+            writes = reg_bit;
+            return true;
+        }
+        if (op == 0x0E || op == 0x0F || op == 0x17) {
+            reads = uint16_t(reg_bit | rm_bit);
+            return true;
+        }
+        if (op == 0x18 || op == 0x19 || op == 0x1A || op == 0x58 || op == 0x59 || op == 0x5A ||
+            op == 0x78 || op == 0x79 || (op >= 0x1C && op <= 0x1E) ||
+            (op >= 0x20 && op <= 0x25) || (op >= 0x30 && op <= 0x35)) {
+            reads = rm_bit;
+            writes = reg_bit;
+            return true;
+        }
+        if ((op <= 0x0D) || op == 0x16 || (op >= 0x28 && op <= 0x2B) ||
+            (op >= 0x36 && op <= 0x40) || (op >= 0x45 && op <= 0x47)) {
+            if (mod == 3 && vvvv == rm && (op == 0x29 || op == 0x37)) {
+                writes = reg_bit;
+                return true;
+            }
+            reads = uint16_t(vvvv_bit | rm_bit);
+            writes = reg_bit;
+            return true;
+        }
+        return false;
+    }
+
+    if (vmap == 3 && pp == 1) {
+        if (op == 0x00 || op == 0x01 || op == 0x04 || op == 0x05) {
+            reads = rm_bit;
+            writes = reg_bit;
+            return true;
+        }
+        if (op == 0x02 || op == 0x06 || op == 0x0C || op == 0x0D || op == 0x0E || op == 0x0F ||
+            op == 0x18 || op == 0x38 || op == 0x40 || op == 0x41) {
+            reads = uint16_t(vvvv_bit | rm_bit);
+            writes = reg_bit;
+            return true;
+        }
+        if (op == 0x19 || op == 0x39) {
+            reads = reg_bit;
+            writes = rm_bit;
+            return true;
+        }
+        if (op == 0x4A || op == 0x4B || op == 0x4C) {
+            const uint8_t mreg = (p[len - 1] >> 4) & 0xFu;
+            reads = uint16_t(vvvv_bit | rm_bit | (1u << mreg));
+            writes = reg_bit;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+// Forward intra-block liveness: returns bitmask of YMM0..15 proven unconditionally overwritten
+// (all 256 bits killed by a VEX write) before any read starting at `start_idx`.
+template <typename InsVec>
+inline uint16_t find_dead_ymms_after(const uint8_t* block, const InsVec& insns, std::size_t start_idx) {
+    uint16_t live = 0;
+    uint16_t dead = 0;
+    const std::size_t lim = std::min<std::size_t>(insns.size(), start_idx + 20u);
+    for (std::size_t j = start_idx; j < lim; ++j) {
+        const uint8_t* p = block + insns[j].pos;
+        const std::size_t l = insns[j].ilen;
+        if (is_control_flow(p, l)) break;
+        if (p[0] == 0xC4 || p[0] == 0xC5) {
+            uint16_t r = 0, w = 0;
+            if (!analyze_vex_ymm_rw(p, l, r, w)) break;
+            live |= uint16_t(r & ~dead);
+            dead |= uint16_t(w & ~live);
+        } else if (insns[j].tz_lz != 0 || is_pure_gpr_no_xmm(p, l, false)) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    return dead;
+}
+
+// Forward intra-block EFLAGS liveness: returns true iff all arithmetic flags (CF/PF/ZF/SF/OF)
+// are unconditionally overwritten before any read starting at `start_idx`.
+template <typename InsVec>
+inline bool are_flags_dead_after(const uint8_t* block, const InsVec& insns, std::size_t start_idx) {
+    const std::size_t lim = std::min<std::size_t>(insns.size(), start_idx + 12u);
+    for (std::size_t j = start_idx; j < lim; ++j) {
+        const uint8_t* p = block + insns[j].pos;
+        const std::size_t l = insns[j].ilen;
+        if (is_control_flow(p, l)) return false;
+        if (p[0] == 0xC4 || p[0] == 0xC5) {
+            uint8_t vmap = 1, op = 0;
+            if (p[0] == 0xC5 && l >= 4) {
+                op = p[2];
+            } else if (p[0] == 0xC4 && l >= 5) {
+                vmap = p[1] & 0x1Fu;
+                op = p[3];
+            } else {
+                return false;
+            }
+            if ((vmap == 1 && (op == 0x2E || op == 0x2F)) ||
+                (vmap == 2 && (op == 0x0E || op == 0x0F || op == 0x17))) {
+                return true;  // vcomis*/vucomis*/vptest/vtestp* overwrite all arithmetic flags
+            }
+            if (vmap == 2 && (op == 0xF2 || op == 0xF3 || op == 0xF5)) return false;  // BMI1/bzhi partial/complex
+            continue;  // All other VEX vector ops + mulx/shlx/shrx/sarx/rorx preserve EFLAGS
+        }
+        std::size_t i = 0;
+        for (; i < l && i < 14; ++i) {
+            const uint8_t b = p[i];
+            if ((b & 0xF0u) == 0x40u || b == 0x66 || b == 0x26 || b == 0x2E || b == 0x36 || b == 0x3E ||
+                b == 0x64 || b == 0x65)
+                continue;
+            if (b == 0x67 || b == 0xF0 || b == 0xF2 || b == 0xF3) return false;
+            break;
+        }
+        if (i >= l) return false;
+        const uint8_t op = p[i++];
+        // Complete arithmetic flag killers (write CF/PF/ZF/SF/OF, read zero flags):
+        if ((op <= 0x05) || (op >= 0x08 && op <= 0x0D) || (op >= 0x20 && op <= 0x25) ||
+            (op >= 0x28 && op <= 0x2D) || (op >= 0x30 && op <= 0x35) || (op >= 0x38 && op <= 0x3D) ||
+            op == 0x84 || op == 0x85 || op == 0xA8 || op == 0xA9) {
+            return true;
+        }
+        if ((op == 0x80 || op == 0x81 || op == 0x83) && i < l) {
+            const uint8_t sub = (p[i] >> 3) & 7u;
+            if (sub == 0 || sub == 1 || sub == 4 || sub == 5 || sub == 6 || sub == 7) return true;
+            return false;  // adc (2) / sbb (3) read CF!
+        }
+        if ((op == 0xF6 || op == 0xF7) && i < l) {
+            const uint8_t sub = (p[i] >> 3) & 7u;
+            if (sub == 0 || sub == 3) return true;  // test / neg
+            return false;
+        }
+        // Pure flag-preserving ops:
+        if ((op >= 0x50 && op <= 0x5F) || op == 0x63 || (op >= 0x88 && op <= 0x8B) || op == 0x8D ||
+            op == 0x90 || (op >= 0xB0 && op <= 0xBF) || op == 0xC6 || op == 0xC7) {
+            continue;
+        }
+        if (op == 0x0F && i < l) {
+            const uint8_t op2 = p[i++];
+            if (op2 == 0x1F || op2 == 0xB6 || op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF ||
+                (op2 >= 0xC8 && op2 <= 0xCF) || (op2 >= 0x10 && op2 <= 0x17) || (op2 >= 0x28 && op2 <= 0x2B) ||
+                (op2 >= 0x51 && op2 <= 0x5F) || (op2 >= 0x60 && op2 <= 0x7F)) {
+                continue;
+            }
+            if (op2 == 0x2E || op2 == 0x2F) return true;  // ucomis*/comis*
+            if (op2 == 0x38 && i < l && (p[i] == 0xF0 || p[i] == 0xF1)) continue;  // movbe preserves flags
+            return false;
+        }
+        return false;
+    }
+    return false;
+}
+
 }  // namespace detail
 
 inline Stats patch_image(uint8_t* base, uint32_t image_size,
@@ -2195,7 +2618,11 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
         uint16_t leaf_len = 0;
         uint8_t leaf_t0 = 0xFF;
         uint8_t leaf_fma_cnt = 0;
+        bool leaf_spill = true;
+        uint16_t dead_ymms = 0;
+        bool dead_flags = false;
     };
+    const bool dead_opt = dead_reg_opt_enabled();
     std::vector<PendingStub> pending;
 
     const auto mark_block_targets = [&](uint32_t beg_rva, uint32_t end_rva, bool require_term) -> bool {
@@ -2384,6 +2811,9 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
                 if (back.has_target || back.rva + back.span_len != rva_cur) return false;
                 if (uint32_t(back.span_len) + 4u > 255u) return false;
                 if (!emit_tail_dry(dry_tail, img_base + back.rva)) return false;
+                // Appending a tail invalidates liveness computed after the original site.
+                back.dead_ymms = 0;
+                back.dead_flags = false;
                 back.span_len = uint8_t(back.span_len + 4);
                 back.tails.push_back({tail_kind, rva_cur, bd_cur, ad_cur});
                 return true;
@@ -2424,13 +2854,14 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
                 }
                 if (ad.length >= 5) {
                     // Basic-block FMA3/AVX2-broadcast run coalescing: fuse any straight-line sequence
-                    // of >=2 FMA3 / zero-scratch AVX2 sites (bridging up to 4 native VEX AVX1 or in-place
-                    // AVX2 insns between them, zero internal jump targets) into ONE stub. When every FMA3
-                    // in the run satisfies `can_fma_zero_spill`, emit ZERO YMM spills (`leaf_t0 = 0xFF`).
+                    // of >=2 FMA3 / zero-scratch AVX2 sites (bridging up to 6 native VEX AVX1, in-place
+                    // AVX2, or pure non-RSP GPR insns between them, zero internal jump targets) into ONE
+                    // stub. Uses ZERO stack spills when every FMA3 is zero-spill OR a proven-dead YMM
+                    // is available after the run!
                     bool first_avx2_inp = false;
                     const bool first_is_fma = !avx_host.fma && ad.cat == avx2_emulation::Category::fma3 &&
                                               (ad.vex_w != 0 || !exact_fma_enabled()) &&
-                                              detail::can_fma_fast_1scratch(ad) && !(ad.mem && ad.base == 4);
+                                              detail::can_fma_fast_1scratch(ad);
                     const bool first_is_zavx2 = !avx_host.fma &&
                                                 detail::can_avx2_zero_scratch(p1, ad, avx_host, first_avx2_inp) &&
                                                 !first_avx2_inp;
@@ -2440,11 +2871,13 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
                         uint32_t used_best = used_run;
                         bool need_scratch_run = first_is_fma && !detail::can_fma_zero_spill(ad);
                         bool need_scratch_best = need_scratch_run;
+                        bool rsp_mem_run = first_is_fma && ad.mem && ad.base == 4;
+                        bool rsp_mem_best = rsp_mem_run;
                         uint32_t fma_cnt = first_is_fma ? 1u : 0u;
                         uint32_t stub_cnt = 1u;
                         std::size_t last_stub = k;
                         uint32_t bridge = 0;
-                        for (std::size_t j = k + 1; j < insns.size() && j <= k + 32; ++j) {
+                        for (std::size_t j = k + 1; j < insns.size() && j <= k + 36; ++j) {
                             const uint32_t rj = beg_rva + insns[j].pos;
                             const std::size_t lj = insns[j].ilen;
                             if ((rj + lj) - rva1 > 220u) break;
@@ -2455,15 +2888,17 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
                             bool adj_avx2_inp = false;
                             if (adj.cat == avx2_emulation::Category::fma3 &&
                                 (adj.vex_w != 0 || !exact_fma_enabled()) &&
-                                detail::can_fma_fast_1scratch(adj) && !(adj.mem && adj.base == 4)) {
+                                detail::can_fma_fast_1scratch(adj)) {
                                 used_run |= (1u << adj.reg) | (1u << adj.vvvv);
                                 if (!adj.mem) used_run |= (1u << adj.rm);
                                 if (!detail::can_fma_zero_spill(adj)) need_scratch_run = true;
+                                if (adj.mem && adj.base == 4) rsp_mem_run = true;
                                 ++fma_cnt;
                                 ++stub_cnt;
                                 last_stub = j;
                                 used_best = used_run;
                                 need_scratch_best = need_scratch_run;
+                                rsp_mem_best = rsp_mem_run;
                                 bridge = 0;
                             } else if (detail::can_avx2_zero_scratch(pj, adj, avx_host, adj_avx2_inp)) {
                                 used_run |= (1u << adj.reg) | (1u << adj.vvvv);
@@ -2473,30 +2908,38 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
                                     last_stub = j;
                                     used_best = used_run;
                                     need_scratch_best = need_scratch_run;
+                                    rsp_mem_best = rsp_mem_run;
                                     bridge = 0;
-                                } else if (bridge < 4) {
+                                } else if (bridge < 6) {
                                     ++bridge;
                                 } else {
                                     break;
                                 }
-                            } else if (bridge < 4 &&
+                            } else if (bridge < 6 &&
                                        (adj.cat == avx2_emulation::Category::none ||
                                         (adj.vmap == 2 && (adj.op == 0x18 || adj.op == 0x19) && adj.mem)) &&
                                        bmi_emulation::decode(pj, lj).op == bmi_emulation::Op::none &&
-                                       detail::scan_native_vex_leaf(pj, lj, used_run)) {
+                                       (detail::scan_native_vex_leaf(pj, lj, used_run) ||
+                                        detail::is_pure_gpr_no_xmm(pj, lj, true))) {
                                 ++bridge;
                             } else {
                                 break;
                             }
                         }
                         if (stub_cnt >= 2 && fma_cnt >= 1) {
-                            const uint8_t rt0 = need_scratch_best ? detail::pick_scratch_ymm(used_best) : 0xFFu;
+                            const uint16_t dead_after_run =
+                                (dead_opt && need_scratch_best) ? detail::find_dead_ymms_after(block, insns, last_stub + 1) : 0u;
+                            const uint8_t rt0 = need_scratch_best
+                                                    ? detail::pick_scratch_ymm_prefer(used_best, dead_after_run)
+                                                    : 0xFFu;
+                            const bool run_spill = need_scratch_best && (rt0 != 0xFFu) && (((dead_after_run >> rt0) & 1u) == 0);
                             const uint32_t span = (beg_rva + insns[last_stub].pos + insns[last_stub].ilen) - rva1;
-                            if ((!need_scratch_best || rt0 != 0xFF) && span >= 5u && span <= 240u) {
-                                const int32_t stk = need_scratch_best ? 32 : 0;
+                            if ((!need_scratch_best || rt0 != 0xFFu) && !(rsp_mem_best && run_spill) &&
+                                span >= 5u && span <= 240u) {
+                                const int32_t stk = run_spill ? 32 : 0;
                                 std::vector<uint8_t> dry;
                                 bool dry_ok = true;
-                                if (need_scratch_best) {
+                                if (run_spill) {
                                     detail::emit_lea_rsp(dry, -32);
                                     detail::emit_vmovdqu_rsp(dry, true, rt0, 0);
                                 }
@@ -2524,6 +2967,7 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
                                     ps.leaf_len = uint16_t(span);
                                     ps.leaf_t0 = rt0;
                                     ps.leaf_fma_cnt = uint8_t(std::min<uint32_t>(fma_cnt, 255u));
+                                    ps.leaf_spill = run_spill;
                                     pending.push_back(std::move(ps));
                                     k = last_stub;
                                     prev_avail = false;
@@ -2535,7 +2979,14 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
                     const SiteKind sk = ad.cat == avx2_emulation::Category::fma3 ? SiteKind::fma3
                                       : ad.cat == avx2_emulation::Category::f16c ? SiteKind::f16c
                                                                                  : SiteKind::avx2;
-                    pending.push_back({sk, rva1, ad.length, 0, {}, ad});
+                    PendingStub ps{sk, rva1, ad.length, 0, {}, ad};
+                    if (dead_opt && sk != SiteKind::f16c) {
+                        ps.dead_ymms = detail::find_dead_ymms_after(block, insns, k + 1);
+                        if (sk == SiteKind::avx2 && ad.vmap == 1 && ad.op == 0xD7) {
+                            ps.dead_flags = detail::are_flags_dead_after(block, insns, k + 1);
+                        }
+                    }
+                    pending.push_back(std::move(ps));
                     prev_avail = true; prev_in_pending = true; prev_rva = rva1; prev_len = ad.length;
                     continue;
                 }
@@ -2668,7 +3119,16 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
                 const auto bd = bmi_emulation::decode(p1, len1);
                 if (bd.op != bmi_emulation::Op::none) {
                     if (bd.length >= 5) {
-                        pending.push_back({SiteKind::bmi, rva1, bd.length, 0, bd, {}});
+                        PendingStub ps{SiteKind::bmi, rva1, bd.length, 0, bd, {}};
+                        if (dead_opt &&
+                            (bd.op == bmi_emulation::Op::rorx || bd.op == bmi_emulation::Op::shlx ||
+                             bd.op == bmi_emulation::Op::shrx || bd.op == bmi_emulation::Op::sarx ||
+                             bd.op == bmi_emulation::Op::mulx ||
+                             (bd.size == 2 && (bd.op == bmi_emulation::Op::movbe_load ||
+                                               bd.op == bmi_emulation::Op::movbe_store)))) {
+                            ps.dead_flags = detail::are_flags_dead_after(block, insns, k + 1);
+                        }
+                        pending.push_back(std::move(ps));
                         prev_avail = true; prev_in_pending = true; prev_rva = rva1; prev_len = bd.length;
                     } else if (fuse_4b && bd.length == 4) {
                         bool did_patch = false;
@@ -2819,14 +3279,14 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
 
         bool ok = false;
         if (s.kind == SiteKind::bmi) {
-            ok = detail::emit_bmi_body(body, s.bd, site_va, stub_va, bmi_host);
+            ok = detail::emit_bmi_body(body, s.bd, site_va, stub_va, bmi_host, s.dead_flags);
         } else if (s.kind == SiteKind::bmi_fused_4b) {
             ok = detail::emit_bmi_body(body, s.bd, site_va, stub_va, bmi_host) &&
                  detail::emit_second_insn(body, site_ptr + 4, s.ins2_len, site_va + 4, stub_va, bmi_host, avx_host);
         } else if (s.kind == SiteKind::fma_leaf || s.kind == SiteKind::fma_run) {
-            const bool need_scratch = (s.leaf_t0 != 0xFFu);
-            const int32_t stk = need_scratch ? 32 : 0;
-            if (need_scratch) {
+            const bool need_spill = (s.leaf_t0 != 0xFFu) && (s.kind == SiteKind::fma_leaf || s.leaf_spill);
+            const int32_t stk = need_spill ? 32 : 0;
+            if (need_spill) {
                 detail::emit_lea_rsp(body, -32);
                 detail::emit_vmovdqu_rsp(body, true, s.leaf_t0, 0);
             }
@@ -2853,7 +3313,7 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
                 lpos += lk;
             }
             if (ok && lpos == body_len) {
-                if (need_scratch) {
+                if (need_spill) {
                     detail::emit_vmovdqu_rsp(body, false, s.leaf_t0, 0);
                     detail::emit_lea_rsp(body, 32);
                 }
@@ -2862,7 +3322,7 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
                 ok = false;
             }
         } else if (s.kind == SiteKind::avx2 || s.kind == SiteKind::fma3 || s.kind == SiteKind::f16c) {
-            ok = detail::emit_avx2_fma_body(body, s.ad, site_va, stub_va, avx_host);
+            ok = detail::emit_avx2_fma_body(body, s.ad, site_va, stub_va, avx_host, s.dead_ymms, s.dead_flags);
         } else if (s.kind == SiteKind::fused_4b) {
             ok = detail::emit_avx2_fma_body(body, s.ad, site_va, stub_va, avx_host) &&
                  (s.has_target ||
@@ -2931,23 +3391,43 @@ inline Stats patch_image(uint8_t* base, uint32_t image_size,
         std::memcpy(site_ptr + 1, &rel32, 4);
         for (uint8_t k = 5; k < s.span_len; ++k) site_ptr[k] = 0x90;
 
-        if (s.kind == SiteKind::bmi || s.kind == SiteKind::bmi_fused_4b) ++st.bmi_stubs;
-        else if (s.kind == SiteKind::fma3) {
+        if (s.kind == SiteKind::bmi || s.kind == SiteKind::bmi_fused_4b) {
+            ++st.bmi_stubs;
+            if (s.kind == SiteKind::bmi && s.dead_flags) ++st.bmi_dead_flags;
+        } else if (s.kind == SiteKind::fma3) {
             ++st.fma3_stubs;
-            if (detail::can_fma_zero_spill(s.ad)) ++st.fma3_zero_spill;
+            if (detail::can_fma_zero_spill(s.ad)) {
+                ++st.fma3_zero_spill;
+            } else if (s.dead_ymms != 0 && detail::can_fma_fast_1scratch(s.ad)) {
+                uint32_t u = (1u << s.ad.reg) | (1u << s.ad.vvvv);
+                if (!s.ad.mem) u |= (1u << s.ad.rm);
+                if ((uint32_t(s.dead_ymms) & ~u) != 0) {
+                    ++st.fma3_zero_spill;
+                    ++st.fma3_dead_reg;
+                }
+            }
         } else if (s.kind == SiteKind::fma_leaf || s.kind == SiteKind::fma_run) {
             st.fma3_stubs += s.leaf_fma_cnt;
             ++st.fma3_leaf_funcs;
-            if (s.leaf_t0 == 0xFFu) {
+            const bool run_zsp = (s.leaf_t0 == 0xFFu) || (s.kind == SiteKind::fma_run && !s.leaf_spill);
+            if (run_zsp) {
                 ++st.fma3_runs_zero_spill;
                 st.fma3_zero_spill += s.leaf_fma_cnt;
+                if (s.leaf_t0 != 0xFFu) st.fma3_dead_reg += s.leaf_fma_cnt;
             }
         }
         else if (s.kind == SiteKind::f16c) ++st.f16c_stubs;
         else if (s.kind == SiteKind::lzcnt_xor || s.kind == SiteKind::cnt_fused_4b) ++st.cnt_fused_4b;
         else if (s.kind == SiteKind::fused_4b || s.kind == SiteKind::jcc_prefix) { ++st.avx2_stubs; ++st.avx2_fused_4b; }
         else if (s.kind == SiteKind::native_prefix) {}
-        else ++st.avx2_stubs;
+        else {
+            ++st.avx2_stubs;
+            if (s.dead_ymms != 0) {
+                uint32_t u = (1u << s.ad.reg) | (1u << s.ad.vvvv);
+                if (!s.ad.mem) u |= (1u << s.ad.rm);
+                if ((uint32_t(s.dead_ymms) & ~u) != 0) ++st.avx2_dead_reg;
+            }
+        }
         for (const auto& t : s.tails) {
             if (t.kind == 1) { ++st.avx2_stubs; ++st.avx2_fused_4b; }
             else if (t.kind == 2) ++st.cnt_fused_4b;
