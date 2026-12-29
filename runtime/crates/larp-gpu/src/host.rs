@@ -266,6 +266,14 @@ pub(crate) struct Host {
     /// With `LARP_D3D12_DEBUG` set: the debug layer's messages.
     messages: Option<ID3D12InfoQueue>,
     presenter: Mutex<Option<Presenter>>,
+    /// Dedicated high-priority DIRECT queue for swap-chain presentation and FG
+    /// frame pacing (`LARP_DEDICATED_PRESENT_QUEUE=0` disables). Kept decoupled
+    /// from `queues[GRAPHICS]` so MVFG/FSR paced frames flip evenly while the
+    /// next title frame renders on `GRAPHICS`.
+    present_queue: Option<ID3D12CommandQueue>,
+    present_fence: ID3D12Fence,
+    present_sent: std::sync::atomic::AtomicU64,
+    swapchain_on_present_queue: std::sync::atomic::AtomicBool,
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
@@ -2002,6 +2010,34 @@ fn create() -> windows::core::Result<Host> {
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let present_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let one_queue = std::env::var("LARP_ONE_QUEUE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        let present_queue_enabled = !one_queue
+            && !std::env::var("LARP_DEDICATED_PRESENT_QUEUE")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        let present_queue = if present_queue_enabled {
+            let mut high = D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                ..Default::default()
+            };
+            let made = device.CreateCommandQueue(&high).ok().or_else(|| {
+                high.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0;
+                device.CreateCommandQueue(&high).ok()
+            });
+            if made.is_some() {
+                tracing::info!(
+                    priority_high = high.Priority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                    "host device: dedicated D3D12 present queue ready (LARP_DEDICATED_PRESENT_QUEUE=0 disables)"
+                );
+            }
+            made
+        } else {
+            None
+        };
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
@@ -2045,6 +2081,10 @@ fn create() -> windows::core::Result<Host> {
             dsv_size,
             messages,
             presenter: Mutex::new(None),
+            present_queue,
+            present_fence,
+            present_sent: std::sync::atomic::AtomicU64::new(0),
+            swapchain_on_present_queue: std::sync::atomic::AtomicBool::new(false),
             adapter,
         })
     }
@@ -11217,6 +11257,91 @@ impl Host {
         Ok(())
     }
 
+    /// True when the swap chain is bound to the dedicated high-priority present
+    /// queue (decoupled from the title's `GRAPHICS` render queue).
+    pub(crate) fn has_present_queue(&self) -> bool {
+        self.swapchain_on_present_queue.load(Ordering::Acquire)
+    }
+
+    /// Executes a frame-generation presentation list on the dedicated present
+    /// queue (or `GRAPHICS` fallback), optionally ordering it behind a GPU
+    /// generation fence before signaling `signal_fence`.
+    pub(crate) fn run_present(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        wait_fence: Option<(&ID3D12Fence, u64)>,
+        signal_fence: &ID3D12Fence,
+        signal_value: u64,
+    ) -> windows::core::Result<()> {
+        let on_present = self.has_present_queue();
+        let queue = if on_present {
+            self.present_queue.as_ref().expect("present_queue checked")
+        } else {
+            &self.queues[crate::queues::GRAPHICS]
+        };
+        // SAFETY: closed list, live queue and caller's fences.
+        unsafe {
+            if on_present
+                && let Some((wf, wv)) = wait_fence
+                && wv != 0
+            {
+                queue.Wait(wf, wv)?;
+            }
+            crate::residency::execute(queue, &[Some(list.cast()?)]);
+            queue.Signal(signal_fence, signal_value)?;
+        }
+        if !on_present {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
+        Ok(())
+    }
+
+    /// Orders `GRAPHICS` behind a fence signalled on the dedicated present queue
+    /// (used only when reusing a frame-generation picture slot still in flight).
+    pub(crate) fn graphics_wait_fence(&self, fence: &ID3D12Fence, value: u64) {
+        if !self.has_present_queue() || value == 0 {
+            return;
+        }
+        // SAFETY: live graphics queue and caller's fence.
+        let _ = unsafe { self.queues[crate::queues::GRAPHICS].Wait(fence, value) };
+    }
+
+    /// Orders the dedicated present queue behind the latest `GRAPHICS` fence
+    /// before a plain (non-FG) swap-chain `Present`.
+    fn wait_present_on_graphics(&self) {
+        if !self.has_present_queue() {
+            return;
+        }
+        let Some(pq) = self.present_queue.as_ref() else {
+            return;
+        };
+        let gfx_sig = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
+        if gfx_sig != 0 {
+            // SAFETY: live present queue and graphics fence.
+            let _ = unsafe { pq.Wait(&self.fences[crate::queues::GRAPHICS], gfx_sig) };
+        }
+    }
+
+    /// Drains all in-flight work on the dedicated present queue before `ResizeBuffers`.
+    fn wait_present_queue_idle(&self) {
+        if !self.has_present_queue() {
+            return;
+        }
+        let Some(pq) = self.present_queue.as_ref() else {
+            return;
+        };
+        let val = self.present_sent.fetch_add(1, Ordering::AcqRel) + 1;
+        // SAFETY: live present queue and fence.
+        if unsafe { pq.Signal(&self.present_fence, val) }.is_err() {
+            return;
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // SAFETY: live fence query.
+        while unsafe { self.present_fence.GetCompletedValue() } < val && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. The caller keeps the list and does not reset it before the
@@ -15415,7 +15540,9 @@ fn fg_no_tearing() -> bool {
     match fg_no_tearing_mode() {
         FgNoTearing::Off => false,
         FgNoTearing::Always => true,
-        FgNoTearing::AutoXeSS => crate::xess::loaded(),
+        FgNoTearing::AutoXeSS => {
+            crate::xess::loaded() || host().is_some_and(Host::has_present_queue)
+        }
     }
 }
 
@@ -16121,6 +16248,7 @@ impl Host {
             // releases the old back buffers (`self.presenter` is locked).
             invalidate_target_views();
             crate::dlssfg::before_resize();
+            self.wait_present_queue_idle();
             crate::framewarp::before_resize();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -16327,6 +16455,7 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 #[cfg(windows)]
                 leave_dxgi_fullscreen(&p.swap_chain);
+                self.wait_present_on_graphics();
                 let (sync_interval, flags) = present_params();
                 if !xefg && !read_now && crate::submitahead::dedicated_present_on() {
                     dispatch_dedicated_present(p.swap_chain.clone(), sync_interval, flags, flown, air);
@@ -16547,13 +16676,22 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
+            let use_present_queue =
+                !crate::xefg::on() && !crate::streamline::active() && self.present_queue.is_some();
             let swap_chain = if let Some(intel) =
                 crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
             {
+                self.swapchain_on_present_queue.store(false, Ordering::Release);
                 intel
             } else {
+                let sc_queue = if use_present_queue {
+                    self.present_queue.as_ref().expect("checked")
+                } else {
+                    &self.queues[crate::queues::GRAPHICS]
+                };
+                self.swapchain_on_present_queue.store(use_present_queue, Ordering::Release);
                 factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                    .CreateSwapChainForHwnd(sc_queue, hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
@@ -16600,6 +16738,7 @@ impl Host {
                 tearing = TEARING.load(Ordering::Relaxed),
                 vsync = vsync_requested(),
                 sync_interval = present_params().0,
+                present_queue = self.has_present_queue(),
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");

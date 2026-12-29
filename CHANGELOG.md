@@ -1,8 +1,15 @@
-# SandyPascal 1.1.2 Beta (Hotfix 4) — Restored `NO_HAZARD` Sparse Tile Performance (`tile_sig_us` / `tiles` Fix) & Immediate Startup `shadow_rendering` Apply
+# SandyPascal 1.1.2 Beta (Hotfix 5) — Dedicated High-Priority D3D12 Present Queue & True GPU-Anchored MVFG / FSR Frame Generation Pacing
 
 Windows x64 portable update (`SandyPascal-v1.1.2-win64.zip`). Free and open-source (**GPL-3.0-or-later**, see [LICENSE](LICENSE) & [ATTRIBUTION.md](ATTRIBUTION.md)). No game files or copyrighted assets included. Keeps **100% compatibility** with existing shader and DirectStorage caches (`0 bytes` changed in `larp-shader`).
 
-## What's new in v1.1.2 Hotfix 4
+## What's new in v1.1.2 Hotfix 5
+
+- **Fixed MVFG / FSR Frame Generation Bunching on GPU-Bound Cards (`host.rs`, `dlssfg.rs`):**
+  - **Root cause fixed:** Previously, both the title's 50+ ms 3D frame render and `dlssfg`'s generated frame flips (`Gen(0)`, `Gen(1)`, `Kept`) shared the exact same D3D12 `GRAPHICS` queue and fired on a CPU submit timer before the frame even finished on GPU — causing all 2–4 `Present(0, ALLOW_TEARING)` flips to queue behind the 50 ms render and burst out within ~0.4 ms so a 60 Hz monitor only scanned out 1 frame while the FPS counter reported 3× (`tardy = 51–117/5s`).
+  - **Dedicated High-Priority `PRESENT_QUEUE`:** Created a separate `D3D12_COMMAND_LIST_TYPE_DIRECT` queue with `D3D12_COMMAND_QUEUE_PRIORITY_HIGH` (`LARP_DEDICATED_PRESENT_QUEUE=0` disables; automatically bypassed for Streamline DLSS-G, Intel XeSS FG, and `LARP_ONE_QUEUE=1` legacy/Arc profiles) and bound the DXGI swap chain to it with tear-free `Present(0, 0)` when FG is active.
+  - **GPU-Fence-Anchored Pacer + 3-Slot `Pictures` Ring:** `dlssfg::pacer()` now sleeps with zero CPU overhead on `ID3D12Fence::SetEventOnCompletion` until the frame's MVFG/FSR generation actually finishes on `GRAPHICS`, measures true GPU-to-GPU frame cadence, and paces `Gen(0)`, `Gen(1)`, …, `Kept` evenly on `PRESENT_QUEUE` out of a 3-slot `COMMON`-state `Pictures` ring while `GRAPHICS` renders the next title frame in parallel.
+
+## Included from v1.1.2 Hotfix 4
 
 - **Fixed `v1.1.2` FPS Drop & `10–11 ms` Sparse Tile Stutters (`sparse.rs`):**
   - Fixed a `v1.1.2` regression where coalescing `NULL` tile unmaps with physical heap `MAP`s in one `ops` list forced `no_hazard = false` and `has_unmaps = true` on **every** streaming map in the same frame — stripping `D3D12_TILE_MAPPING_FLAG_NO_HAZARD` on NVIDIA/AMD GPUs and causing `700–893 ms` per-window `tile_sig_us` stalls and `10–11 ms/frame` `tiles` spikes.

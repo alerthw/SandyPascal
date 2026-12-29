@@ -1,7 +1,7 @@
 <div align="center">
 <img src="launcher/assets/sunset-mark.png" width="84" alt="SandyPascal">
 
-# SandyPascal Studio · v1.1.2 Beta (Hotfix 4)
+# SandyPascal Studio · v1.1.2 Beta (Hotfix 5)
 
 [English](README.md) &nbsp; · &nbsp; **[Скачать ZIP (v1.1.2)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.2/SandyPascal-v1.1.2-win64.zip)** &nbsp; · &nbsp; [Описание релиза](https://github.com/alerthw/SandyPascal/releases/tag/v1.1.2) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
 </div>
@@ -15,7 +15,12 @@
 
 Распакуйте полный ZIP в новую папку (или воспользуйтесь автообновлением в лаунчере). Храните `SandyPascal.exe`, `runtime/` и `sp-probe.exe` вместе. Существующие кэши шейдеров, `meshemu` и DirectStorage подхватываются автоматически с **0% перекомпиляции** (`0 байт` изменений в `larp-shader`).
 
-### Что нового в v1.1.2 (Hotfix 4)
+### Что нового в v1.1.2 (Hotfix 5)
+
+- **Выделенная высокоприоритетная D3D12-очередь показа (`PRESENT_QUEUE`) и честный GPU-пейсер для MVFG / FSR FG (`host.rs`, `dlssfg.rs`):**
+  - Исправлен баг одной очереди, из-за которого на загруженных на 95% видеокартах все сгенерированные кадры MVFG 3×/4× копились за 50-мс рендером и вылетали пачкой за ~0.4 мс (счётчик показывал 50+ FPS, а монитор успевал показать только 1 кадр из 3, при `tardy = 51–117`).
+  - SwapChain и показ кадров FG перенесены на отдельную `D3D12_COMMAND_QUEUE_PRIORITY_HIGH` `DIRECT`-очередь (`LARP_DEDICATED_PRESENT_QUEUE=0` отключает; для Streamline DLSS-G, Intel XeSS FG и `LARP_ONE_QUEUE=1` не затрагивается) с `Present(0, 0)` без разрывов.
+  - Добавлен 3-слотовый кольцевой буфер текстур (`COMMON`) и GPU-фенс-пейсер (`SetEventOnCompletion`), который равномерно выводит `Gen(0) → Gen(1) → Kept` на экран, пока основная очередь `GRAPHICS` параллельно рисует следующий кадр игры.
 
 - **Возврат `NO_HAZARD` на sparse-тайлах (фикс просадки FPS и `tiles = 10–11 мс` в `v1.1.2`) и немедленное применение `shadow_rendering` при старте (`sparse.rs`, `settings.rs`):**
   - **Убиты `tile_sig_us = 700–893 мс` и спайки `tiles = 10–11 мс/кадр`:** при включённом `LARP_SPARSE_NO_HAZARD=1` (NVIDIA/AMD) операции `unmaps` и `maps` снова разделены, чтобы **100% стриминговых `MAP`-батчей сохраняли `D3D12_TILE_MAPPING_FLAG_NO_HAZARD`** без синхронного барьера GPU (на Arc/Legacy с `NO_HAZARD=0` склейка сохранена).
