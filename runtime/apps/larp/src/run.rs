@@ -350,20 +350,15 @@ pub fn run(
                 "surgical recomp active (LARP_RECOMP=0 disables)"
             );
         }
-        // Frame-path title patches (`tupdate_prefetch` + `anim_lpt_prio`): full BLAKE3
-        // body verification before writing, opt-out via `LARP_RECOMP_TUPDATE_OPT=0` /
-        // `LARP_ANIM_LPT_PRIO=0` or `LARP_RECOMP=0`.
+        // Opt-in frame-path title patches (`tupdate_prefetch`, `anim_lpt_prio`,
+        // `stream_bit_test_or`): default OFF (`=1` opts in) matching upstream so
+        // pre-render bucket / anim priority patches never risk model flickering.
         if cfg.any() {
             use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
             use windows_sys::Win32::System::Memory::{
                 PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, VirtualProtect,
             };
             use windows_sys::Win32::System::Threading::GetCurrentProcess;
-            let env_default_on = |name: &str| {
-                !std::env::var(name)
-                    .ok()
-                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-            };
             let env_opt_in = |name: &str| {
                 std::env::var(name)
                     .ok()
@@ -374,8 +369,8 @@ pub fn run(
                 larp_recomp::tupdate::install_with(
                     image.base(),
                     image.info().size_of_image as usize,
-                    env_default_on("LARP_RECOMP_TUPDATE_OPT"),
-                    env_default_on("LARP_ANIM_LPT_PRIO"),
+                    env_opt_in("LARP_RECOMP_TUPDATE_OPT"),
+                    env_opt_in("LARP_ANIM_LPT_PRIO"),
                     env_opt_in("LARP_STREAM_BIT_TEST_OR"),
                     |at, old, new| -> Result<(), String> {
                         if old.len() != new.len() {

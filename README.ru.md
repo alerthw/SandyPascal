@@ -1,7 +1,7 @@
 <div align="center">
 <img src="launcher/assets/sunset-mark.png" width="84" alt="SandyPascal">
 
-# SandyPascal Studio · v1.1.2 Beta (Hotfix 2)
+# SandyPascal Studio · v1.1.2 Beta (Hotfix 3)
 
 [English](README.md) &nbsp; · &nbsp; **[Скачать ZIP (v1.1.2)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.2/SandyPascal-v1.1.2-win64.zip)** &nbsp; · &nbsp; [Описание релиза](https://github.com/alerthw/SandyPascal/releases/tag/v1.1.2) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
 </div>
@@ -15,13 +15,12 @@
 
 Распакуйте полный ZIP в новую папку (или воспользуйтесь автообновлением в лаунчере). Храните `SandyPascal.exe`, `runtime/` и `sp-probe.exe` вместе. Существующие кэши шейдеров, `meshemu` и DirectStorage подхватываются автоматически с **0% перекомпиляции** (`0 байт` изменений в `larp-shader`).
 
-### Что нового в v1.1.2 (Hotfix 2)
+### Что нового в v1.1.2 (Hotfix 3)
 
-- **Глубокий буст FPS, снижение нагрузки CPU и анти-фриз (`host.rs`, `draw.rs`, `portable.rs`, `menu.rs`, `cardzones.rs`, `larp-recomp`):**
-  - Поднят лимит `LARP_PRELUDE_UPLOADS` по умолчанию до **`medium` (`2 МиБ`)** с быстрым `last_dst` трекингом барьеров — убирает покадровые сбросы на `copy_queue` и подвисания `copy_queue.Signal()` (`tile_sig_us`).
-  - Удвоен кэш транзиентных дескрипторных таблиц `TransientTableCache` (`256` сетов / `512` записей) с настроенным порогом (`64` пробы / `10%`) и быстрой AVX1-отсечкой для снижения `thin_draw_ms`.
-  - Для видеокарт Pascal без аппаратного DXR включён проверенный безопасный пропуск мёртвых RT compute-пасов (`dead_rt_skip`, переключается на лету в F10), исправлена пропавшая `tessellation` и теневые ключи в пресетах F10, добавлен ограниченный 2-оконный GPU-профилировщик (`LARP_GPU_PASS_PROFILE=1`).
-  - Подключены проверенные по BLAKE3 патчи кадра `tupdate_prefetch` и `anim_lpt_prio` + нативные **AVX1 / SSE2** SIMD-ядра в `larp-recomp` (`core_rt.rs`, `alloc.rs`), а релизная сборка переведена на многопоточный **ThinLTO** (`codegen-units = 16`, ускорение сборки в 5–8 раз).
+- **Исправление регрессов HF2 и сохранение всех реальных побед (`portable.rs`, `host.rs`, `draw.rs`, `run.rs`, `larp-recomp`):**
+  - **Чёрный экран на Pascal исправлен:** автоматический пропуск RT-пасов (`LARP_SKIP_UNBUILT_RT`, `LARP_SKIP_RT_SHADOW_PREP`, `LARP_SKIP_DEAD_RT`) навсегда возвращён в `0` по умолчанию.
+  - **Дикие статтеры при быстрой езде исправлены:** лимит `LARP_PRELUDE_UPLOADS` возвращён в `small` (`256 КиБ`) с сохранением быстрого `last_dst_raw` трекинга барьеров — крупные стриминговые заливки снова идут через асинхронную очередь копирования без `66–75 мс` провалов `prep_ms`.
+  - **Мерцание моделей и лишние пересборки таблиц исправлены:** патчи `LARP_RECOMP_TUPDATE_OPT` и `LARP_ANIM_LPT_PRIO` возвращены в опциональный режим (`0` по умолчанию), `TransientTableCache` возвращён к `128` сетам (`32` пробы / `20%`), при этом сохранены быстрая AVX1-отсечка, нативные **AVX1 / SSE2** SIMD-ядра в `larp-recomp` (`core_rt.rs`, `alloc.rs`), 2-оконный GPU-профилировщик (`LARP_GPU_PASS_PROFILE=1`) и быстрая сборка **ThinLTO** (`codegen-units = 16`).
 
 - **Фикс управления, подсказок HUD и самолёта по Numpad (`mnk.rs`, `stock-controls.txt`, `launcher`):**
   - Исправлен баг, из-за которого в машине вместо клавиши ПК отображалась круглая иконка Xbox `(X)` и не работали действия `X` (выбросить / убрать / смена оружия), когда `Handbrake = Space` забирал единственную клавишу `Space` у `X` (`X = Space, X` возвращает `[X]` в машине, `Space` остаётся ручником; `VehicleRadio = Q` больше не мешает огню из авто).

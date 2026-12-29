@@ -7261,18 +7261,18 @@ enum PreludeUploads {
 impl PreludeUploads {
     fn parse(raw: Option<&str>) -> Self {
         let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Self::Medium;
+            return Self::Small;
         };
         let lower = s.to_ascii_lowercase();
         match lower.as_str() {
             "0" | "off" | "false" | "no" => Self::Off,
-            "1" | "on" | "true" | "medium" | "med" => Self::Medium,
-            "small" => Self::Small,
+            "1" | "on" | "true" | "small" => Self::Small,
+            "medium" | "med" => Self::Medium,
             "all" => Self::All,
             other => match other.parse::<u64>() {
                 Ok(0) => Self::Off,
                 Ok(kb) => Self::CustomKb(kb.min(32 * 1024)),
-                Err(_) => Self::Medium,
+                Err(_) => Self::Small,
             },
         }
     }
@@ -18784,10 +18784,10 @@ mod prelude_sends_tests {
     #[test]
     fn prelude_uploads_mode_parses_all_values() {
         use super::PreludeUploads;
-        assert_eq!(PreludeUploads::parse(None), PreludeUploads::Medium);
-        assert_eq!(PreludeUploads::parse(Some("")), PreludeUploads::Medium);
+        assert_eq!(PreludeUploads::parse(None), PreludeUploads::Small);
+        assert_eq!(PreludeUploads::parse(Some("")), PreludeUploads::Small);
         assert_eq!(PreludeUploads::parse(Some("all")), PreludeUploads::All);
-        assert_eq!(PreludeUploads::parse(Some("1")), PreludeUploads::Medium);
+        assert_eq!(PreludeUploads::parse(Some("1")), PreludeUploads::Small);
         assert_eq!(PreludeUploads::parse(Some("medium")), PreludeUploads::Medium);
         assert_eq!(PreludeUploads::parse(Some("small")), PreludeUploads::Small);
         assert_eq!(PreludeUploads::parse(Some("1024")), PreludeUploads::CustomKb(1024));
