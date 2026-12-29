@@ -22,10 +22,12 @@ SandyPascal pairs a graphical launcher with an adapted VODKA runtime. It can tra
 
 Extract the full portable ZIP into a fresh folder (or use the launcher's built-in auto-updater). Keep the launcher, runtime, and shader pack together. Existing shader, `meshemu`, and DirectStorage caches are reused automatically with **0% rebuild**.
 
-**What's new in v1.1.1 (Hotfix 1):**
-- **Batched MVFG GPU barriers & smooth pacing (`mvfg.rs`, `host.rs`):** Batched 6 separate history-copy `ResourceBarrier` calls into 2, removed the trailing global UAV barrier after `RESOLVE`, and set `LARP_FG_NO_TEARING=auto` (tear-free for `MVFG + XeSS`, smooth `0.54%` tardy pacing for `MVFG + FSR`).
-- **Stutter-free driving on 16 GB RAM (`draw.rs`, `cardmem.rs`):** Compact per-thread `TransientTableCache` (`~6.4 GB` RAM) + emergency-only mip retrim (`< 256 MiB` every `900` frames).
-- **Audio, shadows & trees (`audio.rs`, `dsp.rs`, `placement.rs`, `portable.rs`, `menu.rs`):** Pre-warmed DSP FFT plans (`0` DSP late), 4-block XMA rescue + audio-core XMA split, fixed missing character body shadows (`meshemu/skip-shadows.txt` always kept `.off`), and fixed floating tree trunks (`small_cull_threshold <= 4`, `lod_scale >= 0.25`).
+**What's new in v1.1.1 (Hotfix 3):**
+- **Surgical Rust Recompilation (`crates/larp-recomp`, adapted from `recompdev/tequila` & `larp-more-better`, GPL-3.0-or-later):** Replaces 55+ hot pure-CPU GTA VI functions (`sync`, `lookup`, `alloc`, `lod`, `spatial`, `core_rt`, `jobs`, `stream_gc`) with native compiled Rust (`LARP_RECOMP=1` active by default, `LARP_RECOMP=0` disables), with native Sandy Bridge **AVX1** (`spatial_radius_cull_avx1`) and **SSE4.2** (`lookup.rs`) fast paths plus runtime AVX2/AVX-512 dispatch.
+- **Deep CPU & AOT Overhaul (`isa_jit_patch.h`, `sandy_bridge.cpp`, `hybrid16.rs`, `draw.rs`):** Exact intra-block Dead-YMM register & Dead-EFLAGS elimination in the Sandy Bridge/Ivy Bridge AOT compiler, expanded `fma_run` coalescing, unthrottled Thin GPU workers (`SP_H19=audio`), native AVX1 `records_eq_nonzero`, 256-batched cache-line-padded telemetry, `LARP_OPT_VIEW_MIRROR=1`, and whole-program Fat LTO (`-C target-cpu=sandybridge -C target-feature=-pclmulqdq`).
+- **48 MiB/Frame Mip Upload Pacing (`mips.rs`, ported from `recompdev/tequila`):** Union-Find whole-texture/handle per-frame upload pacing (`LARP_MIPS_FRAME_BUDGET_MB=48`) eliminates fast-driving texture-stream GPU stalls while keeping first-ever and loaded textures immediate.
+- **Zero-Stutter Audio & RTSS-Proof Launcher (`placement.rs`, `audio.rs`, `main.rs`):** Hybrid dedicated-core (`0xc000`) + unpinned `XMA` workers (`DSP late = 0`), 6-block (`16 ms` PCM) Pass-1 rescue with preemptible 3 ms Pass-2 decode-ahead, and software-composited WebView2 (`--disable-gpu`) in the launcher so MSI Afterburner / RTSS (`RTSSHooks64.dll`) can never crash the launcher window into a blank screen while freeing ~80–120 MiB VRAM for the game.
+- **Included from v1.1.1 / HF1:** Batched MVFG GPU barriers (`6 → 2`), `LARP_FG_NO_TEARING=auto`, compact 16 GB RAM budget (`~6.4 GB`), intact character shadows (`meshemu/skip-shadows.txt` always `.off`) and tree trunks (Issue #16).
 
 ## Play in three steps
 
@@ -84,4 +86,4 @@ The launcher is built in package. Never distribute package/fixture or test libra
 
 ### Credits
 
-Based on [VODKA](https://github.com/skuza-oss/vodka), local revision 17701b7. See the [runtime license](runtime/LICENSE) and third-party notices in the source. Telemetry adapts [GTA6RPC](https://github.com/ras-rap/gta6-rpc/tree/c05fa8dafc623c23e5941590df5e08aa734f0a1d) and uses ViceHook. See [data credits](telemetry/NOTICE.md), [GTA6RPC license](telemetry/LICENSE) and [ViceHook license](telemetry/LICENSE-ViceHook). Names and artwork belong to their respective owners.
+Based on [VODKA](https://github.com/skuza-oss/vodka), local revision 17701b7, with surgical recompilation (`crates/larp-recomp`) and per-frame mip upload pacing adapted from [recompdev/tequila](https://github.com/recompdev/tequila) and `larp-more-better` (GPL-3.0-or-later). See the [runtime license](runtime/LICENSE) and third-party notices in the source. Telemetry adapts [GTA6RPC](https://github.com/ras-rap/gta6-rpc/tree/c05fa8dafc623c23e5941590df5e08aa734f0a1d) and uses ViceHook. See [data credits](telemetry/NOTICE.md), [GTA6RPC license](telemetry/LICENSE) and [ViceHook license](telemetry/LICENSE-ViceHook). Names and artwork belong to their respective owners.

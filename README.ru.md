@@ -13,10 +13,12 @@
 
 Распакуйте полный ZIP в новую папку (или воспользуйтесь автообновлением в лаунчере). Лаунчер, runtime и шейдеры должны быть одной версии. Существующий кэш шейдеров, `meshemu` и DirectStorage подхватывается автоматически с **0% перекомпиляции**.
 
-**Что нового в 1.1.1 (Хотфикс 1):**
-- **Батчинг GPU-барьеров MVFG и ровный pacing (`mvfg.rs`, `host.rs`):** 6 раздельных `ResourceBarrier` при копировании истории слиты в 2 батча, убран лишний глобальный UAV-барьер после `RESOLVE`, а `LARP_FG_NO_TEARING=auto` держит безразрывный `MVFG + XeSS` и плавный `MVFG + FSR` (`tardy = 0.54%`).
-- **Езда без статтеров на 16 ГБ ОЗУ (`draw.rs`, `cardmem.rs`):** Компактный `TransientTableCache` (`~6.4 ГБ` RAM) + аварийный сброс мипов только при `< 256 МиБ` раз в `900` кадров.
-- **Звук, тени персонажей и деревья (`audio.rs`, `dsp.rs`, `placement.rs`, `portable.rs`, `menu.rs`):** Прогрев FFT-плана (`0` DSP late), 4-блочный XMA rescue + аудио-ядро для XMA, починена пропадающая тень тела персонажа (`meshemu/skip-shadows.txt` всегда выключен), убран `temporal`, и починены висящие стволы деревьев (`small_cull_threshold <= 4`, `lod_scale >= 0.25`).
+**Что нового в 1.1.1 (Хотфикс 3):**
+- **Хирургическая рекомпиляция в Rust (`crates/larp-recomp`, адаптировано из `recompdev/tequila` и `larp-more-better`, GPL-3.0-or-later):** заменяет 55+ самых горячих чисто-CPU функций GTA VI (`sync`, `lookup`, `alloc`, `lod`, `spatial`, `core_rt`, `jobs`, `stream_gc`) на нативный скомпилированный Rust (`LARP_RECOMP=1` включено по умолчанию, `LARP_RECOMP=0` отключает) с нативными ветками **AVX1** (`spatial_radius_cull_avx1`) и **SSE4.2** (`lookup.rs`) для Sandy Bridge плюс runtime-диспетчем AVX2/AVX-512.
+- **Глубокая оптимизация CPU и AOT-компилятора (`isa_jit_patch.h`, `sandy_bridge.cpp`, `hybrid16.rs`, `draw.rs`):** точный внутриблочный анализ мёртвых регистров `YMM` (`SANDY_DEAD_REG_OPT=1`) и `EFLAGS`, расширенное слияние `fma_run`, разблокировка Thin-воркеров (`SP_H19=audio`), нативный AVX1 `records_eq_nonzero`, батчинг телеметрии (256), `LARP_OPT_VIEW_MIRROR=1` и полная межмодульная оптимизация Fat LTO (`-C target-cpu=sandybridge -C target-feature=-pclmulqdq`).
+- **Покадровый лимит заливки мипов `48 МиБ/кадр` (`mips.rs`, порт из `recompdev/tequila`):** Union-Find группировка целых текстур (`LARP_MIPS_FRAME_BUDGET_MB=48`) убирает фризы от залповой загрузки текстур при быстрой езде, при этом первые/loaded текстуры идут сразу.
+- **Звук без заиканий и лаунчер, устойчивый к RTSS (`placement.rs`, `audio.rs`, `main.rs`):** гибридная раскладка XMA (половина на выделенном ядре `0xc000`, половина unpinned на все ядра, `DSP late = 0`), 6-блочный (`16 мс` PCM) Pass-1 rescue с прерываемым 3 мс Pass-2, а WebView2 лаунчера переведён на софтверный композитор (`--disable-gpu`) — MSI Afterburner / RTSS (`RTSSHooks64.dll`) больше не роняют лаунчер в чёрный/белый экран и экономится ~80–120 МиБ VRAM.
+- **Также в 1.1.1 / HF1:** батчинг GPU-барьеров MVFG (`6 → 2`), `LARP_FG_NO_TEARING=auto`, компактный бюджет 16 ГБ RAM (`~6.4 ГБ`), целые тени персонажей (`meshemu/skip-shadows.txt` всегда `.off`) и стволы деревьев (Issue #16).
 
 ## Первый запуск
 
@@ -59,4 +61,4 @@
 
 ## Авторы и лицензии
 
-Основа runtime — [VODKA](https://github.com/skuza-oss/vodka), локальная ревизия 17701b7. См. [лицензию runtime](runtime/LICENSE) и уведомления в исходниках. Телеметрия адаптирована из [GTA6RPC](https://github.com/ras-rap/gta6-rpc/tree/c05fa8dafc623c23e5941590df5e08aa734f0a1d). См. [авторство и источники данных](telemetry/NOTICE.md), [лицензию GTA6RPC](telemetry/LICENSE) и [ViceHook](telemetry/LICENSE-ViceHook). Названия и изображения принадлежат соответствующим правообладателям.
+Основа runtime — [VODKA](https://github.com/skuza-oss/vodka), локальная ревизия 17701b7; хирургическая рекомпиляция (`crates/larp-recomp`) и покадровый пейсинг заливки мипов адаптированы из [recompdev/tequila](https://github.com/recompdev/tequila) и `larp-more-better` (GPL-3.0-or-later). См. [лицензию runtime](runtime/LICENSE) и уведомления в исходниках. Телеметрия адаптирована из [GTA6RPC](https://github.com/ras-rap/gta6-rpc/tree/c05fa8dafc623c23e5941590df5e08aa734f0a1d). См. [авторство и источники данных](telemetry/NOTICE.md), [лицензию GTA6RPC](telemetry/LICENSE) и [ViceHook](telemetry/LICENSE-ViceHook). Названия и изображения принадлежат соответствующим правообладателям.
