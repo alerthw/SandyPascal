@@ -315,7 +315,7 @@
       stopPreparePoll();
     }
   }
-  const prepBtn = el('btn-prepare-shaders');
+  const prepBtn = document.getElementById('btn-prepare-shaders');
   if (prepBtn) {
     prepBtn.onclick = async () => {
       const mode = el('prepare-mode')?.value || 'balanced';
@@ -336,7 +336,7 @@
       }
     };
   }
-  const cancelPrepBtn = el('cancel-prepare');
+  const cancelPrepBtn = document.getElementById('cancel-prepare');
   if (cancelPrepBtn) {
     cancelPrepBtn.onclick = async () => {
       cancelPrepBtn.disabled = true;
