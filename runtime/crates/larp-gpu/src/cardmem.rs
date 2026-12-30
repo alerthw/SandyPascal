@@ -179,11 +179,12 @@ pub(crate) fn dedicated_bytes() -> u64 {
     crate::host::host().map_or(0, |h| h.adapter_memory())
 }
 
-/// Caps optimistic Windows DXGI budgets at 85% of physical dedicated VRAM on tight
-/// `< 10 GiB` cards (ported from recompdev/tequila `882d21a1` / Prosecco v6.5),
-/// leaving headroom for driver/WDDM/swapchain allocations outside DXGI pools.
+/// Caps optimistic Windows DXGI budgets at 85% of physical dedicated VRAM on
+/// 6 GB / 4 GB (`< 7 GiB`) cards (ported from recompdev/tequila `882d21a1` /
+/// Prosecco v6.5 `stream6`). 8 GB cards keep their full DXGI budget (~7.1 GiB)
+/// so active `Copies` stay in fast VRAM instead of spilling over PCIe.
 fn adaptive_tight_budget(system: u64, dedicated: u64, guard_on: bool) -> u64 {
-    if guard_on && dedicated != 0 && dedicated < (10 << 30) {
+    if guard_on && dedicated != 0 && dedicated < (7 << 30) {
         system.min(dedicated.saturating_mul(85) / 100)
     } else {
         system
@@ -625,21 +626,19 @@ fn copies_cap_override_mb() -> Option<u64> {
     })
 }
 
-/// Proactive VRAM cap for `Pool::Copies` on cards under [`SHARE_UNDER`] so
-/// shadow copies cannot bloat to 1+ GiB and push `AliasPool` bursts into
-/// `level = 2` / `no_room > 0` (stutters and render-target allocation failures).
+/// Proactive VRAM cap for `Pool::Copies` on 6 GB class cards (`<= 6.5 GiB`
+/// budget) so shadow copies cannot push tight 6 GB cards into OOM. 8 GB+ cards
+/// have no artificial 512 MiB cap by default (keeping ~950 MB of shadow buffers
+/// in fast GDDR5/GDDR6 VRAM instead of spilling to PCIe RAM; explicit override
+/// remains available via `LARP_COPIES_CAP_MB`).
 fn copies_cap_bytes(budget: u64, override_mb: Option<u64>) -> Option<u64> {
     if let Some(mb) = override_mb {
         return (mb > 0).then_some(mb << 20);
     }
-    if budget >= SHARE_UNDER {
-        return None;
-    }
-    // 6 GB class cards (<= ~6.5 GiB budget): 384 MiB; 8 GB class cards (< 10 GiB): 512 MiB.
     if budget <= (6656 << 20) {
         Some(384 << 20)
     } else {
-        Some(512 << 20)
+        None
     }
 }
 
@@ -857,9 +856,13 @@ mod tests {
             assert_eq!(copies_cap_bytes(budget, None), None);
         }
         assert_eq!(copies_cap_bytes(5200 << 20, None), Some(384 << 20));
-        assert_eq!(copies_cap_bytes(7121 << 20, None), Some(512 << 20));
+        assert_eq!(copies_cap_bytes(7121 << 20, None), None);
+        assert_eq!(copies_cap_bytes(7121 << 20, Some(512)), Some(512 << 20));
         assert_eq!(copies_cap_bytes(7121 << 20, Some(0)), None);
         assert_eq!(copies_cap_bytes(16 * GIB, Some(256)), Some(256 << 20));
+        // 85% adaptive budget cap applies to 6 GB class (< 7 GiB) cards only.
+        assert_eq!(adaptive_tight_budget(5600 << 20, 6 * GIB, true), (6 * GIB) * 85 / 100);
+        assert_eq!(adaptive_tight_budget(7121 << 20, 8 * GIB, true), 7121 << 20);
     }
 
     #[test]

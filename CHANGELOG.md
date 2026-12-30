@@ -2,6 +2,14 @@
 
 Windows x64 portable update (`SandyPascal-v1.1.4-win64.zip`). Free and open-source (**GPL-3.0-or-later**, see [LICENSE](LICENSE) & [ATTRIBUTION.md](ATTRIBUTION.md)). No game files or copyrighted assets included. Built with full whole-program **Fat LTO** (`lto = "fat"`, `codegen-units = 1`, `CARGO_INCREMENTAL=0`) and Sandy Bridge AVX1 compatibility (`-C target-cpu=sandybridge -C target-feature=-pclmulqdq`). **Zero changes in `larp-shader` or `shader_cache.rs`:** existing compiled GPU pipeline caches stay intact across NVIDIA, AMD, and Intel (only 1 updated GI replacement compute shader compiles in ~0.1 s).
 
+## Hotfix 4 (v1.1.4)
+
+- **Restored Full `v1.1.1` GPU FPS & Frame Pacing on 8 GB / Pascal GPUs (`host.rs`, `cardmem.rs`, `stream6.rs`, `mips.rs`):**
+  - Disabled the dedicated D3D12 `present_queue` by default on non-DXR / Pascal GPUs (`!inline_rays`, opt-in via `LARP_DEDICATED_PRESENT_QUEUE=1`; remains ON for RTX/DXR 1.1). Eliminates per-frame cross-queue GPU context-switches on Pascal, lowers `fg_ms` back from ~45 ms to ~28–32 ms, and frees **~150–170 MiB of GDDR5 VRAM** (`FrameGen` returns from 259–282 MiB to ~113 MiB via single-slot mode).
+  - Removed the artificial `512 MiB` `Pool::Copies` VRAM cap on 8 GB GPUs (kept `384 MiB` cap for `<= 6 GB` class GPUs and explicit `LARP_COPIES_CAP_MB`). Prevents ~400 MiB of active shadow buffers from spilling into System RAM over PCIe and eliminates constant 4-frame `Copies` eviction churn at `level == 0`.
+  - Scoped the 85% `adaptive_tight_budget` cap and 5-tier `stream6` guard auto-activation strictly to `<= 6 GB` GPUs (`< 7 GiB`, opt-in via `LARP_VRAM_GUARD=1`), restoring the full ~7.1 GiB DXGI budget on 8 GB cards without double-squeezing VRAM.
+  - Restored `PACE_BUDGET_MB = 48 MiB/frame` in `mips.rs` (eliminates the 14–18× `tex/mips/drain` CPU backlog overhead caused by the 20 MiB cap).
+
 ## Hotfix 3 (v1.1.4)
 
 - **Replaced Legacy Console Audio HLE with Native `tequila-sound` (`runtime/crates/tequila-sound`, `larp-hle`, `run.rs`, `portable.rs`):**

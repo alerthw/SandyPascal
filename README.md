@@ -21,8 +21,12 @@ SandyPascal pairs a lightweight WebView2 desktop launcher with an adapted D3D12 
 
 Extract the full portable ZIP into a fresh folder (or use the launcher's built-in auto-updater). Keep the launcher, `runtime/`, and `sp-probe.exe` together. **0 bytes changed in `larp-shader` or `shader_cache.rs`:** all existing compiled GPU pipeline blobs (`cache/pipelines/blobs/`), `meshemu`, and DirectStorage caches are **preserved across NVIDIA, AMD, and Intel** (only 1 updated GI replacement compute shader compiles in ~0.1 s).
 
-### What's new in v1.1.4 (Hotfix 3)
+### What's new in v1.1.4 (Hotfix 4)
 
+- **Restored Full `v1.1.1` FPS & 1% Low on 8 GB / Pascal GPUs (`host.rs`, `cardmem.rs`, `stream6.rs`, `mips.rs`):**
+  - Disabled dedicated `present_queue` by default on non-DXR / Pascal GPUs (`!inline_rays`, freeing ~150–170 MiB VRAM and eliminating per-frame cross-queue GPU context-switches; RTX/DXR 1.1 stays ON).
+  - Removed the 512 MiB `Pool::Copies` VRAM cap and 85% / `stream6` double-squeeze on 8 GB cards (scoped strictly to `<= 6 GB` GPUs `< 7 GiB`), keeping active shadow buffers in fast GDDR5/GDDR6 VRAM instead of PCIe RAM.
+  - Restored `48 MiB/frame` mip upload pacing (`mips.rs`), eliminating the 20 MiB CPU `tex/mips/drain` backlog.
 - **Native PC Audio Engine (`tequila-sound`, replaces legacy `AcpHal`/`chad`/`xapu` HLE):**
   - Full port of Tequila's native Rust XMA2 / Opus / convolution reverb subsystem with COM endpoint proxy (auto-stereo fallback, hot-plug recovery, true speaker layout detection), `Pro Audio` MMCSS on the mixer thread (1-decoder cap on `<=16T` CPUs), and the engine output-mutex deadlock fix (`+0x5267747`).
   - Added native **AVX2+FMA / Sandy Bridge AVX1 / SSE2** runtime dispatch in the reverb convolver so Sandy Bridge / Ivy Bridge CPUs run at full SIMD speed without AVX2, and freed the previously reserved audio core back to game threads (`LARP_AUDIO_BUFFER_MS=150`).

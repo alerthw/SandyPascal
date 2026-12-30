@@ -763,10 +763,10 @@ static TAKEN: AtomicU64 = AtomicU64::new(0);
 static SENT: AtomicU64 = AtomicU64::new(0);
 static APPLIED: AtomicU64 = AtomicU64::new(0);
 
-/// Default per-frame upload byte budget for optional mip upgrades (20 MiB).
-/// Spreads fast-driving streaming bursts over 2-3 frames to avoid 200+ ms hitches.
+/// Default per-frame upload byte budget for optional mip upgrades (48 MiB).
+/// Prevents permanent mip backlog re-scanning on CPU while keeping bursts bounded.
 /// Set `LARP_MIPS_FRAME_BUDGET_MB=0` to disable pacing.
-const PACE_BUDGET_MB: u64 = 20;
+const PACE_BUDGET_MB: u64 = 48;
 /// Maximum frames an optional mip group waits before forcing progress (1 late group/frame).
 const PACE_MOST_FRAMES: u32 = 3;
 /// Longest duration a single frame counter stays pinned (loading screens).
@@ -4241,10 +4241,10 @@ mod read_pool_tests {
         // Kill-switch (budget = 0) sends everything immediately.
         assert_eq!(super::pace(&[up(1, 100 * MB), up(2, 100 * MB)], 0, 0), [true, true]);
 
-        // Default budget (20 MiB/frame) paces 4 × 10 MiB upgrades cleanly over 2 frames.
-        assert_eq!(super::pace_budget_mb(None), 20);
+        // Default budget (48 MiB/frame) matches v1.1.1 fast-path mip pacing.
+        assert_eq!(super::pace_budget_mb(None), 48);
         let ops20 = [up(1, 10 * MB), up(2, 10 * MB), up(3, 10 * MB)];
-        assert_eq!(super::pace(&ops20, super::PACE_BUDGET_MB * MB, 0), [true, true, false]);
+        assert_eq!(super::pace(&ops20, 20 * MB, 0), [true, true, false]);
 
         // 20 × 16 MiB upgrades pace cleanly at 48 MiB/frame across multi-drain frames.
         let mut waiting: Vec<usize> = (1..=20).collect();

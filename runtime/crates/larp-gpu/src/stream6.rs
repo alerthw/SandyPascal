@@ -9,7 +9,9 @@ use std::sync::{
 };
 
 const M: u64 = 1 << 20;
-const TIGHT_CARD: u64 = 10 << 30;
+// Auto-enable 5-tier stream6 guard on 6 GB / 4 GB cards (< 7 GiB dedicated VRAM),
+// where tight-VRAM OOM occurs; 8 GB+ cards keep full headroom (LARP_VRAM_GUARD=1 opts in).
+const TIGHT_CARD: u64 = 7 << 30;
 
 static ENABLED: LazyLock<bool> = LazyLock::new(|| {
     for key in ["LARP_VRAM_GUARD", "PROSECCO_STREAM6"] {
