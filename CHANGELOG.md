@@ -2,6 +2,11 @@
 
 Windows x64 portable update (`SandyPascal-v1.1.4-win64.zip`). Free and open-source (**GPL-3.0-or-later**, see [LICENSE](LICENSE) & [ATTRIBUTION.md](ATTRIBUTION.md)). No game files or copyrighted assets included. Built with full whole-program **Fat LTO** (`lto = "fat"`, `codegen-units = 1`, `CARGO_INCREMENTAL=0`) and Sandy Bridge AVX1 compatibility (`-C target-cpu=sandybridge -C target-feature=-pclmulqdq`). **Zero changes in `larp-shader` or `shader_cache.rs`:** existing compiled GPU pipeline caches stay intact across NVIDIA, AMD, and Intel (only 1 updated GI replacement compute shader compiles in ~0.1 s).
 
+## Hotfix 2 (v1.1.4)
+
+- **Removed 60 Hz DWM `60 / 4 = 15 FPS` cap on MVFG + FSR (`host.rs`):**
+  - Restored `FgNoTearing::AutoXeSS => crate::xess::loaded()` so MVFG + FSR uses `Present(0, DXGI_PRESENT_ALLOW_TEARING)` on `present_queue` without blocking on 60 Hz VBlank (keeps automatic `Present(0, 0)` for XeSS / Issue #17 and opt-in `LARP_FG_NO_TEARING=1`).
+
 ## Hotfix 1 (v1.1.4)
 
 - **Fixed FPS drop, p99 frame spikes, MVFG tardy flips, and audio stutters observed on 8C/16T + 8 GB GPUs (`run.rs`, `hooks.rs`, `pager.rs`, `audio.rs`):**

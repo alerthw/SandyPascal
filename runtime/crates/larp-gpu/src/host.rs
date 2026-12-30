@@ -15642,9 +15642,10 @@ fn fg_no_tearing() -> bool {
     match fg_no_tearing_mode() {
         FgNoTearing::Off => false,
         FgNoTearing::Always => true,
-        FgNoTearing::AutoXeSS => {
-            crate::xess::loaded() || host().is_some_and(|h| h.has_present_queue() || h.is_amd())
-        }
+        // Keep `Present(0, DXGI_PRESENT_ALLOW_TEARING)` on MVFG/FSR so 4x FG
+        // on a 60 Hz display is never DWM-quantized down to 60/4 = 15 FPS;
+        // only Intel XeSS auto-enables `Present(0, 0)` (Issue #17).
+        FgNoTearing::AutoXeSS => crate::xess::loaded(),
     }
 }
 
@@ -15652,8 +15653,8 @@ fn fg_no_tearing() -> bool {
 /// When `LARP_VSYNC=1`, uses `Present(1, 0)` on plain/FSR/XeSS paths and on
 /// Streamline DLSS-G when `is_vsync_support_available` is supported (falling
 /// back to `Present(0, 0)` if Streamline explicitly reports VSync unsupported).
-/// When MVFG/FSR pacer is active, uses tear-free non-blocking `Present(0, 0)`
-/// by default (`LARP_FG_NO_TEARING=0` re-enables tearing flips).
+/// When MVFG/FSR pacer is active, keeps `Present(0, ALLOW_TEARING)` unless
+/// XeSS is loaded or `LARP_FG_NO_TEARING=1` is explicitly requested.
 pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
     if vsync_requested() {
         if crate::dlssfg::running().is_some() {

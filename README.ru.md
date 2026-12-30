@@ -15,7 +15,10 @@
 
 Распакуйте полный ZIP в новую папку (или воспользуйтесь автообновлением в лаунчере). Храните `SandyPascal.exe`, `runtime/` и `sp-probe.exe` вместе. **В `larp-shader` и `shader_cache.rs` изменено 0 байт:** ваш кэш шейдеров (`cache/pipelines/blobs/`), `meshemu` и DirectStorage сохраняются на **NVIDIA, AMD и Intel** (перекомпилируется только 1 обновлённый GI-шейдер за ~0.1 с).
 
-### Что нового в v1.1.4 (Hotfix 1)
+### Что нового в v1.1.4 (Hotfix 2)
+
+- **Исправлен скрытый потолок 15 FPS на 60 Гц при MVFG 3×/4× (`host.rs`):**
+  - Возвращён `Present(0, DXGI_PRESENT_ALLOW_TEARING)` для MVFG + FSR в режиме `LARP_FG_NO_TEARING=auto` (авто-`Present(0, 0)` оставлен только для Intel XeSS / Issue #17 или вручную через `LARP_FG_NO_TEARING=1`). Исправляет баг из `v1.1.2 HF5+`, где принудительный `Present(0, 0)` на `present_queue` квантовал 4× MVFG на 60 Гц мониторе до `60 / 4 = 15 FPS`.
 
 - **Умный контроллер VRAM `< 10 ГБ` и защита мелких категорий (`stream6.rs`, `cardmem.rs`, `pager.rs`):**
   - 5-уровневый VRAM-контроллер (`stream6.rs`, авто на `< 10 ГБ` GPU, `LARP_VRAM_GUARD=0` отключает) + адаптивный потолок 85% VRAM в `cardmem.rs` (`no_room=0, dropped=0, level=0`, снижен пик `Copies`).

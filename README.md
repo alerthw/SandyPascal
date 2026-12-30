@@ -21,7 +21,10 @@ SandyPascal pairs a lightweight WebView2 desktop launcher with an adapted D3D12 
 
 Extract the full portable ZIP into a fresh folder (or use the launcher's built-in auto-updater). Keep the launcher, `runtime/`, and `sp-probe.exe` together. **0 bytes changed in `larp-shader` or `shader_cache.rs`:** all existing compiled GPU pipeline blobs (`cache/pipelines/blobs/`), `meshemu`, and DirectStorage caches are **preserved across NVIDIA, AMD, and Intel** (only 1 updated GI replacement compute shader compiles in ~0.1 s).
 
-### What's new in v1.1.4 (Hotfix 1)
+### What's new in v1.1.4 (Hotfix 2)
+
+- **Fixed 60 Hz DWM FPS Cap on MVFG 3×/4× (`host.rs`):**
+  - Restored `Present(0, DXGI_PRESENT_ALLOW_TEARING)` on MVFG + FSR when `LARP_FG_NO_TEARING=auto` (keeping automatic `Present(0, 0)` strictly for Intel XeSS / Issue #17, or opt-in via `LARP_FG_NO_TEARING=1`). Fixes the `v1.1.2 HF5+` bug where forcing `Present(0, 0)` on `present_queue` quantized 4× MVFG on 60 Hz displays down to `60 / 4 = 15 FPS`.
 
 - **Tight-VRAM `< 10 GiB` Guard & Small-Category Protection (`stream6.rs`, `cardmem.rs`, `pager.rs`):**
   - Added 5-tier VRAM usage guard (`stream6.rs`, auto on for `< 10 GiB` GPUs, `LARP_VRAM_GUARD=0` disables) plus an 85% adaptive VRAM budget ceiling in `cardmem.rs` (kept `no_room=0, dropped=0, level=0` and lowered `Copies` peak).
