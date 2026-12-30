@@ -1,9 +1,9 @@
 <div align="center">
 <img src="launcher/assets/sunset-mark.png" width="84" alt="SandyPascal">
 
-# SandyPascal Studio · v1.1.4 Beta
+# SandyPascal Studio · v2.0.0 Beta
 
-[English](README.md) &nbsp; · &nbsp; **[Скачать ZIP (v1.1.4)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.4/SandyPascal-v1.1.4-win64.zip)** &nbsp; · &nbsp; [Описание релиза](https://github.com/alerthw/SandyPascal/releases/tag/v1.1.4) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
+[English](README.md) &nbsp; · &nbsp; **[Скачать ZIP (v2.0.0)](https://github.com/alerthw/SandyPascal/releases/download/v2.0.0/SandyPascal-v2.0.0-win64.zip)** &nbsp; · &nbsp; [Описание релиза](https://github.com/alerthw/SandyPascal/releases/tag/v2.0.0) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
 </div>
 
 > **Открытый исходный код под лицензией GPL-3.0-or-later** ([LICENSE](LICENSE)). Все источники и авторы указаны в [ATTRIBUTION.md](ATTRIBUTION.md).  
@@ -11,11 +11,21 @@
 
 Неофициальный настольный лаунчер и адаптированный D3D12 / HLE runtime совместимости для Windows x64. Обеспечивает трансляцию инструкций для процессоров без AVX2 (Sandy Bridge / Ivy Bridge с AVX1 + SSE4.2), эмуляцию Mesh Shaders для видеокарт вроде NVIDIA Pascal, а также изолированный профиль Legacy D3D12/Wave64 для старых видеокарт.
 
-## Обновление до v1.1.4
+## Обновление до v2.0.0
 
-Распакуйте полный ZIP в новую папку (или воспользуйтесь автообновлением в лаунчере). Храните `SandyPascal.exe`, `runtime/` и `sp-probe.exe` вместе. **В `larp-shader` и `shader_cache.rs` изменено 0 байт:** ваш кэш шейдеров (`cache/pipelines/blobs/`), `meshemu` и DirectStorage сохраняются на **NVIDIA, AMD и Intel** (перекомпилируется только 1 обновлённый GI-шейдер за ~0.1 с).
+Распакуйте полный ZIP в новую папку. Храните `SandyPascal.exe`, `runtime/` и `sp-probe.exe` вместе. В `v2.0.0` ядро обновлено до **PascalVice v0.9.22 / VODKA 0.9.1 / meshemu v1.5.1** — рекомендуем один раз запустить встроенную **Инструменты → Оффлайн прекомпиляция шейдеров** (режим «Баланс») до входа в игру, чтобы прогреть кэш без статтеров в мире.
 
-### Что нового в v1.1.4 (Hotfix 5)
+### Что нового в v2.0.0 Beta
+
+- **Новая база движка (`PascalVice v0.9.22` / `VODKA 0.9.1` / `meshemu v1.5.1`):**
+  - Эмулятор Mesh Shaders `meshemu v1.5.1` (собран без `/arch:AVX2`): индексированные corner-отрисовки (+10–12% FPS на Pascal), scratch 64 МБ и автоматический обход через системный `d3d12.dll` на картах с аппаратными Mesh Shaders (RTX / RDNA2+ / Intel Arc).
+  - Тайловый алиасинг VRAM (`LARP_ALIAS_TILED_KINDS`), сглаженный пейсинг `LARP_SMOOTH_*`, 199 обновлённых replacement-шейдеров, встроенный SEH-гард компилятора AMD (`VGLALALA/vodka-rdna`), фиксы TDR частиц (`deVIant-2`) и живой выбор пресета освещения в F10 (`День / Интерьер`, `Ночь / Контраст` через `ambient-live.txt`).
+- **Встроенная оффлайн-прекомпиляция шейдеров в лаунчере (`SandyPascal.exe`):**
+  - Новый раздел **Инструменты → Оффлайн прекомпиляция шейдеров** (режимы `Баланс`, `Быстро`, `Полная`) с живым логом, кнопкой остановки и полной синхронизацией кэша/GPU с основным запуском (`vodka.exe prepare-shaders --console series-s`).
+- **Сохранён весь стек SandyPascal:**
+  - Нативная AOT-трансляция на лету для Sandy Bridge / Ivy Bridge (`cpu_compat.rs` — без ручных Python-скриптов!), нативная ПК-аудиосистема `tequila-sound` (AVX2+FMA / AVX1 / SSE2 реверб), хирургическая CPU-рекомпиляция `larp-recomp`, `Hybrid38 rage_worker_cap`, точные маркеры на карте паузы (`mapmark.rs`) и подавление белых светлячков / ряби GI (`ambient.rs`, `34fb51b8a0312e82.compute.hlsl`).
+
+### Включено из v1.1.4 (Hotfix 5)
 
 - **Возвращён полный FPS уровня `v1.1.1` на 8 ГБ / Pascal GPU + плавный пейсинг MVFG 3×/4× (`cardmem.rs`, `stream6.rs`, `mips.rs`, `host.rs`):**
   - Убраны жёсткий лимит `Copies = 512 МиБ` и двойная урезка бюджета (85% + `stream6`) на 8 ГБ картах (оставлены только для `<= 6 ГБ` карт `< 7 GiB`), чтобы активные буферы снова жили в быстрой GDDR5/GDDR6 VRAM (+10% FPS и -17.5 мс p99 в тяжёлых сценах).

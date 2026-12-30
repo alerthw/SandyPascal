@@ -5,11 +5,11 @@
 
 **A Windows x64 D3D12 compatibility runtime and desktop launcher for legacy CPUs (AVX1 / SSE4.2) and GPUs (Pascal, Polaris, Arc, RTX)**
 
-Windows x64 &nbsp; · &nbsp; v1.1.4 Beta &nbsp; · &nbsp; English / Русский
+Windows x64 &nbsp; · &nbsp; v2.0.0 Beta &nbsp; · &nbsp; English / Русский
 
-### [Download Portable ZIP (v1.1.4)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.4/SandyPascal-v1.1.4-win64.zip)
+### [Download Portable ZIP (v2.0.0)](https://github.com/alerthw/SandyPascal/releases/download/v2.0.0/SandyPascal-v2.0.0-win64.zip)
 
-[Release notes](https://github.com/alerthw/SandyPascal/releases/tag/v1.1.4) &nbsp; · &nbsp; [Русская инструкция](README.ru.md) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
+[Release notes](https://github.com/alerthw/SandyPascal/releases/tag/v2.0.0) &nbsp; · &nbsp; [Русская инструкция](README.ru.md) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
 </div>
 
 > **Free and open-source, GPL-3.0-or-later** ([LICENSE](LICENSE)). Full upstream credits are listed in [ATTRIBUTION.md](ATTRIBUTION.md).  
@@ -17,11 +17,21 @@ Windows x64 &nbsp; · &nbsp; v1.1.4 Beta &nbsp; · &nbsp; English / Русски
 
 SandyPascal pairs a lightweight WebView2 desktop launcher with an adapted D3D12 / HLE compatibility runtime (`vodka.exe`). It translates modern AVX2/FMA3/BMI instructions on older CPUs (such as Sandy Bridge / Ivy Bridge with AVX1 + SSE4.2) and provides software mesh-shader emulation plus an isolated legacy D3D12/Wave64 fallback for older GPUs.
 
-## Updating to v1.1.4
+## Updating to v2.0.0
 
-Extract the full portable ZIP into a fresh folder (or use the launcher's built-in auto-updater). Keep the launcher, `runtime/`, and `sp-probe.exe` together. **0 bytes changed in `larp-shader` or `shader_cache.rs`:** all existing compiled GPU pipeline blobs (`cache/pipelines/blobs/`), `meshemu`, and DirectStorage caches are **preserved across NVIDIA, AMD, and Intel** (only 1 updated GI replacement compute shader compiles in ~0.1 s).
+Extract the full portable ZIP into a fresh folder. Keep `SandyPascal.exe`, `runtime/`, and `sp-probe.exe` together. Because v2.0.0 upgrades the runtime core to **PascalVice v0.9.22 / VODKA 0.9.1 / meshemu v1.5.1**, use the new **Tools → Offline Shader Precompilation** (`Balanced` mode) in the launcher once before launching to pre-warm your shader cache with zero in-game compilation hitches.
 
-### What's new in v1.1.4 (Hotfix 5)
+### What's new in v2.0.0 Beta
+
+- **Upgraded Runtime Core (`PascalVice v0.9.22` / `VODKA 0.9.1` / `meshemu v1.5.1`):**
+  - Indexed corner mesh-shader emulation (`meshemu v1.5.1`, built without `/arch:AVX2`, +10–12% FPS on Pascal, 64 MB scratch) with automatic System32 bypass on native mesh-shader GPUs (RTX / RDNA2+ / Arc).
+  - Tiled VRAM alias pooling (`LARP_ALIAS_TILED_KINDS`), smooth present/copy/sync pacing (`LARP_SMOOTH_*`), 199 promoted replacement shaders, native SEH AMD compiler guard (`VGLALALA/vodka-rdna`), `deVIant-2` particle TDR fixes, and live F10 `Lighting Preset` (`Day / Indoor` & `Night / Contrast` via `ambient-live.txt`).
+- **Built-In Offline Shader Precompilation (`SandyPascal.exe`):**
+  - New **Tools → Offline Shader Precompilation** dialog (`Balanced` / `Fast` / `Full` modes) with live streaming log and one-click Cancel, using exact gameplay cache/LUID/meshemu parity (`vodka.exe prepare-shaders --console series-s`).
+- **Full SandyPascal Stack Preserved:**
+  - Native on-the-fly Sandy Bridge / Ivy Bridge AVX1 AOT (`cpu_compat.rs` — no Python image conversion required), native Rust `tequila-sound` audio engine (AVX2+FMA / AVX1 / SSE2 reverb), `larp-recomp` surgical CPU recompilation, `Hybrid38 rage_worker_cap`, cursor-accurate pause map markers (`mapmark.rs`), and interior white firefly & GI ripple suppression (`ambient.rs`, `34fb51b8a0312e82.compute.hlsl`).
+
+### Included from v1.1.4 (Hotfix 5)
 
 - **Restored Full `v1.1.1` FPS & 1% Low on 8 GB / Pascal GPUs + Smooth MVFG 3×/4× Pacing (`cardmem.rs`, `stream6.rs`, `mips.rs`, `host.rs`):**
   - Removed the artificial 512 MiB `Pool::Copies` VRAM cap and 85% / `stream6` double-squeeze on 8 GB cards (scoped strictly to `<= 6 GB` GPUs `< 7 GiB`), keeping active shadow buffers in fast GDDR5/GDDR6 VRAM instead of PCIe RAM (+10% FPS, -17.5 ms p99 on heavy scenes).

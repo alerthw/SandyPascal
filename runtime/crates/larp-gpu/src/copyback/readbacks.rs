@@ -450,6 +450,11 @@ impl Copy {
     fn bytes(&self) -> u64 {
         self.ranges.iter().map(|&(from, to)| (to - from) as u64).sum()
     }
+
+    /// It as `super::taken` counts it: the object's size, and the bytes.
+    pub(super) fn taken(&self) -> ((u32, u32, i32), u64) {
+        ((u32::try_from(self.rb.len).unwrap_or(u32::MAX), 0, 0), self.bytes())
+    }
 }
 
 /// A copy recorded behind a submission, landed once it has run.
@@ -528,92 +533,8 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     out
 }
 
-/// Deferred readback write ranges accumulated across mid-frame graphics
-/// submissions (`LARP_COALESCE_COPYBACK`) until frame-end flush.
-pub(super) struct DeferredWrite {
-    rb: Arc<Readback>,
-    shadow: Arc<Shadow>,
-    ranges: Vec<(usize, usize)>,
-}
-
-/// Collects written ranges from `runs` without allocating host readback buffers
-/// yet, so they can be merged across submissions before recording.
-pub(super) fn collect_writes(runs: &[&HostList]) -> Vec<DeferredWrite> {
-    if !ANY.load(Ordering::Acquire) {
-        return Vec::new();
-    }
-    let mut writes: Vec<DeferredWrite> = Vec::new();
-    for run in runs {
-        for Writes { shadow, mut ranges } in run.readback_writes() {
-            let Some(rb) = shadow.readback().cloned() else { continue };
-            ranges.retain_mut(|(from, to)| {
-                *from = from.saturating_sub(rb.start);
-                *to = to.saturating_sub(rb.start).min(rb.len);
-                *from < *to
-            });
-            if ranges.is_empty() {
-                continue;
-            }
-            match writes
-                .iter_mut()
-                .find(|w| Arc::ptr_eq(&w.rb, &rb) && Arc::ptr_eq(&w.shadow, &shadow))
-            {
-                Some(existing) => existing.ranges.extend(ranges),
-                None => writes.push(DeferredWrite { rb, shadow, ranges }),
-            }
-        }
-    }
-    writes
-}
-
-/// Merges `incoming` deferred readback writes into `dst`, joining ranges for
-/// identical `(rb, shadow)` pairs.
-pub(super) fn merge_deferred(dst: &mut Vec<DeferredWrite>, incoming: Vec<DeferredWrite>) {
-    for item in incoming {
-        match dst
-            .iter_mut()
-            .find(|w| Arc::ptr_eq(&w.rb, &item.rb) && Arc::ptr_eq(&w.shadow, &item.shadow))
-        {
-            Some(existing) => existing.ranges.extend(item.ranges),
-            None => dst.push(item),
-        }
-    }
-}
-
-/// Materialises `writes` into host `Copy` operations for submission `number`.
-pub(super) fn materialize(host: &Host, writes: Vec<DeferredWrite>, number: u64) -> Vec<Copy> {
-    if !writes.is_empty() {
-        add(WRITER_SUBMISSIONS, 1);
-    }
-    let mut out = Vec::with_capacity(writes.len());
-    for DeferredWrite { rb, shadow, ranges } in writes {
-        if !*rb.lock_alive() {
-            continue;
-        }
-        let Some(buffer) = rb.buffer(host, number) else {
-            add(NO_BUFFER, 1);
-            continue;
-        };
-        out.push(Copy {
-            rb,
-            shadow,
-            buffer,
-            ranges: joined(ranges),
-            #[cfg(feature = "diagnostics")]
-            verify: None,
-        });
-    }
-    out
-}
-
 /// Records `copies` on `list`, behind what the submission's shaders wrote.
-/// Hybrid 37: uses targeted per-resource UAV barriers instead of a global NULL
-/// UAV barrier so unrelated GPU work does not drain unnecessarily.
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_UAV_BARRIER,
-    };
-    use windows::core::Interface;
     if copies.is_empty() {
         return;
     }
@@ -621,55 +542,13 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        let mut seen: Vec<usize> = Vec::with_capacity(copies.len());
-        let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(copies.len());
-        for c in copies {
-            let raw = c.shadow.buffer.as_raw() as usize;
-            if !seen.contains(&raw) {
-                seen.push(raw);
-                barriers.push(D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                            // SAFETY: borrows `c.shadow.buffer` for the barrier call only.
-                            pResource: std::mem::ManuallyDrop::new(std::mem::transmute_copy(&c.shadow.buffer)),
-                        }),
-                    },
-                });
-            }
-        }
-        if !barriers.is_empty() {
-            list.ResourceBarrier(&barriers);
-        }
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
             }
         }
     }
-}
-
-/// Converts recorded `copies` into landing `Back` records for `frame`.
-pub(super) fn into_backs(copies: Vec<Copy>, frame: u64) -> Vec<Back> {
-    let mut backs = Vec::with_capacity(copies.len());
-    for c in copies {
-        #[cfg(feature = "diagnostics")]
-        let compare = c.verify.is_some();
-        #[cfg(not(feature = "diagnostics"))]
-        let compare = false;
-        if compare {
-            #[cfg(feature = "diagnostics")]
-            add(VERIFY_COPIES, 1);
-        } else {
-            add(COPIES, 1);
-            add(COPY_BYTES, c.bytes());
-            c.rb.sent.fetch_add(1, Relaxed);
-            c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
-        }
-        backs.push(Back { copy: c, frame });
-    }
-    backs
 }
 
 /// The list holding `copies` could not be recorded.

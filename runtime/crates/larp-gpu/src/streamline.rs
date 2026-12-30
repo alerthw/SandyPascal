@@ -37,7 +37,8 @@
 //! carry ([`crate::reflex`]), so the constants and the present match.
 
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
@@ -75,6 +76,8 @@ const fn dlssg_result_ok(result: i32) -> bool {
 const BUFFER_DEPTH: u32 = 0;
 const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
+/// Streamline 2.14.16 sl_core_types.h, kBufferTypeBidirectionalDistortionField.
+const BUFFER_DISTORTION: u32 = 50;
 
 /// `ResourceLifecycle::eOnlyValidNow`: Streamline copies the resource on
 /// the list it is tagged with.
@@ -328,7 +331,36 @@ struct Api {
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
-static API: OnceLock<Result<Api, String>> = OnceLock::new();
+/// What kept Streamline from being set up, for the advice in F10.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cause {
+    /// Installed, but this launch kept the native swap chain.
+    NotRequested,
+    /// Its files are not in the folder.
+    Files,
+    /// `slIsFeatureSupported` refused DLSS-G with this result.
+    Unsupported(i32),
+    Other,
+}
+
+struct Refused {
+    cause: Cause,
+    why: String,
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Refused { cause: Cause::Other, why }
+    }
+}
+
+impl From<&str> for Refused {
+    fn from(why: &str) -> Self {
+        why.to_owned().into()
+    }
+}
+
+static API: OnceLock<Result<Api, Refused>> = OnceLock::new();
 
 /// Whether Streamline is set up: the swap chain is its proxy, Reflex goes
 /// through it and DLSS frame generation is there.
@@ -358,9 +390,35 @@ fn api() -> Option<&'static Api> {
 /// is not.
 pub fn status() -> Option<String> {
     match API.get() {
-        Some(Err(why)) => Some(why.clone()),
+        Some(Err(refused)) => Some(refused.why.clone()),
         _ => None,
     }
+}
+
+/// The cause behind [`status`]. `None` while Streamline is set up, or was
+/// not tried in this run.
+pub(crate) fn refused() -> Option<Cause> {
+    API.get()?.as_ref().err().map(|refused| refused.cause)
+}
+
+/// Explicit interposer requests must still take effect before swap-chain creation.
+pub(crate) fn preload_requested() -> bool {
+    std::env::var("LARP_SL_PRELOAD").as_deref().map(str::trim) == Ok("1")
+        || std::env::var_os("LARP_MFG_UNLOCKER").is_some_and(|p| !p.is_empty())
+        || (dlss_int8_wanted() && dlss_int8_fg())
+}
+
+pub(crate) fn skip_for_fg_off() {
+    // SR and RR can use the INT8 proxy independently of frame generation.
+    load_dlss_int8();
+    API.get_or_init(|| {
+        let installed = folder().is_some_and(|d| d.join("sl.interposer.dll").is_file());
+        Err(if installed {
+            Refused { cause: Cause::NotRequested, why: "skipped at startup (frame generation off)".into() }
+        } else {
+            Refused { cause: Cause::Files, why: "sl.interposer.dll not found".into() }
+        })
+    });
 }
 
 /// Sets Streamline up for `device`: right after the host device is made,
@@ -373,7 +431,7 @@ pub(crate) fn init(device: &ID3D12Device) {
         Ok(_) => tracing::info!(
             "Streamline: on; DLSS frame generation and Reflex go through it, the swap chain is its proxy"
         ),
-        Err(why) => tracing::info!(
+        Err(Refused { why, .. }) => tracing::info!(
             "Streamline: not set up ({why}); no DLSS frame generation, Reflex is the driver's own, the swap chain \
              the system's"
         ),
@@ -381,8 +439,8 @@ pub(crate) fn init(device: &ID3D12Device) {
 }
 
 /// Loads the DLL requested by the user for the life of the process. Title
-/// startup calls this before creating the host device; `init` also calls it
-/// before `slInit` for callers that create the host directly.
+/// startup calls this before creating an NVIDIA device. `init` also calls
+/// it before `slInit`.
 pub(crate) fn load_mfg_unlocker() {
     static LOAD: std::sync::Once = std::sync::Once::new();
     LOAD.call_once(|| {
@@ -416,14 +474,31 @@ pub(crate) fn load_mfg_unlocker() {
 /// The MFG Unlocker's DLL is loaded ([`load_mfg_unlocker`]).
 static MFG_UNLOCKER_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Raw residency, independent of the generated-frame multiplier policy.
+pub(crate) fn mfg_unlocker_resident() -> bool {
+    MFG_UNLOCKER_LOADED.load(Relaxed)
+}
+
+/// The DLSS INT8 proxy DLL was loaded with its frame-generation hook enabled.
+static DLSS_INT8_FG_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a non-native DLSS-G unlocker (MFG Unlocker or DLSS INT8 FG proxy)
+/// is resident in this process. Native RTX 40/50 DLSS-G returns false.
+pub(crate) fn dlss_fg_unlocker_active() -> bool {
+    mfg_unlocker_resident() || DLSS_INT8_FG_LOADED.load(Relaxed)
+}
+
+fn unlocker_multiplier(resident: bool, most: Option<&str>) -> bool {
+    resident && most.map(str::trim) != Some("1")
+}
+
 /// Whether the MFG Unlocker is loaded: it changes the generated-frame count
 /// inside DLSS-G, while Streamline still reports the card's own most (one on
 /// RTX 20/30/40), so [`crate::dlssfg`] does not hold to that most. A count
 /// Streamline refuses is still stepped down ([`stepped_down_max`]).
 /// `LARP_MFG_STREAMLINE_MOST=1` holds to Streamline's most anyway (#198).
 pub(crate) fn mfg_unlocker_loaded() -> bool {
-    MFG_UNLOCKER_LOADED.load(Relaxed)
-        && !matches!(std::env::var("LARP_MFG_STREAMLINE_MOST").as_deref().map(str::trim), Ok("1"))
+    unlocker_multiplier(mfg_unlocker_resident(), std::env::var("LARP_MFG_STREAMLINE_MOST").ok().as_deref())
 }
 
 fn dlss_int8_modes(value: &str) -> Result<Option<(&'static str, &'static str)>, ()> {
@@ -516,7 +591,11 @@ pub(crate) fn load_dlss_int8() {
             let error = std::io::Error::last_os_error();
             tracing::warn!(path = %dll.display(), %error, "DLSS INT8: could not load the DLL");
         } else {
-            tracing::info!(path = %dll.display(), sr_mode, rr_mode, frame_generation = dlss_int8_fg(), "DLSS INT8: DLL loaded");
+            let fg = dlss_int8_fg();
+            if fg {
+                DLSS_INT8_FG_LOADED.store(true, Relaxed);
+            }
+            tracing::info!(path = %dll.display(), sr_mode, rr_mode, frame_generation = fg, "DLSS INT8: DLL loaded");
         }
     });
 }
@@ -548,19 +627,74 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     }
 }
 
-fn load(device: &ID3D12Device) -> Result<Api, String> {
+// Adapted from timorjay, VODKA #979.
+/// Streamline 2.14.16 resolves each local plugin relative to its OTA cache
+/// during slInit. An access denial in weakly_canonical can leave the plugin
+/// uninitialized and crash the interposer. A missing cache is normal: check
+/// its nearest existing ancestor, and leave unrelated errors to Streamline.
+fn check_ngx_path(
+    path: &std::path::Path,
+    mut resolve: impl FnMut(&std::path::Path) -> std::io::Result<std::path::PathBuf>,
+) -> Result<(), String> {
+    use std::io::ErrorKind;
+    for parent in path.ancestors() {
+        match resolve(parent) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                return Err(format!("cannot access the NVIDIA NGX model cache ({e})"));
+            }
+            _ => break,
+        }
+    }
+    Ok(())
+}
+
+// Keep the exact SDK call and numeric result in the startup log. F10
+// abbreviates only this prefix so the applicable remedy fits on one row.
+pub(crate) const SUPPORT_RESULT: &str = "slIsFeatureSupported result ";
+
+pub(crate) fn support_error(result: i32) -> String {
+    // Streamline v2.14.16, sl_result.h. This check runs before the driver
+    // reports a maximum multiplier. A failure here says nothing about 4x.
+    let advice = match result {
+        2 => "Update the NVIDIA driver and relaunch the game",
+        3 => "Update Windows and restart the PC",
+        4 => "Enable hardware-accelerated GPU scheduling and reboot",
+        6 => "No supported GPU found. Check the selected GPU and driver",
+        7 => "Selected GPU unsupported. Verify the GPU in launcher.log",
+        _ => "Check the Streamline details in launcher.log",
+    };
+    format!("{SUPPORT_RESULT}{result} - {advice}")
+}
+
+fn load(device: &ID3D12Device) -> Result<Api, Refused> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let dir = folder().ok_or("no folder for its files")?;
     let interposer = dir.join("sl.interposer.dll");
     if !interposer.is_file() {
-        return Err(format!("no {}", interposer.display()));
+        return Err(Refused { cause: Cause::Files, why: format!("no {}", interposer.display()) });
     }
     verify_signature(&interposer)?;
+    if !crate::host::on_wine() {
+        use std::path::{Path, PathBuf};
+        let cache = crate::dlss::registry_text(
+            r"SOFTWARE\NVIDIA Corporation\Global\NGXCore",
+            "OTACachePath",
+        )
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("NVIDIA/NGX/models"))
+        });
+        if let Some(cache) = cache {
+            check_ngx_path(&cache, Path::canonicalize)?;
+        }
+    }
     let path = wide(interposer.as_os_str());
     // SAFETY: a terminated full path to a signed library.
     let module = unsafe { LoadLibraryW(path.as_ptr()) };
     if module.is_null() {
-        return Err(format!("{} would not load", interposer.display()));
+        return Err(format!("{} would not load", interposer.display()).into());
     }
     let export = |name: &CStr| {
         // SAFETY: a loaded module and a terminated name.
@@ -627,11 +761,11 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
     // pointers for the run).
     let result = unsafe { sl_init(&preferences, SDK_VERSION) };
     if result != 0 {
-        return Err(format!("slInit: result {result} (sl_result.h)"));
+        return Err(format!("slInit: result {result} (sl_result.h)").into());
     }
     // From here Streamline is initialised: all of it is there, or it is
     // shut down again and the run goes on without it.
-    let set_up = || -> Result<Api, String> {
+    let set_up = || -> Result<Api, Refused> {
         // Frame generation on this card, system and driver, before anything
         // is made for it: the card the host device is on.
         // SAFETY: the host device.
@@ -645,16 +779,12 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
         // SAFETY: an adapter description of the SDK's layout, alive for the call.
         let result = unsafe { supported(FEATURE_DLSS_G, &adapter) };
         if result != 0 {
-            return Err(format!(
-                "DLSS frame generation is not supported here: slIsFeatureSupported result {result} (sl_result.h: 2 the \
-                 driver is too old, 3 the system is, 4 hardware-accelerated GPU scheduling is off, 6 or 7 not on this \
-                 card)"
-            ));
+            return Err(Refused { cause: Cause::Unsupported(result), why: support_error(result) });
         }
         // SAFETY: the host device, which lives as long as the process.
         let result = unsafe { set_device(device.as_raw()) };
         if result != 0 {
-            return Err(format!("slSetD3DDevice: result {result}"));
+            return Err(format!("slSetD3DDevice: result {result}").into());
         }
         let function = |feature: u32, name: &CStr| {
             let mut f = std::ptr::null_mut();
@@ -708,6 +838,18 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
 /// Checks the Authenticode signature of `path` (`WinVerifyTrust`, no
 /// prompt, no revocation lookup).
 fn verify_signature(path: &std::path::Path) -> Result<(), String> {
+    verify(path, None)
+}
+
+/// [`verify_signature`], and that the certificate `path` is signed with is
+/// issued to `signer` (its subject's simple display name, the name Windows
+/// shows under Digital Signatures): a valid signature of anyone else's is
+/// refused.
+pub(crate) fn verify_signed_by(path: &std::path::Path, signer: &str) -> Result<(), String> {
+    verify(path, Some(signer))
+}
+
+fn verify(path: &std::path::Path, signer: Option<&str>) -> Result<(), String> {
     #[repr(C)]
     struct FileInfo {
         size: u32,
@@ -731,10 +873,37 @@ fn verify_signature(path: &std::path::Path) -> Result<(), String> {
         ui_context: u32,
         signature_settings: *mut c_void,
     }
+    /// The start of `CRYPT_PROVIDER_CERT` (`wintrust.h`): what is read of it.
+    #[repr(C)]
+    struct ProviderCert {
+        size: u32,
+        cert: *const c_void,
+    }
     #[link(name = "wintrust")]
     unsafe extern "system" {
         fn WinVerifyTrust(window: *mut c_void, action: *const Guid, data: *mut TrustData) -> i32;
+        fn WTHelperProvDataFromStateData(state: *mut c_void) -> *mut c_void;
+        fn WTHelperGetProvSignerFromChain(
+            provider: *mut c_void,
+            signer: u32,
+            counter_signer: i32,
+            counter: u32,
+        ) -> *mut c_void;
+        fn WTHelperGetProvCertFromChain(signer: *mut c_void, cert: u32) -> *mut ProviderCert;
     }
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CertGetNameStringW(
+            cert: *const c_void,
+            kind: u32,
+            flags: u32,
+            kind_parameter: *const c_void,
+            name: *mut u16,
+            length: u32,
+        ) -> u32;
+    }
+    /// `CERT_NAME_SIMPLE_DISPLAY_TYPE`.
+    const SIMPLE_DISPLAY: u32 = 4;
     const GENERIC_VERIFY_V2: Guid = Guid(0x00aac56b, 0xcd44, 0x11d0, [0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee]);
     let name = wide(path.as_os_str());
     let mut file = FileInfo { size: size_of::<FileInfo>() as u32, path: name.as_ptr(), file: std::ptr::null_mut(), subject: std::ptr::null() };
@@ -749,22 +918,66 @@ fn verify_signature(path: &std::path::Path) -> Result<(), String> {
         state_action: 1, // WTD_STATEACTION_VERIFY
         state_data: std::ptr::null_mut(),
         url_reference: std::ptr::null(),
-        provider_flags: 0x10, // WTD_REVOCATION_CHECK_NONE
+        // NR verification must stay offline, including chain retrieval.
+        // Preserve Streamline's existing policy for its own components.
+        provider_flags: if signer.is_some() { 0x1010 } else { 0x10 }, // WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE
         ui_context: 0,
         signature_settings: std::ptr::null_mut(),
     };
     // SAFETY: structures of the layouts `wintrust.h` gives, alive for the
-    // calls; the state is closed again.
-    let status = unsafe {
+    // calls; the signer's certificate is read from the verification's
+    // state while it is open (the first certificate of the first signer's
+    // chain is the one it signed with), and the state is closed again.
+    let (status, signed_by) = unsafe {
         let status = WinVerifyTrust(std::ptr::null_mut(), &GENERIC_VERIFY_V2, &mut data);
+        let signed_by = if status == 0 && signer.is_some() {
+            let provider = WTHelperProvDataFromStateData(data.state_data);
+            let first = if provider.is_null() {
+                std::ptr::null_mut()
+            } else {
+                WTHelperGetProvSignerFromChain(provider, 0, 0, 0)
+            };
+            let cert = if first.is_null() {
+                std::ptr::null_mut()
+            } else {
+                WTHelperGetProvCertFromChain(first, 0)
+            };
+            if cert.is_null() || (*cert).cert.is_null() {
+                None
+            } else {
+                let mut name = [0u16; 256];
+                let length = CertGetNameStringW(
+                    (*cert).cert,
+                    SIMPLE_DISPLAY,
+                    0,
+                    std::ptr::null(),
+                    name.as_mut_ptr(),
+                    name.len() as u32,
+                );
+                // The count includes the terminating null; 1 is no name.
+                (length > 1).then(|| String::from_utf16_lossy(&name[..length as usize - 1]))
+            }
+        } else {
+            None
+        };
         data.state_action = 2; // WTD_STATEACTION_CLOSE
         WinVerifyTrust(std::ptr::null_mut(), &GENERIC_VERIFY_V2, &mut data);
-        status
+        (status, signed_by)
     };
     if status != 0 {
         return Err(format!("{} is not validly signed (WinVerifyTrust {:#010x})", path.display(), status as u32));
     }
-    Ok(())
+    match (signer, signed_by) {
+        (None, _) => Ok(()),
+        (Some(wanted), Some(name)) if name == wanted => Ok(()),
+        (Some(wanted), Some(name)) => {
+            Err(format!("{} is signed by {name}, not {wanted}", path.display()))
+        }
+        (Some(wanted), None) => Err(format!(
+            "{}: who signed it could not be read (wanted {wanted})",
+            path.display()
+        )),
+    }
 }
 
 /// `factory` as Streamline's proxy, through which the swap chain is made;
@@ -810,15 +1023,29 @@ fn said(call: &'static str, result: i32) {
     }
 }
 
+fn parse_markers_opt(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    })
+}
+
+/// Match NVIDIA Streamline's `sl_reflex.h` default and `recompdev/tequila`
+/// 0704de8a7e (GPL-3.0). Using markers for optimization is diagnostic opt-in.
+pub(crate) fn markers_to_optimize() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| parse_markers_opt(std::env::var("LARP_SL_REFLEX_MARKERS_OPT").ok().as_deref()))
+}
+
 /// Reflex's mode through Streamline: 0 off, 1 low latency, 2 with boost.
 /// False if Streamline refused it.
-pub(crate) fn reflex_mode(mode: u32) -> bool {
+pub(crate) fn reflex_mode(mode: u32, frame_limit_us: u32) -> bool {
     let Some(api) = api() else { return false };
     let options = ReflexOptions {
         base: Base::new(Guid(0xf03af81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]), 1),
         mode,
-        frame_limit_us: 0,
-        use_markers_to_optimize: true,
+        frame_limit_us,
+        use_markers_to_optimize: markers_to_optimize(),
         virtual_key: 0,
         id_thread: 0,
     };
@@ -871,7 +1098,7 @@ pub(crate) struct Tag<'a> {
 /// Tags frame `frame`'s depth, motion vectors and (if there is one) its
 /// HUD-less picture on `list`, which runs before its present: Streamline
 /// copies each there.
-pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>) -> bool {
+pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>, distortion: Option<Tag>) -> bool {
     let Some(api) = api() else { return false };
     let Some(token) = token(api, frame) else { return false };
     let resource = |t: &Tag| {
@@ -900,8 +1127,9 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         Some((resource(&depth), BUFFER_DEPTH, depth.extent)),
         Some((resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent)),
         hudless.as_ref().map(|h| (resource(h), BUFFER_HUDLESS, h.extent)),
+        distortion.as_ref().map(|d| (resource(d), BUFFER_DISTORTION, d.extent)),
     ];
-    let mut tags = std::array::from_fn::<ResourceTag, 3, _>(|_| ResourceTag {
+    let mut tags = std::array::from_fn::<ResourceTag, 4, _>(|_| ResourceTag {
         base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
         resource: std::ptr::null_mut(),
         kind: 0,
@@ -927,9 +1155,60 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
     result == 0
 }
 
-/// The DLSS-G options last given: 0 for none yet, else 1 + mode * 8 +
-/// frames generated.
-static GIVEN: AtomicU32 = AtomicU32::new(0);
+// Adapted from larp-more-better v0.8.0 (b72e757d06, GPL-3.0-or-later).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DlssgFormats {
+    color: u32,
+    mvec: u32,
+    depth: u32,
+    hudless: u32,
+    ui: u32,
+}
+
+pub(crate) fn normalize_dlssg_formats(color: DXGI_FORMAT, mvec: DXGI_FORMAT, depth: DXGI_FORMAT) -> DlssgFormats {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let color = match color {
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
+        other if other.0 > 0 => other,
+        _ => DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
+    let mvec = match mvec {
+        DXGI_FORMAT_R32G32_TYPELESS => DXGI_FORMAT_R32G32_FLOAT,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
+        other if other.0 > 0 => other,
+        _ => DXGI_FORMAT_R16G16_FLOAT,
+    };
+    let depth = match depth {
+        DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS => DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_R24_UNORM_X8_TYPELESS => DXGI_FORMAT_D24_UNORM_S8_UINT,
+        DXGI_FORMAT_R16_TYPELESS => DXGI_FORMAT_D16_UNORM,
+        other if other.0 > 0 => other,
+        _ => DXGI_FORMAT_D32_FLOAT,
+    };
+    // The HUD-less target matches the back buffer. No UI texture is tagged.
+    DlssgFormats {
+        color: color.0 as u32,
+        mvec: mvec.0 as u32,
+        depth: depth.0 as u32,
+        hudless: color.0 as u32,
+        ui: DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32,
+    }
+}
+
+// Present and resize serialize SDK calls. Snapshot the mode and formats as
+// one value without holding the lock across Streamline callbacks.
+static GIVEN: Mutex<(u32, Option<DlssgFormats>)> = Mutex::new((0, None));
+
+fn given() -> std::sync::MutexGuard<'static, (u32, Option<DlssgFormats>)> {
+    GIVEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// If Streamline rejected a higher requested `num_frames_to_generate` (e.g.
 /// 3x/4x on a card whose driver caps DLSS-G at 2x), remember the stepped-down
 /// maximum so we don't churn `slDLSSGSetOptions` on every present.
@@ -942,12 +1221,19 @@ pub(crate) fn stepped_down_max() -> Option<u32> {
     (cap > 0).then_some(cap)
 }
 
-/// DLSS-G on (`count` frames generated to each of the title's) or off,
-/// for the presents after this; given only where it changes. Its resources
-/// are kept while it is off, so it comes back without a stall.
+// Preserve the existing on and pause keys. Releasing after a pause must
+// reach Streamline even when the mode and generated count did not change.
+fn dlssg_key(on: bool, count: u32, retain: bool) -> u32 {
+    1 + count + u32::from(on) * 8 + u32::from(!on && !retain) * 16
+}
+
+/// DLSS-G on with the tagged formats, or off (`None`) using the last formats,
+/// for the presents after this; given only where it changes. Temporary pauses retain
+/// resources for a fast restart. Leaving DLSS-G releases them.
 /// Returns `Some(active_count)` on success (possibly stepped down to what the
 /// card supports), or `None` if Streamline refused even 1 generated frame.
-pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
+pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> Option<u32> {
+    let on = formats.is_some();
     let api = api()?;
     let requested = count.max(1);
     let effective = if on {
@@ -956,8 +1242,11 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
     } else {
         requested
     };
-    let key = 1 + u32::from(on) * 8 + effective;
-    if GIVEN.load(Relaxed) == key {
+    let key = dlssg_key(on, effective, retain);
+    let (last_key, last_formats) = *given();
+    let formats = formats.or(last_formats)
+        .unwrap_or_else(|| normalize_dlssg_formats(DXGI_FORMAT(0), DXGI_FORMAT(0), DXGI_FORMAT(0)));
+    if last_key == key && last_formats == Some(formats) {
         return Some(effective);
     }
     let viewport = viewport();
@@ -967,7 +1256,7 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
             base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
             mode: u32::from(on),
             num_frames_to_generate: try_count,
-            flags: RETAIN_RESOURCES_WHEN_OFF,
+            flags: if retain { RETAIN_RESOURCES_WHEN_OFF } else { 0 },
             dynamic_res_width: 0,
             dynamic_res_height: 0,
             num_back_buffers: 0,
@@ -975,11 +1264,11 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
             mvec_depth_height: 0,
             color_width: 0,
             color_height: 0,
-            color_buffer_format: 0,
-            mvec_buffer_format: 0,
-            depth_buffer_format: 0,
-            hudless_buffer_format: 0,
-            ui_buffer_format: 0,
+            color_buffer_format: formats.color,
+            mvec_buffer_format: formats.mvec,
+            depth_buffer_format: formats.depth,
+            hudless_buffer_format: formats.hudless,
+            ui_buffer_format: formats.ui,
             on_error_callback: std::ptr::null(),
             reserved15: 2,
             queue_parallelism_mode: 0,
@@ -997,8 +1286,8 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
                     "Streamline: stepped DLSS-G generated frame count down to what this card supports"
                 );
             }
-            GIVEN.store(1 + u32::from(on) * 8 + try_count, Relaxed);
-            tracing::debug!(on, count = try_count, result, "Streamline: DLSS-G options given");
+            *given() = (dlssg_key(on, try_count, retain), Some(formats));
+            tracing::debug!(on, retain, count = try_count, result, "Streamline: DLSS-G options given");
             return Some(try_count);
         }
         if on && try_count > 1 {
@@ -1015,14 +1304,14 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
 /// retries without calling `slDLSSGSetOptions` twice on the same frame (#227).
 ///
 /// This frame calls `slDLSSGSetOptions(Off)` once and leaves `GIVEN` in the off
-/// state; the next present's `dlssg(true, count)` call sees `GIVEN != on` and
+/// state; the next present's `dlssg(Some(formats), count, true)` call sees `GIVEN != on` and
 /// re-enables DLSS-G cleanly on frame N+1. Returns the count for that next
 /// request, or `None` if Streamline is unavailable or refused the off call.
 pub(crate) fn dlssg_rearm(count: u32) -> Option<u32> {
     // A failed off call must also invalidate the cached on state so the
     // next present retries instead of reporting a cache hit.
-    GIVEN.store(0, Relaxed);
-    dlssg(false, 1)?;
+    given().0 = 0;
+    dlssg(None, 1, true)?;
     let requested = count.clamp(1, 3);
     let cap = STEPPED_DOWN_MAX.load(Relaxed);
     Some(if cap > 0 { requested.min(cap) } else { requested })
@@ -1035,8 +1324,8 @@ pub(crate) fn resizing() {
     if !active() {
         return;
     }
-    let _ = dlssg(false, 1);
-    GIVEN.store(0, Relaxed);
+    let _ = dlssg(None, 1, true);
+    given().0 = 0;
 }
 
 /// Whether Streamline reported DLSS-G VSync support (`is_vsync_support_available`):
@@ -1103,7 +1392,131 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn normalize_dlssg_formats_preserves_typed_sdr_hdr10_and_scrgb() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        for (raw, typed) in [
+            (DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM),
+            (DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM),
+            (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
+            (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB),
+            (DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM),
+            (DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT),
+        ] {
+            for color in [raw, typed] {
+                let formats = super::normalize_dlssg_formats(color, DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R32_TYPELESS);
+                assert_eq!(formats.color, typed.0 as u32);
+                assert_eq!(formats.hudless, formats.color);
+                assert_eq!(formats.ui, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+                assert_eq!(formats.mvec, DXGI_FORMAT_R16G16_FLOAT.0 as u32);
+                assert_eq!(formats.depth, DXGI_FORMAT_R32_FLOAT.0 as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_dlssg_formats_handles_unknown_and_depth_stencil_views() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let unknown = DXGI_FORMAT_UNKNOWN;
+        let defaults = super::normalize_dlssg_formats(unknown, unknown, unknown);
+        assert_eq!(defaults.color, DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32);
+        assert_eq!(defaults.depth, DXGI_FORMAT_D32_FLOAT.0 as u32);
+        assert_eq!(defaults.mvec, DXGI_FORMAT_R16G16_FLOAT.0 as u32);
+        for (raw, typed) in [
+            (DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT),
+            (DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT),
+            (DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_D16_UNORM),
+        ] {
+            let formats = super::normalize_dlssg_formats(unknown, DXGI_FORMAT_R32G32_TYPELESS, raw);
+            assert_eq!(formats.mvec, DXGI_FORMAT_R32G32_FLOAT.0 as u32);
+            assert_eq!(formats.depth, typed.0 as u32);
+        }
+    }
+
+    #[test]
+    fn pause_cannot_suppress_a_release() {
+        for count in 1..=3 {
+            assert_ne!(super::dlssg_key(false, count, true), super::dlssg_key(false, count, false));
+            for retain in [false, true] {
+                assert_eq!(super::dlssg_key(true, count, retain), 9 + count);
+            }
+        }
+    }
+
     use super::{dlss_int8_ini, dlss_int8_modes};
+
+    #[test]
+    fn reflex_marker_optimization_requires_explicit_opt_in() {
+        assert!(!super::parse_markers_opt(None));
+        for value in ["0", "false", "off", "", "unknown"] {
+            assert!(!super::parse_markers_opt(Some(value)), "{value:?}");
+        }
+        for value in ["1", "on", "ON", "true", "TRUE", " 1 "] {
+            assert!(super::parse_markers_opt(Some(value)), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn multiplier_mask_does_not_define_residency() {
+        assert!(!super::unlocker_multiplier(false, None));
+        assert!(super::unlocker_multiplier(true, None));
+        assert!(super::unlocker_multiplier(true, Some("0")));
+        assert!(!super::unlocker_multiplier(true, Some(" 1 ")));
+    }
+
+    #[test]
+    fn support_error_keeps_the_probe_result_and_only_its_remedy() {
+        for (code, hint) in [
+            (2, "NVIDIA driver"),
+            (3, "Update Windows"),
+            (4, "hardware-accelerated GPU scheduling"),
+            (6, "No supported GPU"),
+            (7, "Selected GPU unsupported"),
+            (123, "launcher.log"),
+        ] {
+            let reason = super::support_error(code);
+            assert!(reason.starts_with(&format!("slIsFeatureSupported result {code} - ")));
+            assert!(reason.contains(hint));
+            assert_eq!(reason.contains("GPU scheduling"), code == 4);
+        }
+    }
+
+    #[test]
+    fn streamline_falls_back_only_on_cache_access_denial() {
+        use std::io::ErrorKind::{Interrupted, NotFound, PermissionDenied};
+        use std::path::Path;
+        let path = Path::new(r"C:\ProgramData\NVIDIA\NGX\models");
+        let blocked = super::check_ngx_path(path, |_| Err(PermissionDenied.into()));
+        assert!(blocked.unwrap_err().contains("NGX"));
+        assert!(super::check_ngx_path(path, |_| Err(Interrupted.into())).is_ok());
+        // A new driver installation may have no models folder yet.
+        assert!(super::check_ngx_path(path, |_| Err(NotFound.into())).is_ok());
+        assert!(super::check_ngx_path(path, |p| Ok(p.to_owned())).is_ok());
+    }
+
+    #[test]
+    fn missing_leaf_still_checks_the_nearest_existing_parent() {
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        use std::path::Path;
+        let path = Path::new(r"C:\ProgramData\NVIDIA\NGX\models");
+        let result = super::check_ngx_path(path, |p| {
+            Err(if p == path {
+                NotFound
+            } else {
+                PermissionDenied
+            }
+            .into())
+        });
+        assert!(result.is_err());
+        // No higher-level probe if the requested folder itself resolved.
+        assert!(
+            super::check_ngx_path(path, |p| {
+                assert_eq!(p, path);
+                Ok(p.to_owned())
+            })
+            .is_ok()
+        );
+    }
 
     #[test]
     fn dlss_int8_accepts_modes_and_aliases_case_insensitively() {

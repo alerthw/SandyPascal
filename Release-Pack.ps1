@@ -9,7 +9,7 @@
   via streaming Windows Schannel curl.exe --http1.1 with starter-asset cleanup.
 #>
 param(
-    [string]$Version = "1.1.4",
+    [string]$Version = "2.0.0",
     [string]$Tag = "v$Version",
     [string]$Dependencies = "",
     [string]$ViceHookDll = "",
@@ -27,7 +27,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $root = $PSScriptRoot
 $parent = Split-Path -Parent $root
 if ([string]::IsNullOrWhiteSpace($Dependencies)) {
-    $Dependencies = if ($env:SP_DEPENDENCIES_DIR) { $env:SP_DEPENDENCIES_DIR } else { Join-Path $parent '.vodka-sandypascal\dist\v0.5.5-sandypascal' }
+    $Dependencies = if ($env:SP_DEPENDENCIES_DIR) { $env:SP_DEPENDENCIES_DIR } else { Join-Path $parent '.vodka-sandypascal\dist\v2.0.0-sandypascal' }
 }
 if ([string]::IsNullOrWhiteSpace($ViceHookDll)) {
     $ViceHookDll = if ($env:SP_VICEHOOK_DLL) { $env:SP_VICEHOOK_DLL } else { Join-Path $parent 'SandyPascal-Studio\runtime\mods\ViceHook.dll' }
@@ -92,7 +92,7 @@ Copy-Item -LiteralPath (Join-Path $root 'README.ru.md') -Destination (Join-Path 
 Copy-Item -LiteralPath (Join-Path $root 'CHANGELOG.md') -Destination (Join-Path $stage 'CHANGELOG.md') -Force
 
 # Core runtime dependencies
-foreach ($item in @('D3D12', 'SDL3.dll', 'shader-replace', 'fsr', 'cs-names.tsv', 'sdl3-license.txt', 'd3d12.dll')) {
+foreach ($item in @('D3D12', 'SDL3.dll', 'shader-replace', 'fsr', 'cs-names.tsv', 'sdl3-license.txt', 'd3d12.dll', 'ambient-live.txt')) {
     $src = Join-Path $Dependencies $item
     if (-not (Test-Path -LiteralPath $src)) { throw "Missing runtime dependency: $src" }
     Copy-Item -LiteralPath $src -Destination (Join-Path $stage 'runtime') -Recurse -Force
@@ -146,9 +146,12 @@ $mustExist = @(
     'runtime\mods\ViceHook.dll',
     'runtime\mods\SandyTelemetry.asi',
     'runtime\meshemu\tools\meshemu-conv.exe',
+    'runtime\meshemu\tools\dxcompiler.dll',
     'runtime\meshemu\corner.txt',
     'runtime\meshemu\batch.txt',
-    'runtime\meshemu\fast-nn.txt',
+    'runtime\meshemu\skip.txt',
+    'runtime\meshemu\wave-reads-all.txt',
+    'runtime\ambient-live.txt',
     'telemetry\NOTICE.md'
 )
 foreach ($rel in $mustExist) {

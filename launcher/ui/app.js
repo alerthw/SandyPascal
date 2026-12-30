@@ -58,6 +58,7 @@
     global_illumination_quality: ['Глобальное освещение (GI)', 'Качество ScreenProbes / GI', 'lighting'],
     graphics_quality_preset: ['Базовый пресет графики', 'Внутренний пресет движка (0–3)', 'picture'],
     lighting_quality: ['Качество освещения', 'Проходы локального и прямого света', 'lighting'],
+    lighting_preset: ['Пресет освещения (День / Ночь)', 'Живой пресет непрямого света ambient-live.txt', 'lighting'],
     local_shadow_quality: ['Качество локальных теней', 'Тени от фонарей, фар и ламп', 'lighting'],
     mirror_quality: ['Качество зеркал', 'Отражения в зеркалах и стёклах', 'lighting'],
     particle_quality: ['Качество частиц', 'Дым, искры, брызги и взрывы', 'world'],
@@ -165,6 +166,8 @@
     xess: 'Intel XeSS',
     rcas: 'AMD RCAS',
     cas: 'AMD CAS',
+    'day / indoor': 'День / Интерьер',
+    'night / contrast': 'Ночь / Контраст',
   };
 
   const RU_CTRL = {
@@ -285,6 +288,69 @@
       showToast(err.message);
     }
   });
+
+  let preparePoll = null;
+  function stopPreparePoll() {
+    if (preparePoll) { clearInterval(preparePoll); preparePoll = null; }
+  }
+  async function pollPrepareStatus() {
+    try {
+      const st = await invoke('prepare_status');
+      const out = el('check-output');
+      const lines = (st.lines || []).join('\n');
+      if (out) {
+        out.textContent = lines || st.summary || 'Выполняется прекомпиляция…';
+        out.scrollTop = out.scrollHeight;
+      }
+      const cancelBtn = el('cancel-prepare');
+      if (cancelBtn) cancelBtn.hidden = !st.running;
+      if (!st.running) {
+        stopPreparePoll();
+        const btn = el('btn-prepare-shaders');
+        if (btn) btn.disabled = false;
+        if (st.ok === true) showToast('Прекомпиляция шейдеров завершена');
+        await refreshStatus();
+      }
+    } catch {
+      stopPreparePoll();
+    }
+  }
+  const prepBtn = el('btn-prepare-shaders');
+  if (prepBtn) {
+    prepBtn.onclick = async () => {
+      const mode = el('prepare-mode')?.value || 'balanced';
+      el('tools').close();
+      prepBtn.disabled = true;
+      report('Оффлайн прекомпиляция шейдеров', 'Запуск оффлайн-прекомпиляции (' + mode + ')…', false, false);
+      const cancelBtn = el('cancel-prepare');
+      if (cancelBtn) cancelBtn.hidden = false;
+      try {
+        await invoke('prepare_shaders', { mode });
+        stopPreparePoll();
+        preparePoll = setInterval(pollPrepareStatus, 650);
+        await pollPrepareStatus();
+      } catch (err) {
+        if (cancelBtn) cancelBtn.hidden = true;
+        el('check-output').textContent = '[ОШИБКА]\n' + err.message;
+        prepBtn.disabled = false;
+      }
+    };
+  }
+  const cancelPrepBtn = el('cancel-prepare');
+  if (cancelPrepBtn) {
+    cancelPrepBtn.onclick = async () => {
+      cancelPrepBtn.disabled = true;
+      try {
+        await invoke('cancel_prepare');
+        showToast('Остановка прекомпиляции…');
+        await pollPrepareStatus();
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        cancelPrepBtn.disabled = false;
+      }
+    };
+  }
 
   document.getElementById('btn-check').addEventListener('click', async () => {
     el('tools').close();
@@ -785,6 +851,8 @@
     el('check-output').textContent=text;
     el('release').hidden=!release;
     el('accept-update').hidden=!install;
+    const cancelBtn = el('cancel-prepare');
+    if (cancelBtn) cancelBtn.hidden = true;
     if(!modal.open) modal.showModal();
   }
   el('close-report').onclick=()=>modal.close();

@@ -6,7 +6,7 @@
 //! Ported from Darner / bandaid (`hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -18,7 +18,13 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
-static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The presenter serializes creation and resize. Publish one result for
+/// the title, F10 and compositors.
+const PENDING: u8 = 0;
+const NOT_TEN_BIT: u8 = 1;
+const REFUSED: u8 = 2;
+const ACTIVE: u8 = 3;
+static SWAP_CHAIN: AtomicU8 = AtomicU8::new(PENDING);
 /// Setting override from `settings.ini` (`0` = unset, `1` = off, `2` = on).
 static HDR_ASKED: AtomicU8 = AtomicU8::new(0);
 
@@ -47,32 +53,121 @@ fn asked_on(value: &str) -> bool {
 
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
 pub fn hdr_active() -> bool {
-    HDR_ACTIVE.load(Ordering::Relaxed)
+    SWAP_CHAIN.load(Ordering::Relaxed) == ACTIVE
+}
+
+/// The title uses this answer to choose its picture format. Allow HDR before
+/// the first 10-bit picture, including during an 8-bit startup screen.
+pub fn title_display_info() -> Option<[f32; 3]> {
+    let info = display_info()?;
+    title_info(info, SWAP_CHAIN.load(Ordering::Relaxed))
+}
+
+fn title_info(info: [f32; 3], state: u8) -> Option<[f32; 3]> {
+    (state != REFUSED).then_some(info)
+}
+
+/// Remember a refusal across the resulting SDR pictures. A new 10-bit
+/// chain always negotiates against display_info, even after a refusal.
+fn chain_after(before: u8, display: bool, ten_bit: bool, ok: bool) -> u8 {
+    match (display, ten_bit, ok) {
+        (false, ..) => PENDING,
+        (true, true, true) => ACTIVE,
+        (true, true, false) => REFUSED,
+        (true, false, _) if before == REFUSED => REFUSED,
+        (true, false, _) => NOT_TEN_BIT,
+    }
+}
+
+/// Why HDR10 output is not active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoHdr10 {
+    /// Not opted in.
+    NotAsked,
+    /// The display could not be queried through DXGI.
+    NoDisplay,
+    /// Windows HDR was off on the display at the game's start.
+    WindowsHdrOff,
+    /// The title's picture is not 10-bit.
+    NotTenBit,
+    /// The swap chain refused the HDR10 colour space.
+    Refused,
 }
 
 /// Status string for the in-game F10 settings menu.
 pub fn status() -> String {
-    if hdr_active() {
-        format!("Active: HDR10 (paper white {:.0} nits).", paper_white())
-    } else if hdr_enabled() {
-        "Requested, but Windows HDR is off on this display (running SDR).".into()
-    } else {
-        String::new()
+    let state = SWAP_CHAIN.load(Ordering::Relaxed);
+    let why = match state {
+        NOT_TEN_BIT => Some(NoHdr10::NotTenBit),
+        REFUSED => Some(NoHdr10::Refused),
+        _ => display_query().err(),
+    };
+    status_text(state == ACTIVE, why, paper_white())
+}
+
+/// The status text for HDR10 being `active`, or not for `why` (`None`: no
+/// swap chain yet).
+fn status_text(active: bool, why: Option<NoHdr10>, paper_white: f32) -> String {
+    if active {
+        return format!("Active: HDR10 (paper white {paper_white:.0} nits).");
+    }
+    match why {
+        None | Some(NoHdr10::NotAsked) => String::new(),
+        Some(NoHdr10::NoDisplay) => "Requested, but the display could not be queried (running SDR).".into(),
+        Some(NoHdr10::WindowsHdrOff) => {
+            "Windows HDR was off at startup. Restart after turning it on.".into()
+        }
+        Some(NoHdr10::NotTenBit) => "The current picture is not 10-bit (running SDR).".into(),
+        Some(NoHdr10::Refused) => "The swap chain refused HDR10 (running SDR). Restart to try again.".into(),
     }
 }
 
-/// SDR UI paper white brightness in nits on an HDR10 output (`LARP_HDR_PAPER_WHITE`, 80..=500, default 150).
+/// SDR UI paper white brightness in nits on an HDR10 output, 80..=500:
+/// `LARP_HDR_PAPER_WHITE`, else the `hdr_paper_white` setting, else
+/// `DARNER_HDR_PAPER_WHITE`, else 150. Read at every use, so a change from
+/// the F10 menu shows from the next frame.
 pub fn paper_white() -> f32 {
-    static NITS: OnceLock<f32> = OnceLock::new();
-    *NITS.get_or_init(|| {
-        std::env::var("LARP_HDR_PAPER_WHITE")
-            .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(150.0)
-            .clamp(80.0, 500.0)
+    let (larp, darner) = paper_white_env();
+    let asked = match PAPER_WHITE_ASKED.load(Ordering::Relaxed) {
+        0 => None,
+        bits => Some(f32::from_bits(bits)),
+    };
+    larp.or(asked).or(darner).unwrap_or(150.0)
+}
+
+fn paper_white_env() -> (Option<f32>, Option<f32>) {
+    static ENV: OnceLock<(Option<f32>, Option<f32>)> = OnceLock::new();
+    *ENV.get_or_init(|| {
+        let var = |name| std::env::var(name).ok().as_deref().and_then(parse_paper_white);
+        (var("LARP_HDR_PAPER_WHITE"), var("DARNER_HDR_PAPER_WHITE"))
     })
+}
+
+/// Preserve the model's pre-slider exposure for the whole run. A live HUD
+/// adjustment must not change the neural renderer's input or its history.
+pub(crate) fn scene_paper_white() -> f32 {
+    let (larp, darner) = paper_white_env();
+    larp.or(darner).unwrap_or(150.0)
+}
+
+/// The paper white asked for by `settings.ini` or the F10 menu, as `f32`
+/// bits (`0`: none).
+static PAPER_WHITE_ASKED: AtomicU32 = AtomicU32::new(0);
+
+/// Sets the paper white from `settings.ini` or the F10 menu (`None`: the
+/// default). `LARP_HDR_PAPER_WHITE` wins over it.
+pub fn ask_paper_white(nits: Option<f32>) {
+    let bits = nits.and_then(held_paper_white).map_or(0, f32::to_bits);
+    PAPER_WHITE_ASKED.store(bits, Ordering::Relaxed);
+}
+
+/// A paper white given as text: a finite number of nits, held to 80..=500.
+pub fn parse_paper_white(text: &str) -> Option<f32> {
+    text.trim().parse::<f32>().ok().and_then(held_paper_white)
+}
+
+fn held_paper_white(nits: f32) -> Option<f32> {
+    nits.is_finite().then(|| nits.clamp(80.0, 500.0))
 }
 
 /// SMPTE ST 2084 constants.
@@ -148,14 +243,19 @@ fn metadata([min, max, max_full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
 /// HDR10 is opted in and the Windows display is in HDR mode.
 pub fn display_info() -> Option<[f32; 3]> {
-    static INFO: OnceLock<Option<[f32; 3]>> = OnceLock::new();
+    display_query().ok()
+}
+
+/// [`display_info`], or why there is none.
+fn display_query() -> Result<[f32; 3], NoHdr10> {
+    static INFO: OnceLock<Result<[f32; 3], NoHdr10>> = OnceLock::new();
     *INFO.get_or_init(|| {
         if !hdr_enabled() {
-            return None;
+            return Err(NoHdr10::NotAsked);
         }
         let Some(d) = output_desc() else {
             tracing::warn!("HDR: could not query DXGI output; falling back to SDR");
-            return None;
+            return Err(NoHdr10::NoDisplay);
         };
         tracing::info!(
             color_space = d.ColorSpace.0,
@@ -169,7 +269,7 @@ pub fn display_info() -> Option<[f32; 3]> {
                 color_space = d.ColorSpace.0,
                 "HDR: Windows display is not in HDR mode; falling back to SDR"
             );
-            return None;
+            return Err(NoHdr10::WindowsHdrOff);
         }
         let override_max = std::env::var("LARP_HDR_MAX_NITS")
             .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
@@ -195,24 +295,30 @@ pub fn display_info() -> Option<[f32; 3]> {
             max = m;
             max_full = max_full.min(m);
         }
-        Some([min, max, max_full])
+        Ok([min, max, max_full])
     })
 }
 
 /// Configures the swap chain color space for HDR10 when HDR10 is active
 /// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
 pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
-    let want_hdr = display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    let display = display_info();
+    let ten_bit = format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    let want_hdr = display.is_some() && ten_bit;
     let cs = if want_hdr {
         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
     } else {
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
     };
-    let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
-    HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
+    // The title draws SDR for the rest of the run after a refusal, so one
+    // passing failure must not decide it.
+    let set = || unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
+    let ok = set() || (want_hdr && set());
+    let before = SWAP_CHAIN.load(Ordering::Relaxed);
+    SWAP_CHAIN.store(chain_after(before, display.is_some(), ten_bit, ok), Ordering::Relaxed);
     if want_hdr {
         if ok {
-            if let (Some(info), Ok(sc4)) = (display_info(), swap_chain.cast::<IDXGISwapChain4>()) {
+            if let (Some(info), Ok(sc4)) = (display, swap_chain.cast::<IDXGISwapChain4>()) {
                 let m = metadata(info);
                 // SAFETY: our live swap chain; the struct's own bytes (plain integers).
                 let set = unsafe {
@@ -272,6 +378,41 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_holds_until_a_ten_bit_picture_asks_again() {
+        let info = [0.001, 1000.0, 400.0];
+        assert_eq!(title_info(info, PENDING), Some(info));
+        let startup = chain_after(PENDING, true, false, true);
+        assert_eq!(startup, NOT_TEN_BIT);
+        assert_eq!(title_info(info, startup), Some(info));
+
+        let refused = chain_after(startup, true, true, false);
+        assert_eq!(title_info(info, refused), None);
+        let fallback = chain_after(refused, true, false, true);
+        assert_eq!(title_info(info, fallback), None);
+        let recovered = chain_after(fallback, true, true, true);
+        assert_eq!(recovered, ACTIVE);
+        assert_eq!(title_info(info, recovered), Some(info));
+        assert_eq!(chain_after(recovered, true, true, false), REFUSED);
+        assert_eq!(chain_after(recovered, true, false, true), NOT_TEN_BIT);
+        assert_eq!(chain_after(refused, false, true, true), PENDING);
+    }
+
+    #[test]
+    fn hdr_status_says_why_hdr10_is_not_active() {
+        assert_eq!(status_text(true, None, 203.0), "Active: HDR10 (paper white 203 nits).");
+        assert_eq!(status_text(false, None, 203.0), "");
+        assert_eq!(status_text(false, Some(NoHdr10::NotAsked), 203.0), "");
+        for (why, says) in [
+            (NoHdr10::NoDisplay, "could not be queried"),
+            (NoHdr10::WindowsHdrOff, "was off at startup"),
+            (NoHdr10::NotTenBit, "not 10-bit"),
+            (NoHdr10::Refused, "refused HDR10"),
+        ] {
+            assert!(status_text(false, Some(why), 203.0).contains(says), "{why:?}");
+        }
+    }
+
+    #[test]
     fn an_hdr_display_is_picked_before_the_first() {
         assert_eq!(pick_output(&[false, true, true], |&h| h), Some(1));
         assert_eq!(pick_output(&[false, false], |&h| h), Some(0));
@@ -285,6 +426,24 @@ mod tests {
         }
         for v in ["", "0", " 0 ", "off", "false"] {
             assert!(!asked_on(v), "{v:?} does not");
+        }
+    }
+
+    #[test]
+    fn paper_white_follows_the_setting_and_is_held_in_range() {
+        for (text, nits) in [("203", Some(203.0)), (" 40 ", Some(80.0)), ("1000", Some(500.0))] {
+            assert_eq!(parse_paper_white(text), nits, "{text:?}");
+        }
+        for text in ["", "bright", "NaN", "inf"] {
+            assert_eq!(parse_paper_white(text), None, "{text:?}");
+        }
+        if std::env::var_os("LARP_HDR_PAPER_WHITE").is_some() || std::env::var_os("DARNER_HDR_PAPER_WHITE").is_some() {
+            return;
+        }
+        for (asked, nits) in [(Some(203.0), 203.0), (Some(1e9), 500.0), (Some(f32::NAN), 150.0), (None, 150.0)] {
+            ask_paper_white(asked);
+            assert_eq!(paper_white(), nits, "{asked:?}");
+            assert_eq!(scene_paper_white(), 150.0);
         }
     }
 }

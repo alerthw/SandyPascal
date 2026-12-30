@@ -115,6 +115,7 @@ impl At {
 /// +0x38 the GPU address or record. `init` (`rage_buffer_init_data`): +0 a
 /// source, +8 its bytes, +0x10 memory to make the buffer at.
 extern "system" fn create(buf: usize, init: usize) -> u64 {
+    let _here = larp_gpu::chain::Place::Buffers.here();
     let wcheap = WCHEAP_CREATES.load(Ordering::Relaxed);
     // SAFETY: the buffer the title passed, alive for this call, and its
     // initial data if not null.

@@ -49,14 +49,83 @@ pub struct BindReport {
     pub missing: Vec<MissingImport>,
 }
 
+/// Whether this processor lacks instructions the title's own code uses (it was
+/// compiled for Zen 2), so that its images must be translated first
+/// (`tools/ivb`). `LARP_IVB=1` takes the translated images on any processor, to
+/// test them; `LARP_IVB=0` never does.
+pub fn needs_translated_images() -> bool {
+    use std::sync::OnceLock;
+    static NEEDS: OnceLock<bool> = OnceLock::new();
+    // SandyPascal's native on-the-fly AVX1 AOT translator (`cpu_compat.rs`) handles
+    // Sandy Bridge / Ivy Bridge automatically without offline Python-translated images.
+    // Keep pre-translated IVB images strictly opt-in via `LARP_IVB=1`.
+    *NEEDS.get_or_init(|| matches!(std::env::var("LARP_IVB").as_deref().map(str::trim), Ok("1")))
+}
+
+/// Reserves the TLS slots 32 to 47 (`TEB` offsets `0x1580..0x1600`, 128 bytes
+/// per thread), where the translated images' code keeps its scratch values.
+/// Called first thing in `main`, before anything else takes TLS slots; does
+/// nothing on a processor that runs the title's code as it is.
+pub fn reserve_translation_scratch() {
+    use std::sync::Once;
+    use windows_sys::Win32::System::Threading::{TLS_OUT_OF_INDEXES, TlsAlloc, TlsFree};
+
+    static INIT: Once = Once::new();
+    if !needs_translated_images() {
+        return;
+    }
+    INIT.call_once(|| {
+        let mut lower = Vec::new();
+        let mut owned = 0usize;
+        while owned < 16 {
+            // SAFETY: plain Win32 TLS slot allocation.
+            let slot = unsafe { TlsAlloc() };
+            assert_ne!(slot, TLS_OUT_OF_INDEXES, "no TLS slots left for the translated images");
+            if (32..48).contains(&slot) {
+                owned += 1;
+            } else {
+                assert!(slot < 32, "another program's DLL took a TLS slot the translated images need");
+                lower.push(slot);
+            }
+        }
+        for slot in lower {
+            // SAFETY: a slot allocated above and used by nobody.
+            unsafe { TlsFree(slot) };
+        }
+    });
+}
+
+/// The translated image of the build whose original bytes hash to `hash`: in
+/// `LARP_IVB_DIR`, or in `dir`.
+fn translated_image(hash: &blake3::Hash, dir: &Path) -> Option<PathBuf> {
+    let name = format!("victory-ivb-{}.dll", &hash.to_hex()[..16]);
+    let own = std::env::var_os("LARP_IVB_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+    own.into_iter().chain([dir.to_owned()]).map(|folder| folder.join(&name)).find(|path| path.is_file())
+}
+
 /// Writes the prepared copy into `dir` and maps it with the Windows loader.
 ///
 /// `dir` receives derived game data, so it must be outside the repository.
 pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     larp_core::ensure_outside_repo(dir)?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let path = dir.join(prepared.file_name());
-    write_if_changed(&path, &prepared.bytes)?;
+    let path = if needs_translated_images() {
+        reserve_translation_scratch();
+        // The title's own code would stop at its first AVX2 instruction, and
+        // its exception handling then waits for ever without a window.
+        let Some(path) = translated_image(&prepared.original_hash, dir) else {
+            bail!(
+                "this processor lacks instructions the game uses (AVX2 and others), and the game's files have not \
+                 been translated for it yet: run tools\\ivb\\make-ivb-images.cmd once"
+            );
+        };
+        tracing::info!(path = %path.display(), "title image: translated for a processor without AVX2");
+        path
+    } else {
+        let path = dir.join(prepared.file_name());
+        write_if_changed(&path, &prepared.bytes)?;
+        path
+    };
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: `wide` is a NUL-terminated path. The image has no entry point
@@ -83,14 +152,14 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if !loaded.info.is_dll() {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+    } else {
+        // Title DLLs are not patched by main-image hooks, so translate them for
+        // non-AVX2 CPUs as soon as they are mapped (before any DllMain / call).
+        // SAFETY: just mapped, no code inside this DLL has run yet.
+        unsafe { crate::cpu_compat::prepare(module.cast(), loaded.info.size_of_image) }?;
     }
     // SAFETY: just mapped, and no title code has run.
     unsafe { crate::console_insn::patch_clzero_loops(loaded.base(), &loaded.info) }?;
-    if loaded.info.is_dll() {
-        // The main executable is prepared after VODKA installs its detours.
-        // SAFETY: this DLL is mapped and has not run any guest code.
-        unsafe { crate::cpu_compat::prepare(module.cast(), loaded.info.size_of_image) }?;
-    }
     tracing::debug!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),
@@ -112,7 +181,8 @@ pub fn load_title_dlls(
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
-    let dirs = (title_dir, cache_dir);
+    let title_dir = canonical_title_dir(title_dir);
+    let dirs = (title_dir.as_path(), cache_dir);
     map_imports(main, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
     Ok(loaded)
 }
@@ -128,7 +198,8 @@ pub fn load_title_dll(
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
-    let dirs = (title_dir, cache_dir);
+    let title_dir = canonical_title_dir(title_dir);
+    let dirs = (title_dir.as_path(), cache_dir);
     map_dll(name, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
     Ok(loaded)
 }
@@ -146,6 +217,65 @@ fn map_imports(
     Ok(())
 }
 
+/// The canonical title folder, resolved once per entry point so that
+/// [`map_dll`] can check each file against it without re-resolving.
+fn canonical_title_dir(title_dir: &Path) -> PathBuf {
+    std::fs::canonicalize(title_dir).unwrap_or_else(|_| title_dir.to_path_buf())
+}
+
+/// The flat file name in the title folder that `name` refers to,
+/// lowercased, or `None` if `name` is a path rather than a file name.
+///
+/// Title DLLs sit beside the executable: PE import names are bare file
+/// names, and `LoadLibrary` names reach us already stripped to theirs.
+/// Anything with a separator, a drive prefix, a trailing dot or space,
+/// or a `.`/`..` component other than a leading `./` is not a title DLL,
+/// so a crafted import
+/// cannot escape the folder or defeat the `seen` guard in [`map_dll`]
+/// with spellings like `./a.dll` beside `a.dll`.
+fn normalize_title_dll_name(name: &str) -> Option<String> {
+    let mut name = name;
+    while let Some(rest) = name.strip_prefix("./").or_else(|| name.strip_prefix(".\\")) {
+        name = rest;
+    }
+    if name.is_empty() || name == "." || name == ".." || name.ends_with(['.', ' ']) {
+        return None;
+    }
+    if name.bytes().any(|b| matches!(b, b'/' | b'\\' | b':')) {
+        return None;
+    }
+    Some(name.to_ascii_lowercase())
+}
+
+/// The file that `name` (from [`normalize_title_dll_name`]) names in the
+/// canonical title folder `title_dir`, or `None` if there is none.
+///
+/// `title_dir` was canonicalized once by the entry points. A file that
+/// resolves outside it (a symlink) is not a title DLL: it is skipped like
+/// a missing one instead of failing the whole load, so a staged or shared
+/// DLL library cannot keep the title from starting. A file deleted since
+/// the `is_file` check is missing the same way.
+fn title_dll_file(title_dir: &Path, name: &str) -> Result<Option<PathBuf>> {
+    let path = title_dir.join(name);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let canonical = match std::fs::canonicalize(&path) {
+        Ok(canonical) => canonical,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("resolving {}", path.display())),
+    };
+    if !canonical.starts_with(title_dir) {
+        tracing::warn!(
+            path = %path.display(),
+            title_dir = %title_dir.display(),
+            "title DLL resolves outside the title folder, skipped"
+        );
+        return Ok(None);
+    }
+    Ok(Some(path))
+}
+
 fn map_dll(
     name: &str,
     dirs: (&Path, &Path),
@@ -153,11 +283,15 @@ fn map_dll(
     seen: &mut HashSet<String>,
     loaded: &mut Vec<(String, LoadedImage)>,
 ) -> Result<()> {
-    let name = name.to_ascii_lowercase();
-    let path = dirs.0.join(&name);
-    if !seen.insert(name.clone()) || !wanted(&name) || !path.is_file() {
+    let Some(name) = normalize_title_dll_name(name) else {
+        return Ok(());
+    };
+    if !seen.insert(name.clone()) || !wanted(&name) {
         return Ok(());
     }
+    let Some(path) = title_dll_file(dirs.0, &name)? else {
+        return Ok(());
+    };
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
     let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
@@ -521,7 +655,7 @@ impl LoadedImage {
     /// image may be used afterwards.
     pub unsafe fn unload(self) {
         crate::threads::unmapped(self.base());
-        // SAFETY: guaranteed by the caller.
+        // SAFETY: guaranteed by the caller; no code in this module is executing.
         unsafe {
             crate::cpu_compat::unmap(self.module.cast());
             FreeLibrary(self.module);
@@ -556,4 +690,162 @@ unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), Slo
     let mut ignored = 0;
     unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{canonical_title_dir, normalize_title_dll_name, title_dll_file};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn accepts_flat_dll_names() {
+        assert_eq!(normalize_title_dll_name("a.dll").as_deref(), Some("a.dll"));
+        assert_eq!(normalize_title_dll_name("A.DLL").as_deref(), Some("a.dll"));
+        // Spellings of the same file normalize to one key for `seen`.
+        assert_eq!(
+            normalize_title_dll_name("./a.dll").as_deref(),
+            Some("a.dll")
+        );
+        assert_eq!(
+            normalize_title_dll_name(".\\a.dll").as_deref(),
+            Some("a.dll")
+        );
+        assert_eq!(
+            normalize_title_dll_name("GameInput.dll").as_deref(),
+            Some("gameinput.dll")
+        );
+        // Alternating and repeated leading separators collapse the same way.
+        assert_eq!(
+            normalize_title_dll_name(".\\./a.dll").as_deref(),
+            Some("a.dll")
+        );
+        assert_eq!(
+            normalize_title_dll_name("././a.dll").as_deref(),
+            Some("a.dll")
+        );
+        // An empty stem is an ordinary flat name; no such file ships, so it
+        // simply misses below like any other absent DLL.
+        assert_eq!(normalize_title_dll_name(".dll").as_deref(), Some(".dll"));
+    }
+
+    #[test]
+    fn rejects_escaping_or_pathed_names() {
+        for name in [
+            "../../evil.dll",
+            "..\\..\\evil.dll",
+            "../evil.dll",
+            "..\\evil.dll",
+            "/abs/evil.dll",
+            "\\abs\\evil.dll",
+            "C:\\evil.dll",
+            "C:evil.dll",
+            "//server/share/evil.dll",
+            "\\\\server\\share\\evil.dll",
+            "sub/dir.dll",
+            "sub\\dir.dll",
+            "a/b.dll",
+            // NTFS alternate data streams name a stream, not a file.
+            "a.dll:hidden",
+            // Windows strips trailing dots and spaces when opening a file.
+            "a.dll.",
+            "a.dll ",
+            ".",
+            "..",
+            "./",
+            "",
+        ] {
+            assert_eq!(normalize_title_dll_name(name), None, "{name:?}");
+        }
+    }
+
+    /// A fresh directory under the system temp folder, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("larp-title-dll-{label}-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A file symlink at `link` to `target`, or `None` where this account
+    /// may not make one (Windows without Developer Mode or elevation).
+    fn file_symlink(target: &Path, link: &Path) -> Option<()> {
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(target, link);
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link);
+        match made {
+            Ok(()) => Some(()),
+            // ERROR_PRIVILEGE_NOT_HELD
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+                || e.raw_os_error() == Some(1314) =>
+            {
+                None
+            }
+            Err(e) => panic!("creating symlink {}: {e}", link.display()),
+        }
+    }
+
+    #[test]
+    fn title_dll_symlink_resolving_outside_the_folder_is_skipped() {
+        let base = TempDir::new("escape");
+        let title = base.0.join("title");
+        let outside = base.0.join("outside");
+        std::fs::create_dir_all(&title).expect("create title dir");
+        std::fs::create_dir_all(&outside).expect("create outside dir");
+        std::fs::write(title.join("own.dll"), b"MZ").expect("write own.dll");
+        std::fs::write(outside.join("evil.dll"), b"MZ").expect("write evil.dll");
+        // What the entry points hand to `map_dll`.
+        let title = canonical_title_dir(&title);
+
+        // A plain file in the folder is a title DLL.
+        let own = title_dll_file(&title, "own.dll").expect("own.dll");
+        assert_eq!(own, Some(title.join("own.dll")));
+        // A missing one is skipped without an error.
+        assert_eq!(title_dll_file(&title, "absent.dll").expect("absent.dll"), None);
+
+        if file_symlink(&outside.join("evil.dll"), &title.join("evil.dll")).is_none() {
+            // A green run that skipped the escape case proves nothing. Let
+            // local accounts without the privilege skip, but make CI fail
+            // rather than report a pass it did not exercise.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI could not create a symlink, so the escape case did not run"
+            );
+            eprintln!("skipping the symlink cases: this account cannot create symlinks");
+            return;
+        }
+        // A link in the folder whose target is outside it is skipped.
+        assert_eq!(title_dll_file(&title, "evil.dll").expect("evil.dll"), None);
+
+        // A link that stays inside the folder is still a title DLL.
+        file_symlink(&title.join("own.dll"), &title.join("alias.dll")).expect("inner link");
+        let alias = title_dll_file(&title, "alias.dll").expect("alias.dll");
+        assert_eq!(alias, Some(title.join("alias.dll")));
+    }
+
+    #[test]
+    fn translated_images_are_found_by_the_original_hash() {
+        use super::translated_image;
+        let base = TempDir::new("ivb");
+        let dir = base.0.clone();
+        let hash = blake3::hash(b"title");
+        assert!(translated_image(&hash, &dir).is_none());
+        let path = dir.join(format!("victory-ivb-{}.dll", &hash.to_hex()[..16]));
+        std::fs::write(&path, b"x").unwrap();
+        assert_eq!(translated_image(&hash, &dir), Some(path));
+        assert!(translated_image(&blake3::hash(b"other"), &dir).is_none());
+    }
 }

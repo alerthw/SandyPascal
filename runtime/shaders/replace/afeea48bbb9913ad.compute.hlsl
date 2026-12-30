@@ -127,8 +127,8 @@ void comp_main()
         float _231 = asfloat(heap_srv_raw(_184).Load<uint>(shifted(_184, (_226 >> 2u) * 4 + 0)));
         float4 _234 = heap_rwbuf(min(asuint(asfloat(_39.Load<uint>((min((((_147 + 1920u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[min((asuint(asfloat(heap_srv_raw(_166).Load<uint>(shifted(_166, (min(_137, 2147483584u) >> 2u) * 4 + 0)))) + _117), 134217727u)];
         uint _236 = asuint(_234.x);
-        uint _242 = ((_236 & 255u) << 4u) | (12u & (((_91 & 1u) | (6u & _111)) << 2u));
-        uint _244 = (((_236 >> 8u) & 255u) << 4u) | (12u & (_91 << 1u));
+        uint _242 = ((_236 & 511u) << 4u) | (12u & (((_91 & 1u) | (6u & _111)) << 2u));
+        uint _244 = (((_236 >> 9u) & 255u) << 4u) | (12u & (_91 << 1u));
         float _245 = float(_242);
         uint _246 = asuint(_245);
         float _247 = float(_244);
@@ -166,7 +166,7 @@ void comp_main()
                 uint _323 = min((((_147 + 320u) >> 5u) << 2u), 2147483584u);
                 uint _329 = min(asuint(asfloat(_39.Load<uint>((_323 >> 2u) * 4 + 0))), 999999u);
                 uint _335 = min((((_147 + 800u) >> 5u) << 2u), 2147483584u);
-                uint _338 = _236 >> 16u;
+                uint _338 = (_236 >> 16u) | 1u;
                 float4 _344 = heap_tex2d(_311).Load(int3(uint2(_315, _278), 0u));
                 float _347 = _344.x;
                 uint _348 = asuint(_347);
@@ -664,11 +664,13 @@ void comp_main()
                             float3 rq2_origin = float3(_4042, _4041, _4039);
                             float3 rq2_direction = float3(_691, _671, _674);
                             bool rq2_hit = false;
-                            if ((_3962 < _4058) && !isnan(_3962) && !isnan(_4058) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
+                            // Clamp the ray start to +0 but keep NaN for the ordered interval test.
+                            float rq2_tmin = (_3962 > 0.0f || isnan(_3962)) ? _3962 : 0.0f;
+                            if ((rq2_tmin < _4058) && !isnan(_3962) && !isnan(_4058) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                             {
                                 uint rq2_count = 0u;
                                 RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
-                                RayDesc rq2_ray = { rq2_origin, _3962, rq2_direction, _4058 };
+                                RayDesc rq2_ray = { rq2_origin, rq2_tmin, rq2_direction, _4058 };
                                 rq2.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq2_ray);
                                 while (rq2.Proceed())
                                 {
@@ -900,11 +902,12 @@ void comp_main()
                                     float3 rq3_direction = float3(_691, _671, _674);
                                     bool rq3_hit = false;
                                     float rq3_t = 0.0f;
-                                    if ((_4045 < _7492) && !isnan(_4045) && !isnan(_7492) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
+                                    float rq3_tmin = (_4045 > 0.0f || isnan(_4045)) ? _4045 : 0.0f;
+                                    if ((rq3_tmin < _7492) && !isnan(_4045) && !isnan(_7492) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
                                     {
                                         uint rq3_count = 0u;
                                         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq3;
-                                        RayDesc rq3_ray = { rq3_origin, _4045, rq3_direction, _7492 };
+                                        RayDesc rq3_ray = { rq3_origin, rq3_tmin, rq3_direction, _7492 };
                                         rq3.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq3_ray);
                                         while (rq3.Proceed())
                                         {

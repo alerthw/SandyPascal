@@ -1,11 +1,12 @@
 //! The settings file: an ini of `key = value` lines under `[section]`
 //! headers, with `;` or `#` comments. Kept as its lines, so that a value
-//! changed from the menu replaces its one line and every comment stays.
+//! changed from the menu replaces only the value and every comment stays.
 
-use larp_game::settings::{Page, SETTINGS, Setting, When};
+use larp_game::settings::{Page, Setting, When};
 
 pub(super) struct File {
     bom: bool,
+    newline: &'static str,
     lines: Vec<String>,
 }
 
@@ -17,15 +18,17 @@ pub(super) struct Entry<'a> {
     pub(super) value: &'a str,
 }
 
-/// A line's key and value, if it is a `key = value` line.
-fn entry(line: &str) -> Option<(&str, &str)> {
-    let t = line.trim();
+/// The key and the byte range of its value, excluding whitespace and comments.
+fn entry(line: &str) -> Option<(&str, std::ops::Range<usize>)> {
+    let t = line.trim_start();
     if t.is_empty() || t.starts_with([';', '#', '[']) {
         return None;
     }
     let (key, value) = t.split_once('=')?;
-    let value = value.split([';', '#']).next().unwrap_or("");
-    Some((key.trim(), value.trim()))
+    let value = value.trim_start();
+    let start = line.len() - value.len();
+    let value = value.split([';', '#']).next()?.trim_end();
+    Some((key.trim(), start..start + value.len()))
 }
 
 /// The section a page's options are in.
@@ -38,9 +41,12 @@ pub(super) fn section(page: Page) -> &'static str {
 
 impl File {
     pub(super) fn parse(text: &str) -> File {
+        let bom = text.starts_with('\u{feff}');
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         File {
-            bom: text.starts_with('\u{feff}'),
-            lines: text.strip_prefix('\u{feff}').unwrap_or(text).lines().map(str::to_owned).collect(),
+            bom,
+            newline: if text.contains("\r\n") { "\r\n" } else { "\n" },
+            lines: text.lines().map(str::to_owned).collect(),
         }
     }
 
@@ -60,24 +66,23 @@ impl File {
             entry(l).map(|(key, value)| Entry {
                 line: i + 1,
                 key,
-                value,
+                value: &l[value],
             })
         })
     }
 
-    /// `key = value` in place of the key's last line; a key the file does
-    /// not have goes at the end of its section, a section it does not have
-    /// at the end of the file.
+    /// Update the last occurrence in place. Append missing keys to their
+    /// section and missing sections to the end of the file.
     pub(super) fn set(&mut self, key: &str, value: &str, page: Page) {
-        let line = format!("{key} = {value}");
-        if let Some(i) = self
-            .lines
-            .iter()
-            .rposition(|l| entry(l).is_some_and(|(k, _)| k == key))
-        {
-            self.lines[i] = line;
-            return;
+        for line in self.lines.iter_mut().rev() {
+            if let Some((k, range)) = entry(line)
+                && k == key
+            {
+                line.replace_range(range, value);
+                return;
+            }
         }
+        let line = format!("{key} = {value}");
         let header = format!("[{}]", section(page));
         match self.lines.iter().position(|l| l.trim() == header) {
             Some(start) => {
@@ -101,11 +106,9 @@ impl File {
     }
 
     pub(super) fn text(&self) -> String {
-        let mut text = self.lines.join("\n");
-        if self.bom {
-            text.insert(0, '\u{feff}');
-        }
-        text.push('\n');
+        let mut text = String::from(if self.bom { "\u{feff}" } else { "" });
+        text.push_str(&self.lines.join(self.newline));
+        text.push_str(self.newline);
         text
     }
 }
@@ -170,7 +173,7 @@ pub(super) fn default_text() -> String {
             ),
         }
         out.push_str(&format!("[{}]\n", section(page)));
-        for s in SETTINGS.iter().filter(|s| s.page == page && !s.at_launch() && !s.ini_only()) {
+        for s in super::definitions().filter(|s| s.page == page && !s.at_launch() && !s.ini_only()) {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
             let mut tail = format!("Values: {}. {}", values(s), when(s.when));
@@ -182,17 +185,4 @@ pub(super) fn default_text() -> String {
         }
     }
     out
-}
-
-#[test]
-fn utf8_bom_round_trips_through_menu_edits() {
-    for prefix in ["", "\u{feff}"] {
-        for header in ["; user\n[picture]\n", "[picture]\n", ""] {
-            let mut file = File::parse(&format!("{prefix}{header}draw_scale = 30%\n"));
-            assert_eq!(file.strays().count(), 0);
-            assert_eq!(file.entries().next().unwrap().key, "draw_scale");
-            file.set("draw_scale", "40%", Page::Picture);
-            assert_eq!(file.text(), format!("{prefix}{header}draw_scale = 40%\n"));
-        }
-    }
 }

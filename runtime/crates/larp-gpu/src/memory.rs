@@ -130,22 +130,13 @@ struct HeapRun {
 /// a fault, and it gets a number again).
 const IDLE_FRAMES: u64 = 8;
 
-/// Adaptive idle window for numbered title-memory copies under VRAM pressure
-/// or proactive `Copies` cap: trims idle `Copies` slots sooner so they do not
-/// hold ~1 GiB while `AliasPool` bursts or world textures spill to RAM.
-fn idle_frames_for_pressure(level: u32, copies_over_cap: bool) -> u64 {
-    match level {
-        0 if copies_over_cap => 4,
-        0 => IDLE_FRAMES,
-        1 => 3,
-        _ => 2,
-    }
-}
-
 /// Per frame: numbers given back, pages left without a copy for want of a
 /// number (diagnostics).
 static GIVEN_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static NO_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The same, never reset (the 5-second fault summary takes differences).
+static GIVEN_BACK_ALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NO_NUMBER_ALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Per frame, what the lists of shaders that read title memory by address
 /// asked of the refreshes ([`ready`]): lists that looked over the numbered
@@ -167,6 +158,42 @@ pub(crate) struct Ready {
     pub(crate) faults: u64,
     /// The view heap slot of the null view; copy `n`'s view is `n` further.
     pub(crate) base: u32,
+}
+
+/// A directory offset that fits the entry's 32 bits, or `None` where the
+/// page lies past them in its copy: sections of [`SECTION`] and 4 MiB
+/// windows keep real offsets inside, so this guards a larger copy rather
+/// than changing reachable behaviour — such a page stays unmapped (the
+/// fault path) instead of wrapping to a wrong offset in its copy.
+fn directory_offset(offset: u64) -> Option<u32> {
+    u32::try_from(offset).ok()
+}
+
+/// The direct-address path's directory offset for `offset`, or the fault
+/// it returns where the page lies past the directory's 32 bits (the page
+/// is left unmapped, so a shader naming it takes the fault path).
+fn direct_fill_offset(offset: u64) -> Result<u32, &'static str> {
+    directory_offset(offset).ok_or("past the directory's 32-bit offsets")
+}
+
+/// The `(page, offset)` pairs filling a whole copy spanning
+/// `[first, first + len)`: each page-aligned page the copy holds whole
+/// that has no copy yet (`has_copy`) and whose offset fits the directory's
+/// 32 bits. A page past them is left out, so it stays unmapped (copy
+/// number 0) instead of wrapping to a wrong offset in the copy; the last
+/// directory entry likewise stays empty.
+fn whole_copy_fills(first: u64, len: u64, has_copy: impl Fn(u64) -> bool) -> Vec<(u64, u32)> {
+    let mut fills = Vec::new();
+    let mut at = first.next_multiple_of(PAGE);
+    while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
+        if !has_copy(at / PAGE)
+            && let Some(off) = directory_offset(at - first)
+        {
+            fills.push((at / PAGE, off));
+        }
+        at += PAGE;
+    }
+    fills
 }
 
 impl Memory {
@@ -260,10 +287,31 @@ impl Memory {
         // The copy a root view at that address would get; a buffer that
         // ends inside the page is passed over for what holds all of it.
         let whole = |s: &Arc<Shadow>| s.offset_in(start).is_some_and(|_| s.left(start) >= PAGE);
+        // Failing that, a buffer that holds the page's start and ends inside
+        // it: its bytes read true, the rest of the page reads 0 as before
+        // (past the end of the copy's raw view). Seen on the 1080 Ti: one
+        // page every world frame, a 384 KiB buffer's last 33 KiB.
         let Some(shadow) = crate::shadow::find(start, 1)
             .filter(whole)
             .or_else(|| crate::shadow::find(start, PAGE).filter(whole))
+            .or_else(|| crate::shadow::find(start, 1).filter(|s| s.offset_in(start).is_some()))
         else {
+            // Once per page: what the page is, and the nearest title buffer,
+            // so a page that never gets a copy can be told apart (a texture's
+            // memory, or a buffer that starts or ends inside the page).
+            static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+            let first_time = SEEN.lock().map_or(false, |mut s| s.get_or_insert_with(Default::default).insert(page));
+            if first_time {
+                let span = |s: Option<Arc<Shadow>>| s.map(|s| { let (f, l) = s.span(); format!("{f:#x}+{l:#x}") });
+                tracing::warn!(
+                    page = format!("{start:#x}"),
+                    pieces = crate::pieces::holds(start, PAGE),
+                    texture = crate::texture::committed(start as *const u8, PAGE as usize),
+                    holding_start = ?span(crate::shadow::find(start, 1)),
+                    overlapping = ?span(crate::shadow::find(start, PAGE)),
+                    "title memory by address: no title buffer holds this whole page"
+                );
+            }
             return Err("no copy holds the page");
         };
         // SAFETY: a live buffer.
@@ -283,6 +331,7 @@ impl Memory {
             None => {
                 let Some(n) = self.number() else {
                     NO_NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    NO_NUMBER_ALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
                         tracing::warn!(
@@ -304,13 +353,9 @@ impl Memory {
                     let (first, len) = shadow.span();
                     section.map_or((first, len), |(at, n)| (first + at, n))
                 };
-                let mut at = first.next_multiple_of(PAGE);
-                while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    if self.entry(at / PAGE).0 == 0 {
-                        self.fill(at / PAGE, n as u32 + 1, (at - first) as u32);
-                        pages.push((at / PAGE) as u32);
-                    }
-                    at += PAGE;
+                for (page, off) in whole_copy_fills(first, len, |page| self.entry(page).0 != 0) {
+                    self.fill(page, n as u32 + 1, off);
+                    pages.push(page as u32);
                 }
                 self.copies[n] = Some(Numbered {
                     shadow: shadow.clone(),
@@ -324,7 +369,20 @@ impl Memory {
         };
         let offset = shadow.offset_in(start).unwrap_or(0) - section.map_or(0, |s| s.0);
         if self.entry(page).0 == 0 {
-            self.fill(page, n as u32 + 1, offset as u32);
+            let off = match direct_fill_offset(offset) {
+                Ok(off) => off,
+                Err(fault) => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::warn!(
+                            offset,
+                            "title memory by address: a page past the directory's 32-bit offsets is left unmapped"
+                        )
+                    });
+                    return Err(fault);
+                }
+            };
+            self.fill(page, n as u32 + 1, off);
             if let Some(Some(c)) = self.copies.get_mut(n) {
                 c.pages.push(page as u32);
             }
@@ -414,6 +472,7 @@ impl Memory {
         self.by_shadow.remove(&c.key());
         self.free.push(n as u32);
         GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        GIVEN_BACK_ALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The pages shaders found empty since the last frame: each gets its
@@ -443,9 +502,15 @@ impl Memory {
                 );
             }
         }
+        let mut failed: Vec<(u32, &'static str)> = Vec::new();
+        let n = pages.len() as u64;
         for page in pages {
-            let _ = self.map(u64::from(page) * PAGE);
+            if let Err(why) = self.map(u64::from(page) * PAGE) {
+                failed.push((page, why));
+            }
         }
+        let live = self.copies.iter().flatten().count();
+        fault_summary(n, &failed, live);
     }
 
     /// What a dispatch names: the copy around `address` and the 4 MiB
@@ -453,6 +518,64 @@ impl Memory {
     fn name(&mut self, address: u64) {
         let _ = self.map(address);
         let _ = self.map((address & !(CELL - 1)) + CELL);
+    }
+}
+
+/// Past the first 50 warnings, a line every 5 seconds with the pages
+/// shaders found without a copy in that time (each such read gave 0, which
+/// shows as a black texture or missing data for a frame), so faults that
+/// keep coming in the world are seen, not only those of the first seconds.
+///
+/// Also why pages found empty got no copy after (a page that keeps failing
+/// reads 0 every frame), how many copies are numbered, and how many numbers
+/// were given back or wanted in that time: whether the copies run short.
+fn fault_summary(pages: u64, failed: &[(u32, &'static str)], live: usize) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static PAGES: AtomicU64 = AtomicU64::new(0);
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    static GIVEN: AtomicU64 = AtomicU64::new(0);
+    static WANTED: AtomicU64 = AtomicU64::new(0);
+    static SINCE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    static WHY: std::sync::Mutex<Vec<(&'static str, u64, u32)>> = std::sync::Mutex::new(Vec::new());
+    PAGES.fetch_add(pages, Relaxed);
+    if pages > 0 {
+        FRAMES.fetch_add(1, Relaxed);
+    }
+    {
+        let mut why = WHY.lock().unwrap_or_else(|e| e.into_inner());
+        for &(page, reason) in failed {
+            match why.iter_mut().find(|w| w.0 == reason) {
+                Some(w) => w.1 += 1,
+                None => why.push((reason, 1, page)),
+            }
+        }
+    }
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let start = *since.get_or_insert_with(std::time::Instant::now);
+    if start.elapsed() >= std::time::Duration::from_secs(5) {
+        *since = Some(std::time::Instant::now());
+        let (pages, frames) = (PAGES.swap(0, Relaxed), FRAMES.swap(0, Relaxed));
+        let given = GIVEN_BACK_ALL.load(Relaxed);
+        let wanted = NO_NUMBER_ALL.load(Relaxed);
+        let (given, wanted) = (given - GIVEN.swap(given, Relaxed), wanted - WANTED.swap(wanted, Relaxed));
+        let why = std::mem::take(&mut *WHY.lock().unwrap_or_else(|e| e.into_inner()));
+        if pages > 0 {
+            let why = why
+                .iter()
+                .map(|(r, n, p)| format!("{r} x{n} (first {:#x})", u64::from(*p) * PAGE))
+                .collect::<Vec<_>>()
+                .join("; ");
+            tracing::info!(
+                pages,
+                frames_with_faults = frames,
+                copies = live,
+                of = COPIES,
+                given_back = given,
+                no_number = wanted,
+                no_copy_after = %if why.is_empty() { "none".to_string() } else { why },
+                "title memory by address, last 5 seconds: pages shaders found without a copy (read as 0)"
+            );
+        }
     }
 }
 
@@ -595,23 +718,6 @@ pub(crate) fn ready(
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
-        let level = crate::cardmem::pressure_level();
-        let over_cap = crate::cardmem::copies_over_cap();
-        if level >= 1 || over_cap {
-            let idle = idle_frames_for_pressure(level, over_cap);
-            let stale: Vec<usize> = m
-                .copies
-                .iter()
-                .enumerate()
-                .filter_map(|(n, c)| {
-                    let c = c.as_ref()?;
-                    (c.used.get().saturating_add(idle) <= frame).then_some(n)
-                })
-                .collect();
-            for n in stale {
-                m.give_back(n);
-            }
-        }
     }
     for &address in addresses {
         m.name(address);
@@ -727,4 +833,52 @@ pub(crate) fn ready(
         list.keep(&m.faults.0);
     }
     Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_offsets_fit_or_stay_unmapped() {
+        assert_eq!(directory_offset(0), Some(0));
+        assert_eq!(directory_offset(u64::from(u32::MAX)), Some(u32::MAX));
+        assert_eq!(directory_offset(1 << 32), None);
+        assert_eq!(directory_offset(u64::MAX), None);
+    }
+
+    /// The caller behaviour behind the conversion: a whole copy fills
+    /// only the pages whose offsets fit (page `1 << 16` sits at offset
+    /// `1 << 32`, past them, so it is not filled and stays unmapped),
+    /// skips pages that already have a copy, and never fills the last
+    /// directory entry.
+    #[test]
+    fn a_whole_copy_past_the_directory_offsets_leaves_the_page_unmapped() {
+        let fills = whole_copy_fills(0, (1 << 32) + PAGE, |_| false);
+        assert!(fills.contains(&(0, 0)));
+        assert!(fills.contains(&((1 << 16) - 1, 0xffff_0000)));
+        assert!(
+            !fills.iter().any(|&(page, _)| page == 1 << 16),
+            "the page at offset 1 << 32 stays unmapped"
+        );
+        assert_eq!(whole_copy_fills(0, 2 * PAGE, |page| page == 1), vec![(0, 0)]);
+        let last = (u64::from(MEMORY_PAGES) - 1) * PAGE;
+        assert!(whole_copy_fills(last, PAGE, |_| false).is_empty());
+    }
+
+    /// The direct-address caller returns its fault rather than a wrapped
+    /// offset, and still maps an offset that fits.
+    #[test]
+    fn the_direct_address_path_faults_past_the_directory_offsets() {
+        assert_eq!(direct_fill_offset(0), Ok(0));
+        assert_eq!(direct_fill_offset(u64::from(u32::MAX)), Ok(u32::MAX));
+        assert_eq!(
+            direct_fill_offset(1 << 32),
+            Err("past the directory's 32-bit offsets")
+        );
+        assert_eq!(
+            direct_fill_offset(u64::MAX),
+            Err("past the directory's 32-bit offsets")
+        );
+    }
 }

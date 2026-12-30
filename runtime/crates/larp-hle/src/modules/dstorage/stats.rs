@@ -112,11 +112,24 @@ mod on {
     static REFUSED: AtomicU64 = AtomicU64::new(0);
     static DEPTH: AtomicU64 = AtomicU64::new(0);
     static HEADS: HeadStats = HeadStats::new();
-    /// Microseconds: each request's wait in the queue, each status entry's
-    /// from its Submit.
-    static QUEUE_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-    static STATUS_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-    static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+    static WAITS: Mutex<Option<Interval>> = Mutex::new(None);
+
+    /// Microseconds from Submit to a worker taking a request or writing a status.
+    struct Interval {
+        since: Instant,
+        queue: Vec<u32>,
+        status: Vec<u32>,
+    }
+
+    impl Interval {
+        fn new() -> Self {
+            Self {
+                since: Instant::now(),
+                queue: Vec::new(),
+                status: Vec::new(),
+            }
+        }
+    }
 
     thread_local! {
         /// The phase this worker is in and since when, and the nanoseconds
@@ -149,14 +162,17 @@ mod on {
 
     /// A worker takes a request submitted at `queued`.
     pub(crate) fn started(queued: Stamp) {
-        push(&QUEUE_US, queued.0.elapsed().as_micros());
-        SINCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Instant::now);
+        push(&WAITS, queued, |waits| &mut waits.queue);
     }
 
-    fn push(list: &Mutex<Vec<u32>>, us: u128) {
-        list.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(us.min(u128::from(u32::MAX)) as u32);
+    fn push(
+        waits: &Mutex<Option<Interval>>,
+        stamp: Stamp,
+        list: impl FnOnce(&mut Interval) -> &mut Vec<u32>,
+    ) {
+        let us = stamp.0.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+        let mut interval = waits.lock().unwrap_or_else(|e| e.into_inner());
+        list(interval.get_or_insert_with(Interval::new)).push(us);
     }
 
     /// A worker has run `request`.
@@ -194,7 +210,7 @@ mod on {
     }
 
     pub(crate) fn status_written(submitted: Stamp) {
-        push(&STATUS_US, submitted.0.elapsed().as_micros());
+        push(&WAITS, submitted, |waits| &mut waits.status);
     }
 
     /// Requests waiting for a worker after a submission.
@@ -259,8 +275,7 @@ mod on {
     }
 
     /// Median, 99th percentile and worst, in ms, and how many.
-    fn spread(list: &Mutex<Vec<u32>>) -> String {
-        let mut us = std::mem::take(&mut *list.lock().unwrap_or_else(|e| e.into_inner()));
+    fn spread(mut us: Vec<u32>) -> String {
         if us.is_empty() {
             return "none".into();
         }
@@ -275,20 +290,27 @@ mod on {
         )
     }
 
-    /// The lines, every five seconds while requests run. An interval
-    /// starts at the first request after an idle one, else at the last
-    /// report.
+    // Take the samples before logging. A filtered debug event never evaluates
+    // its arguments. A Submit with only a status can start an interval too.
+    fn take_interval(
+        waits: &Mutex<Option<Interval>>,
+        counts: &[AtomicU64; KINDS],
+    ) -> Option<(Interval, [u64; KINDS])> {
+        let mut slot = waits.lock().unwrap_or_else(|e| e.into_inner());
+        let interval = slot.take()?;
+        let requests = counts.each_ref().map(take);
+        if requests.iter().sum::<u64>() > 0 {
+            *slot = Some(Interval::new());
+        }
+        Some((interval, requests))
+    }
+
+    /// The lines, every five seconds while requests run.
     pub(crate) fn report() {
-        let mut interval = SINCE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(since) = interval.take() else {
+        let Some((interval, requests)) = take_interval(&WAITS, &REQUESTS) else {
             return;
         };
-        let requests: [u64; KINDS] = std::array::from_fn(|k| take(&REQUESTS[k]));
-        if requests.iter().sum::<u64>() > 0 {
-            *interval = Some(Instant::now());
-        }
-        drop(interval);
-        let seconds = since.elapsed().as_secs_f64();
+        let seconds = interval.since.elapsed().as_secs_f64();
         let bytes: [u64; KINDS] = std::array::from_fn(|k| take(&BYTES[k]));
         let name = |k: usize| match k {
             0 => "plain".to_string(),
@@ -301,14 +323,14 @@ mod on {
             .map(|k| format!("{} {} ({:.1} MB)", name(k), requests[k], mb(bytes[k])))
             .collect();
         let sources = SOURCES.each_ref().map(take);
+        let failed = take(&FAILED);
         tracing::debug!(
             "dstorage requests, last {seconds:.1} s: {} ({:.1} MB of destination; file sources {}, memory {}), \
-             failed {}; by kind: {}",
+             failed {failed}; by kind: {}",
             requests.iter().sum::<u64>(),
             mb(bytes.iter().sum()),
             sources[0],
             sources[1],
-            take(&FAILED),
             kinds.join(", ")
         );
         let sizes = BY_SIZE.each_ref().map(take);
@@ -342,21 +364,45 @@ mod on {
             .collect();
         tracing::debug!(
             "dstorage time per request, ms by phase (workers busy on average {:.2}): {}",
-            busy as f64 / 1e9 / seconds,
+            busy as f64 / 1e9 / seconds.max(f64::EPSILON),
             served.join("; ")
         );
         let (waiting, running) = super::super::depth_now();
         let (max_head_bypasses, capped_starts, capped_probes) = HEADS.drain();
+        let depth = take(&DEPTH);
+        let refused = take(&REFUSED);
         tracing::debug!(
             "dstorage waits: in the queue {}; Submit to status entry {}; queue now {waiting} waiting, {running} \
-             running, most waiting after a Submit {}; staging refusals {}; \
+             running, most waiting after a Submit {depth}; staging refusals {refused}; \
              max_head_bypasses={max_head_bypasses} capped_starts={capped_starts} capped_probes={capped_probes}",
-            spread(&QUEUE_US),
-            spread(&STATUS_US),
-            take(&DEPTH),
-            take(&REFUSED)
+            spread(interval.queue),
+            spread(interval.status)
         );
         store::report();
+    }
+
+    #[test]
+    fn wait_samples_drain_between_intervals_even_without_a_read() {
+        let counts = [const { AtomicU64::new(0) }; KINDS];
+        let waits = Mutex::new(None);
+        push(&waits, Stamp::now(), |w| &mut w.status);
+        let (status_only, _) = take_interval(&waits, &counts).unwrap();
+        assert!(status_only.queue.is_empty());
+        assert_eq!(status_only.status.len(), 1);
+        assert!(take_interval(&waits, &counts).is_none());
+
+        push(&waits, Stamp::now(), |w| &mut w.queue);
+        push(&waits, Stamp::now(), |w| &mut w.status);
+        counts[0].store(1, Relaxed);
+        let (first, requests) = take_interval(&waits, &counts).unwrap();
+        assert_eq!(requests[0], 1);
+        assert_eq!(first.queue.len(), 1);
+        assert_eq!(first.status.len(), 1);
+
+        let (next, requests) = take_interval(&waits, &counts).unwrap();
+        assert_eq!(requests[0], 0);
+        assert!(next.queue.is_empty() && next.status.is_empty());
+        assert!(take_interval(&waits, &counts).is_none());
     }
 
     #[test]

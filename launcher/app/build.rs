@@ -2,6 +2,9 @@
 extern crate self as larp_game;
 #[path="../../runtime/crates/larp-game/src/settings.rs"] mod settings;
 #[path="../../runtime/crates/larp-hle/src/settings/file.rs"] mod file;
+fn definitions() -> impl Iterator<Item = &'static settings::Setting> {
+    settings::SETTINGS.iter()
+}
 fn main() {
     println!("cargo:rerun-if-changed=../ui/en.json");
     println!("cargo:rerun-if-changed=../../runtime/crates/larp-game/src/settings.rs");

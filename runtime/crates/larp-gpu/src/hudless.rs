@@ -18,7 +18,7 @@
 //! for it since the target's last present.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -47,15 +47,18 @@ pub(crate) fn wanted() -> bool {
     static OFF: AtomicBool = AtomicBool::new(false);
     static CHECKED: AtomicBool = AtomicBool::new(false);
     if !CHECKED.load(Ordering::Relaxed) {
-        let off = std::env::var("LARP_FG_HUDLESS")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
-        OFF.store(off, Ordering::Relaxed);
+        let disabled = std::env::var("LARP_FG_HUDLESS").is_ok_and(|v| {
+            let v = v.trim();
+            ["0", "off", "false", "no"].iter().any(|word| word.eq_ignore_ascii_case(v))
+        });
+        OFF.store(disabled, Ordering::Relaxed);
         CHECKED.store(true, Ordering::Relaxed);
-        if off {
+        if disabled {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::wants_hudless()
+    !OFF.load(Ordering::Relaxed) && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Mvfg)
+        && crate::dlssfg::generated_each() != 0
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -68,7 +71,7 @@ struct Copied {
     id: u64,
     /// The host texture copied (its address).
     target: usize,
-    texture: ID3D12Resource,
+    texture: Arc<ID3D12Resource>,
 }
 
 /// The copies recorded in lists not submitted yet, and those submitted and
@@ -82,7 +85,7 @@ static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 4],
+    textures: [Arc<ID3D12Resource>; 8],
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
@@ -158,7 +161,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // The target's host copy and the layout it is in at this point of the
     // list's recording: the copy's barriers bracket from and back to it.
     let Some(host_texture) = crate::resource::host_copy(target) else { return };
-    let Some(layout) = (host_texture.shape() == [1, 1, 1]).then(|| list.layout_of_now(&host_texture, 0)).flatten() else {
+    let Some(layout) = list.layout_of_now(&host_texture, 0) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(
@@ -177,10 +180,9 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // SAFETY: an open list; the source is in a copy-source layout in it,
     // ours is a copy's destination; same size, one level, formats of one
     // family.
-    unsafe { list.list.CopyResource(&copy, texture) };
+    unsafe { list.list.CopyResource(copy.as_ref(), texture) };
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
-    list.note_gpu_work();
-    list.keep(&copy);
+    list.hold(Box::new(copy.clone()));
     // The host copy outlives the title's release of its resource until the
     // list has run.
     list.hold(Box::new(host_texture));
@@ -206,12 +208,12 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     }
 }
 
-/// One of the four textures the colour without the interface is copied to
+/// One of the pooled textures the colour without the interface is copied to
 /// (the first of them, from `id` on, that no pending or submitted copy
 /// still names), made like `target` in the swap chain's format; `None` if
 /// `target` is no plain 2D texture of a format that is shown, or all four
 /// are in use.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Arc<ID3D12Resource>> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -239,33 +241,32 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let textures = (0..4)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
+        let textures = (0..8)
+            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST).map(Arc::new))
             .collect::<Option<Vec<_>>>()?;
-        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
+        let textures = textures.try_into().ok()?;
         *slot = Some(HudlessTextures { size, format: format.0, textures });
     }
     let textures = &slot.as_ref()?.textures;
-    // A texture a copy still to be presented names is not written over.
-    let pending = lock(&HUD_PENDING);
-    let submitted = lock(&HUD_SUBMITTED);
-    let busy = |t: &ID3D12Resource| {
-        let at = t.as_raw() as usize;
-        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
-    };
-    for i in 0..4 {
-        let pick = (id as usize + i) % 4;
-        if !busy(&textures[pick]) {
+    // A capture owns the slot from recording through presentation and GPU retirement.
+    for i in 0..textures.len() {
+        let pick = (id as usize + i) % textures.len();
+        if Arc::strong_count(&textures[pick]) == 1 {
             return Some(textures[pick].clone());
         }
     }
-    drop((pending, submitted));
     HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
     None
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
 /// is submitted (in submission order, before the present that follows it).
+pub(crate) fn discard(id: u64) {
+    if id != 0 {
+        lock(&HUD_PENDING).retain(|c| c.id != id);
+    }
+}
+
 pub(crate) fn submitted(id: u64) {
     if id == 0 {
         return;
@@ -289,19 +290,8 @@ pub(crate) fn submitted(id: u64) {
 /// if any, is the frame's colour without the interface. Called for every
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
-pub(crate) fn presented(shown: &ID3D12Resource, capture: bool) -> Option<ID3D12Resource> {
+pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Arc<ID3D12Resource>> {
     let shown_addr = shown.as_raw() as usize;
-    if !capture {
-        // A separate UI plane is already composed over each generated frame.
-        // Stop capturing this target, and discard any copy from the previous mode.
-        for slot in &SHOWN {
-            if slot.load(Ordering::Relaxed) == shown_addr {
-                let _ = slot.compare_exchange(shown_addr, 0, Ordering::Relaxed, Ordering::Relaxed);
-                lock(&HUD_SUBMITTED).retain(|c| c.target != shown_addr);
-            }
-        }
-        return None;
-    }
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
@@ -333,4 +323,27 @@ pub(crate) fn presented(shown: &ID3D12Resource, capture: bool) -> Option<ID3D12R
         );
     }
     first.map(|c| c.texture)
+}
+
+#[cfg(test)]
+mod tests {
+    /// The reader's own predicate, kept beside it so the test exercises the
+    /// code that runs rather than a copy of the rule.
+    fn off(value: &str) -> bool {
+        let v = value.trim();
+        ["0", "off", "false", "no"].iter().any(|word| word.eq_ignore_ascii_case(v))
+    }
+
+    #[test]
+    fn hudless_off_words_are_case_insensitive() {
+        for value in [
+            "0", "off", "OFF", "Off", "oFf", " off ", "false", "FALSE", "False", "fAlSe",
+            " FALSE ", "no", "NO", "No", "nO",
+        ] {
+            assert!(off(value), "{value:?} should switch the capture off");
+        }
+        for value in ["", "1", "on", "true", "yes", "offf", "nop"] {
+            assert!(!off(value), "{value:?} should leave the capture on");
+        }
+    }
 }

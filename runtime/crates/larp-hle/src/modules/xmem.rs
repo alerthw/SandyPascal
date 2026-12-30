@@ -303,7 +303,7 @@ pub extern "system" fn XMemVirtualAlloc(
     // What physical pages are mapped into, for their places
     // (`Physical::wanted`).
     if kind & MEM_RESERVE_PLACEHOLDER != 0 {
-        physical().reservations.insert(at as usize, size);
+        physical().insert_reservation(at as usize, size);
     }
     at
 }
@@ -360,13 +360,27 @@ fn layout(size: usize, attributes: u64) -> Option<Layout> {
     Layout::from_size_align(size.checked_add(align)?, align).ok()
 }
 
+/// The layout a header `[size, align]` at a free must describe, if one
+/// [`layout`] could have written: an alignment it can produce (a power of
+/// two, 16 up to 2^31), a size holding that alignment, and a layout the
+/// allocator accepts. A header failing this is not ours (a mismatched or
+/// foreign free), and its size and alignment are not trusted for the
+/// deallocation (larp #4929; upstream now keeps a locked registry of live
+/// blocks instead, which this fork does not take for its cost per call).
+fn header_layout(size: usize, align: usize) -> Option<Layout> {
+    if !align.is_power_of_two() || !(16..=(1usize << 31)).contains(&align) || size < align {
+        return None;
+    }
+    Layout::from_size_align(size, align).ok()
+}
+
 type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
 type FreeRoutine = extern "system" fn(*mut c_void, u64);
 
 /// The allocation and free routines the title's exe exports as
 /// `__XMemAllocationHooks__` (the title does): `XMemAlloc` and
 /// `XMemFree` call them, for the title's own calls and its middleware's;
-/// the `…Default` exports do not.
+/// the `â€¦Default` exports do not.
 fn hooks() -> [usize; 2] {
     static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let at = match AT.get() {
@@ -479,8 +493,11 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         return;
     }
     if attributes & ALLOC_32BIT != 0 {
-        // SAFETY: the 32-bit path allocates a whole virtual reservation.
-        unsafe { VirtualFree(address, 0, MEM_RELEASE) };
+        // Serialize release and removal with registration of a reused address.
+        physical().release_reservation(address as usize, || {
+            // SAFETY: the 32-bit path allocates a whole virtual reservation.
+            unsafe { VirtualFree(address, 0, MEM_RELEASE) != 0 }
+        });
         return;
     }
     // A plausible but altered header could select the wrong base. Only
@@ -506,6 +523,14 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 // mapping is a view of consecutive slices in place of a host placeholder.
 
 const PAGE: usize = 64 << 10;
+
+fn physical_mapping_size(n: usize) -> Option<usize> {
+    n.checked_mul(PAGE)
+}
+
+fn physical_mapping_end(base: usize, n: usize) -> Option<usize> {
+    physical_mapping_size(n).and_then(|size| base.checked_add(size))
+}
 
 /// A section, and which of its pages are committed (a bit each, in order;
 /// `commit`; all of them from the start in a section committed whole): once
@@ -623,23 +648,13 @@ impl Section {
         let at = match wanted.filter(|&i| i < n && free(&places, i)) {
             Some(i) => i,
             None => {
-                // All bits below next are occupied permanently. Skip full
-                // words when a long run of preferred offsets precedes a gap.
-                while places.next < n {
-                    let word = places.next / 64;
-                    let used = places.taken[word].trailing_ones() as usize;
-                    places.next = word * 64 + used;
-                    if used < 64 {
-                        break;
-                    }
+                while places.next < n && !free(&places, places.next) {
+                    places.next += 1;
                 }
                 places.next.min(n.saturating_sub(1))
             }
         };
         places.taken[at / 64] |= 1 << (at % 64);
-        if at == places.next {
-            places.next += 1;
-        }
         at
     }
 }
@@ -697,6 +712,20 @@ struct Physical {
 #[derive(Default)]
 struct Placeholders(BTreeMap<usize, usize>);
 
+/// Remove whole stale entries from a map of disjoint half-open ranges.
+fn forget_overlaps(ranges: &mut BTreeMap<usize, usize>, base: usize, len: usize) {
+    let end = base + len;
+    if let Some((&at, &size)) = ranges.range(..base).next_back()
+        && at + size > base
+    {
+        ranges.remove(&at);
+    }
+    let inside: Vec<usize> = ranges.range(base..end).map(|(&at, _)| at).collect();
+    for at in inside {
+        ranges.remove(&at);
+    }
+}
+
 impl Placeholders {
     /// Whether `[base, base + len)` is known to be exactly one placeholder.
     fn exact(&self, base: usize, len: usize) -> bool {
@@ -715,16 +744,7 @@ impl Placeholders {
 
     /// Forgets the placeholders known to meet `[base, base + len)`.
     fn forget(&mut self, base: usize, len: usize) {
-        let end = base + len;
-        if let Some((&at, &size)) = self.0.range(..base).next_back()
-            && at + size > base
-        {
-            self.0.remove(&at);
-        }
-        let inside: Vec<usize> = self.0.range(base..end).map(|(&at, _)| at).collect();
-        for at in inside {
-            self.0.remove(&at);
-        }
+        forget_overlaps(&mut self.0, base, len);
     }
 
     /// `[base, base + len)` is now exactly one placeholder: a view of it
@@ -756,6 +776,19 @@ impl Placeholders {
 }
 
 impl Physical {
+    // The title can release placeholders directly through VirtualFree. A new
+    // reservation is proof that any overlapping predecessor is stale.
+    fn insert_reservation(&mut self, base: usize, size: usize) {
+        forget_overlaps(&mut self.reservations, base, size);
+        self.reservations.insert(base, size);
+    }
+
+    fn release_reservation(&mut self, base: usize, release: impl FnOnce() -> bool) {
+        if release() {
+            self.reservations.remove(&base);
+        }
+    }
+
     /// Where `page` lives. A page gets its place in its section the first
     /// time it is asked for: `wanted` if that place is free, else the
     /// first free one. The title chooses which of an allocation's pages go
@@ -894,6 +927,24 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     1
 }
 
+// Views do not overlap, so only the last start below the exclusive end
+// can reach into a clear from the left. Keep uncertain ranges on the usual path.
+fn empty_clear(physical: &Physical, base: usize, n: usize) -> bool {
+    if n == 0 {
+        return true;
+    }
+    let Some(end) = n.checked_mul(PAGE).and_then(|len| base.checked_add(len)) else {
+        return false;
+    };
+    if base == 0 || !base.is_multiple_of(PAGE) {
+        return false;
+    }
+    physical.views.range(..end).next_back().is_none_or(|(&at, &(size, _))| {
+        size != 0 && at.is_multiple_of(PAGE) && size.is_multiple_of(PAGE)
+            && at.checked_add(size).is_some_and(|to| to <= base)
+    })
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -902,9 +953,16 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    let Some(end) = physical_mapping_end(base, n) else {
+        return std::ptr::null_mut();
+    };
+    let size = end - base;
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     let mut physical = physical();
+    if pages.is_null() && empty_clear(&physical, base, n) {
+        return address;
+    }
     // Pages already shown where the title maps them are left as they are.
     // Each change of mapping takes whole views away and maps them again,
     // and under Wine each of those holds the lock over the process's memory
@@ -937,10 +995,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the range again; go on if it lies inside the range waited for, else
     // wait again over the union of the two. The lock order is then the
     // spans' wait before the table, never the table and then the wait.
-    let (from, to) = reach(&physical, base, n * PAGE);
+    let (from, to) = reach(&physical, base, end - base);
     let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
     let changing = larp_gpu::title_memory_remapping(from, to - from);
-    unmap(&mut physical, base, n * PAGE);
+    unmap(&mut physical, base, size);
     if pages.is_null() {
         return address;
     }
@@ -952,11 +1010,42 @@ pub extern "system" fn XMemMapPhysicalPages(
     for (k, page) in pages.iter().enumerate() {
         physical.slice(*page, wanted.map(|w| w + k));
     }
+    match map_runs(&mut physical, base, pages, map_joined, unmap) {
+        Ok(()) => address,
+        Err(None) => std::ptr::null_mut(),
+        Err(Some(error)) => {
+            drop(changing);
+            drop(physical);
+            // SAFETY: report the original mapping failure after all recovery and cleanup.
+            unsafe { SetLastError(error) };
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Maps `pages` at `base`, one view per run of consecutive slices of one
+/// section (`map_run`: [`map_joined`]). Every page is checked first, so an
+/// unknown page maps nothing (`Err(None)`). A run that fails
+/// (`Err(Some(error))`: at the commit limit, for one) takes the runs this
+/// call mapped before it back (`unmap_run`: [`unmap`]), so a failed call
+/// leaves its range unmapped, as it found it, and the title's retry does
+/// not land on views still mapped.
+fn map_runs(
+    physical: &mut Physical,
+    base: usize,
+    pages: &[usize],
+    mut map_run: impl FnMut(&mut Physical, usize, usize, Slice) -> Result<(), u32>,
+    mut unmap_run: impl FnMut(&mut Physical, usize, usize),
+) -> Result<(), Option<u32>> {
+    if let Some(&page) = pages.iter().find(|&&page| physical.placed(page).is_none()) {
+        tracing::warn!(page, "XMemMapPhysicalPages: unknown page");
+        return Err(None);
+    }
+    let n = pages.len();
     let mut i = 0;
     while i < n {
         let Some(first) = physical.placed(pages[i]) else {
-            tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
-            return std::ptr::null_mut();
+            return Err(None);
         };
         // One view per run of consecutive slices of one section.
         let run = 1 + pages[i + 1..]
@@ -976,16 +1065,15 @@ pub extern "system" fn XMemMapPhysicalPages(
             };
             larp_gpu::title_memory_view_short(why, 1);
         }
-        if let Err(error) = map_joined(&mut physical, base + i * PAGE, run * PAGE, first) {
-            drop(changing);
-            drop(physical);
-            // SAFETY: report the original mapping failure after all recovery and cleanup.
-            unsafe { SetLastError(error) };
-            return std::ptr::null_mut();
+        if let Err(error) = map_run(physical, base + i * PAGE, run * PAGE, first) {
+            if i > 0 {
+                unmap_run(physical, base, i * PAGE);
+            }
+            return Err(Some(error));
         }
         i += run;
     }
-    address
+    Ok(())
 }
 
 #[cfg(feature = "diagnostics")]
@@ -1095,7 +1183,11 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         };
         let clear = |i: usize| pages.is_none_or(|p| p[i] == 0);
         let runs = (0..n)
-            .filter(|&i| i == 0 || addresses[i] as usize != addresses[i - 1] as usize + PAGE || clear(i) != clear(i - 1))
+            .filter(|&i| {
+                i == 0
+                    || physical_mapping_end(addresses[i - 1] as usize, 1) != Some(addresses[i] as usize)
+                    || clear(i) != clear(i - 1)
+            })
             .count();
         larp_gpu::mapping_note(0, 1);
         larp_gpu::mapping_note(1, n as u64);
@@ -1139,7 +1231,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         let mut run = 1;
         while i + run < n
             && !shown[i + run]
-            && address(i + run) as usize == address(i) as usize + run * PAGE
+            && physical_mapping_end(address(i) as usize, run) == Some(address(i + run) as usize)
             && clear(i + run) == clear(i)
         {
             run += 1;
@@ -1824,6 +1916,42 @@ mod joined_mapping_tests {
         ))
     });
 
+    #[test]
+    fn empty_clears_exclude_adjacent_views_but_never_skip_an_intersection() {
+        let mut table = Physical::default();
+        let slice = || Slice { section: SECTION.clone(), index: 0 };
+        table.views.insert(3 * PAGE, (3 * PAGE, slice()));
+        table.views.insert(9 * PAGE, (PAGE, slice()));
+        for base in 1..=12 {
+            for count in 0..=10 {
+                let overlaps = (base..base + count).any(|p| (3..6).contains(&p) || p == 9);
+                assert_eq!(empty_clear(&table, base * PAGE, count), !overlaps, "{base} {count}");
+            }
+        }
+        assert!(empty_clear(&table, usize::MAX, 0));
+        assert!(!empty_clear(&table, PAGE, usize::MAX / PAGE + 1));
+        let last = usize::MAX - (PAGE - 1);
+        assert!(!empty_clear(&table, last, 1));
+        assert!(!empty_clear(&table, PAGE + 1, 1));
+        assert!(!empty_clear(&table, 0, 1));
+        for size in [0, PAGE - 1, last] {
+            table.views.insert(12 * PAGE, (size, slice()));
+            assert!(!empty_clear(&table, 14 * PAGE, 1));
+        }
+    }
+
+    #[test]
+    fn repeated_empty_clears_and_scattered_zero_pages_succeed() {
+        let at = |page: usize| (page * PAGE) as *mut c_void;
+        let addresses = [at(12), at(13), at(8), at(12), at(9)];
+        let zeros = [0usize; 5];
+        for pages in [std::ptr::null(), zeros.as_ptr()] {
+            assert_eq!(XMemMapPhysicalPages(at(12), 0, std::ptr::null()), at(12));
+            assert_eq!(XMemMapPhysicalPages(at(12), 2, std::ptr::null()), at(12));
+            assert_eq!(XMemMapPhysicalPagesScatter(addresses.as_ptr(), addresses.len(), pages), 1);
+        }
+    }
+
     // Three old pages, two requested pages and three old pages. Simulate
     // the views left by the first attempt, then record each repair in pages.
     fn simulate(
@@ -1921,6 +2049,65 @@ mod joined_mapping_tests {
     fn successful_join_needs_no_repair() {
         assert!(simulate(Ok(()), &[(0, 8)], None).is_empty());
     }
+
+    /// A call whose second run fails (at the commit limit) takes its first
+    /// run back; a call with an unknown page maps nothing; a call whose runs
+    /// all map takes nothing back.
+    #[test]
+    fn a_failed_run_takes_back_the_runs_mapped_before_it() {
+        const BASE: usize = 40 * PAGE;
+        let mut physical = Physical::default();
+        // Pages 1 and 2 are consecutive places of the section (one run);
+        // 3 and 4 are not (a run each).
+        for (page, place) in [(1, 0), (2, 1), (3, 5), (4, 9)] {
+            physical.pages.insert(
+                page,
+                Page {
+                    section: SECTION.clone(),
+                    place: Some(place),
+                },
+            );
+        }
+        let call = |physical: &mut Physical, pages: &[usize], fail_at: usize| {
+            let (mut mapped, mut unmapped) = (Vec::new(), Vec::new());
+            let result = map_runs(
+                physical,
+                BASE,
+                pages,
+                |_, at, len, slice| {
+                    mapped.push(((at - BASE) / PAGE, len / PAGE, slice.index));
+                    if mapped.len() == fail_at {
+                        Err(ERROR_COMMITMENT_LIMIT)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_, at, len| unmapped.push(((at - BASE) / PAGE, len / PAGE)),
+            );
+            (result, mapped, unmapped)
+        };
+
+        let (result, mapped, unmapped) = call(&mut physical, &[1, 2, 3, 4], 2);
+        assert_eq!(result, Err(Some(ERROR_COMMITMENT_LIMIT)));
+        assert_eq!(mapped, [(0, 2, 0), (2, 1, 5)]);
+        assert_eq!(
+            unmapped,
+            [(0, 2)],
+            "the run mapped before the failed one is taken back"
+        );
+
+        let (result, mapped, unmapped) = call(&mut physical, &[1, 2, 77], 0);
+        assert_eq!(result, Err(None));
+        assert!(
+            mapped.is_empty() && unmapped.is_empty(),
+            "{mapped:?} {unmapped:?}"
+        );
+
+        let (result, mapped, unmapped) = call(&mut physical, &[1, 2, 3, 4], 0);
+        assert_eq!(result, Ok(()));
+        assert_eq!(mapped, [(0, 2, 0), (2, 1, 5), (3, 1, 9)]);
+        assert!(unmapped.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -1929,6 +2116,38 @@ mod placeholder_tests {
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     mod wine_sentinel;
+
+    #[test]
+    fn reused_reservation_prunes_both_edges_and_preserves_neighbors() {
+        let mut phys = Physical::default();
+        for (base, pages) in [(1, 1), (2, 3), (5, 1), (6, 3), (9, 1)] {
+            phys.insert_reservation(base * PAGE, pages * PAGE);
+        }
+        phys.insert_reservation(3 * PAGE, 5 * PAGE);
+        assert_eq!(phys.reservations.len(), 3);
+        assert_eq!(phys.wanted(PAGE), Some(0));
+        assert_eq!(phys.wanted(2 * PAGE), None);
+        assert_eq!(phys.wanted(7 * PAGE), Some(4));
+        assert_eq!(phys.wanted(8 * PAGE), None);
+        assert_eq!(phys.wanted(9 * PAGE), Some(0));
+        phys.insert_reservation(3 * PAGE, PAGE);
+        assert_eq!(phys.wanted(4 * PAGE), None);
+    }
+
+    #[test]
+    fn only_successful_release_removes_the_exact_reservation() {
+        let mut phys = Physical::default();
+        phys.insert_reservation(PAGE, 2 * PAGE);
+        phys.insert_reservation(3 * PAGE, PAGE);
+        phys.release_reservation(PAGE, || false);
+        assert_eq!(phys.wanted(2 * PAGE), Some(1));
+        phys.release_reservation(PAGE, || true);
+        assert_eq!(phys.wanted(PAGE), None);
+        assert_eq!(phys.wanted(3 * PAGE), Some(0));
+        phys.insert_reservation(PAGE, PAGE);
+        assert_eq!(phys.wanted(PAGE), Some(0));
+        assert_eq!(phys.wanted(2 * PAGE), None);
+    }
 
     /// A reservation of `PAGES` placeholder pages cut at `cuts` (pages from
     /// its start), with the placeholders `known` (start and length in
@@ -2158,6 +2377,24 @@ mod placeholder_tests {
         assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
         known.one(6 * PAGE, PAGE);
         assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+    }
+
+    /// A free whose header no allocation wrote frees nothing (larp #4929).
+    #[test]
+    fn a_free_with_a_foreign_header_is_refused() {
+        assert!(super::header_layout(1016, 16).is_some());
+        assert!(super::header_layout(1016, 24).is_none(), "not a power of two");
+        assert!(super::header_layout(1016, 8).is_none(), "below the header's alignment");
+        assert!(super::header_layout(8, 16).is_none(), "smaller than its alignment");
+        assert!(super::header_layout(usize::MAX, 1 << 31).is_none(), "no valid layout");
+        let block = XMemAllocDefault(1000, 0);
+        assert!(!block.is_null());
+        XMemFreeDefault(block, 0);
+        // A forged header: freeing it must not reach the allocator.
+        let mut fake = [0usize; 4];
+        fake[0] = 24;
+        fake[1] = 24;
+        XMemFreeDefault(fake[2..].as_mut_ptr().cast(), 0);
     }
 }
 

@@ -30,7 +30,7 @@ foreach($dir in 'launcher','runtime'){
  if($LASTEXITCODE){throw 'Launcher tests failed'}
  cargo build @options
  }else{
- $env:VODKA_BUILD_ID = 'SandyPascal-1.1.4-HF5-Studio-Universal'
+ $env:VODKA_BUILD_ID = 'SandyPascal-2.0.0-Studio-Universal'
  $flags = @('-C', 'target-cpu=sandybridge', '-C', 'target-feature=-pclmulqdq')
  if($PgoGenerate){$flags += '-C'; $flags += "profile-generate=$PWD/target/pgo-data"}
  elseif($PgoUse){$flags += '-C'; $flags += "profile-use=$PgoUse"; $flags += '-C'; $flags += 'llvm-args=-pgo-warn-missing-function=false'}
@@ -43,6 +43,7 @@ foreach($dir in 'launcher','runtime'){
 }
 New-Item -ItemType Directory -Force package/runtime,package/assets | Out-Null
 foreach($item in $assets){Copy-Item -LiteralPath (Join-Path $source $item) -Destination package/runtime -Recurse -Force}
+if(Test-Path -LiteralPath (Join-Path $source 'ambient-live.txt')){Copy-Item -LiteralPath (Join-Path $source 'ambient-live.txt') -Destination package/runtime/ -Force}
 if(Test-Path -LiteralPath (Join-Path $source 'd3d12.dll')){Copy-Item -LiteralPath (Join-Path $source 'd3d12.dll') -Destination package/runtime/ -Force}
 if(Test-Path -LiteralPath (Join-Path $source 'meshemu')){
  $mDst = 'package/runtime/meshemu'

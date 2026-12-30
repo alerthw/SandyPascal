@@ -110,6 +110,22 @@ impl<'a> Lower<'a> {
             x.push(self.i32_of(v)?);
         }
         let pointer = x[0];
+        // A node in title memory, where nothing builds a structure, on a card whose rays find
+        // nothing ([`crate::emit::sites::empty_walks`]): a box node has no children (each pointer
+        // `bvh::NONE`), any other kind is a miss. Nothing is read.
+        if matches!(nodes, BvhNodes::Memory { .. }) && crate::emit::sites::empty_walks() {
+            let c = self.cur;
+            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            for (k, f) in bvh::MISS.into_iter().enumerate() {
+                let miss = self.s.m.i32(f.to_bits());
+                let r = self.s.m.select(c, is_box, none, miss);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let pointer_high = wide.then(|| x[1]);
         let f: Vec<V> = x[1 + usize::from(wide)..]
             .iter()

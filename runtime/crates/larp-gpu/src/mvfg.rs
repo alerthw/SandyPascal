@@ -17,18 +17,31 @@
 //! their own; the shaders are compiled by `D3DCompile` when the first context is made (`crate::host::compile`,
 //! cs_5_1). A failure there makes no context, and [`crate::dlssfg`] says why.
 //!
+//! The last pass took half of the card's time for all of it. It has a second program for the usual case alone
+//! ([`PLAIN`], `Live::CardWork`), which gives the same picture in half the time.
+//!
 //! [`interface`] is a pass of the same shader for any generator given the title's picture without its interface
 //! ([`crate::hudless`]): it puts the interface back, unmoved, over the frames generated from such pictures.
+//!
+//! The pass that fills the generated picture has a second way to do it (`BETWEEN` in the shader, told there;
+//! [`Live::Between`]): sharper and steadier beside the real pictures. It is compiled apart from the others
+//! ([`Shared::between`]), and [`filled_line`] says how the pictures were filled and what that took of the card. It has
+//! two programs: in one its rule for letters that stand on the screen gives way to lights that move with the scene
+//! (`LETTERS` in the shader, [`Live::Letters`]).
 
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::host::transition;
+use crate::live::{self, Live};
 
 const SOURCE: &str = include_str!("mvfg.hlsl");
+
+#[cfg(test)]
+mod tests;
 
 /// The most frames generated to one of the title's.
 pub(crate) const MOST: u32 = 5;
@@ -68,11 +81,14 @@ const UP: usize = 5;
 const RESOLVE: usize = 6;
 const INTERFACE: usize = 7;
 const PASSES: usize = 8;
+/// [`RESOLVE`]'s program for the usual case alone (`PLAIN` in the shader), behind the passes' own.
+const PLAIN: usize = PASSES;
 
 // The shader's flags.
 const F_DEPTH_INVERTED: u32 = 1;
 const F_HDR: u32 = 2;
 const F_SHOW_B: u32 = 4;
+const F_MVFLIP: u32 = 256;
 
 /// The rules turned off for comparing, as the shader's flag bits: `LARP_MVFG_OFF`, names separated by commas
 /// (nogap, noedge, noshade, nocore, noboth, nofringe), and `mvflip` for vectors that point the other way.
@@ -88,7 +104,7 @@ fn switches() -> u32 {
                 "noshade" => 32,
                 "nocore" => 64,
                 "noboth" => 128,
-                "mvflip" => 256,
+                "mvflip" => F_MVFLIP,
                 "nofringe" => 0x8000_0000,
                 _ => 0,
             };
@@ -98,6 +114,62 @@ fn switches() -> u32 {
         }
         flags
     })
+}
+
+/// The last pass's text with its second way in place of the first; with `letters`, its rule for letters that stand on
+/// the screen gives way to lights that move with the scene.
+fn between_source(letters: bool) -> String {
+    let letters = if letters { "#define LETTERS\n" } else { "" };
+    format!("#define PASS {RESOLVE}\n#define BETWEEN\n{letters}{SOURCE}")
+}
+
+/// Whether the second way fills pictures of `format`: the 8-bit ones it was measured with. It knows no other encoding.
+fn between_takes(format: DXGI_FORMAT) -> bool {
+    matches!(read_format(format), DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM)
+}
+
+/// Compiles `source` and makes its pipeline.
+fn pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, source: &str) -> Result<ID3D12PipelineState, String> {
+    let code = crate::host::compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+        .map_err(|e| format!("did not compile ({e})"))?;
+    // SAFETY: the description points at the live code and root signature through the call.
+    unsafe {
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        })
+    }
+    .map_err(|e| format!("has no pipeline ({e})"))
+}
+
+/// The program that makes the generated picture, of `format`, under the shader's `flags`: with `Live::CardWork` on
+/// (`plain`) the usual case's where the case is that, an 8-bit picture with every rule on, else the one for all cases.
+fn resolve_program(plain: bool, format: DXGI_FORMAT, flags: u32) -> usize {
+    let eight_bit = matches!(read_format(format), DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM);
+    if plain && eight_bit && flags & !(F_DEPTH_INVERTED | F_SHOW_B | F_MVFLIP) == 0 { PLAIN } else { RESOLVE }
+}
+
+/// The shader's text for `program`: a pass's, or [`PLAIN`].
+fn source(program: usize) -> String {
+    let (pass, plain) = if program == PLAIN { (RESOLVE, "#define PLAIN\n") } else { (program, "") };
+    format!("#define PASS {pass}\n{plain}{SOURCE}")
+}
+
+/// Pictures generated since the last [`line`], by the program of the last pass: the usual case's, the one for all.
+static RESOLVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Beside the card's times (`LARP_CARD_TIMES`), which show what these passes take as "layer: frame generation".
+pub(crate) fn line(frames: f64) {
+    let [plain, all] = [0, 1].map(|i| RESOLVED[i].swap(0, Relaxed));
+    if plain + all > 0 {
+        tracing::info!(
+            "MVFG frame generation (LARP_CARD_TIMES), pictures a frame by the last pass's program: {:.2} by the usual \
+             case's own (LARP_SMOOTH_CARD_WORK), {:.2} by the one for every case",
+            plain as f64 / frames,
+            all as f64 / frames
+        );
+    }
 }
 
 /// `Constants` in the shader.
@@ -141,7 +213,12 @@ pub(crate) struct Frame<'a> {
 /// The root signature, the pipelines and the heap, made once for the run.
 struct Shared {
     root: ID3D12RootSignature,
+    /// By pass, and [`PLAIN`]'s last if it could be made.
     pipelines: Vec<ID3D12PipelineState>,
+    /// The last pass's second way once it is there, none if it could not be made, and whether it was asked for: without
+    /// `LETTERS`, and with.
+    between: [OnceLock<Option<ID3D12PipelineState>>; 2],
+    between_asked: [AtomicBool; 2],
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -226,21 +303,34 @@ impl Shared {
             (root, views)
         };
         let started = std::time::Instant::now();
-        let mut pipelines = Vec::with_capacity(PASSES);
-        for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
-            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-                .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
+        let code = |program| {
+            crate::host::compile(&source(program), windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .map_err(|e| format!("its pass {program} did not compile ({e})"))
+        };
+        let pipeline = |program: usize, code: &[u8]| {
             // SAFETY: the description points at the live code and root signature through the call.
-            let pso = unsafe {
+            unsafe {
                 device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
                     CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
                     ..Default::default()
                 })
             }
-            .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))?;
-            pipelines.push(pso);
+            .map_err(|e| format!("its pass {program}'s pipeline ({e})"))
+        };
+        let mut pipelines: Vec<ID3D12PipelineState> = Vec::with_capacity(PASSES + 1);
+        // The last pass's second program beside the others: they take twice as long as it, so the first generated
+        // frame waits no longer for it.
+        let plain = std::thread::scope(|threads| {
+            let plain = std::thread::Builder::new().name("larp-mvfg-plain".into()).spawn_scoped(threads, || code(PLAIN));
+            for pass in 0..PASSES {
+                pipelines.push(pipeline(pass, &code(pass)?)?);
+            }
+            Ok::<_, String>(plain.map_err(|e| e.to_string()).and_then(|t| t.join().unwrap_or_else(|_| Err("a panic".into()))))
+        })?;
+        match plain.and_then(|code| pipeline(PLAIN, &code)) {
+            Ok(plain) => pipelines.push(plain),
+            Err(e) => tracing::warn!("MVFG frame generation: the usual case is resolved as every other: {e}"),
         }
         tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
         // SAFETY: plain queries of a live heap and device.
@@ -252,14 +342,158 @@ impl Shared {
                 views,
                 root,
                 pipelines,
+                between: [const { OnceLock::new() }; 2],
+                between_asked: [const { AtomicBool::new(false) }; 2],
                 next: AtomicU32::new(0),
             })
+        }
+    }
+
+    /// The last pass's second way, the program with or without `letters` ([`between_source`]). The first call for one
+    /// has it made, on a thread of its own: the compiler takes about as long over it as over all the passes together,
+    /// half a second, and the first generated frame waits for those already. Until it is there the other one fills the
+    /// pictures if that was made, else the first way, and for good if it cannot be made.
+    fn between(&'static self, letters: bool) -> Option<&'static ID3D12PipelineState> {
+        let program = usize::from(letters);
+        if let Some(Some(made)) = self.between[program].get() {
+            return Some(made);
+        }
+        if !self.between_asked[program].swap(true, Relaxed) {
+            let make = move || {
+                // SAFETY: lowers this thread alone, so the compiler takes no processor from the title.
+                unsafe {
+                    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                let started = std::time::Instant::now();
+                let mut device: Option<ID3D12Device> = None;
+                // SAFETY: a live object, and an out pointer of ours.
+                let got = unsafe { self.root.GetDevice(&mut device) };
+                let made = match (got, &device) {
+                    (Ok(()), Some(device)) => pipeline(device, &self.root, &between_source(letters)),
+                    (got, _) => Err(format!("has no device ({got:?})")),
+                };
+                match &made {
+                    Ok(_) => tracing::info!(
+                        ms = started.elapsed().as_millis() as u64,
+                        letters,
+                        "MVFG frame generation: the last pass's second way compiled (LARP_LIVE_BETWEEN, LARP_LIVE_LETTERS)"
+                    ),
+                    Err(why) => tracing::warn!("MVFG frame generation: the last pass's second way {why}; the first is used"),
+                }
+                let _ = self.between[program].set(made.ok());
+            };
+            if let Err(error) = std::thread::Builder::new().name("larp-mvfg-between".into()).spawn(make) {
+                tracing::warn!(%error, "MVFG frame generation: no thread for the last pass's second way; the first is used");
+                let _ = self.between[program].set(None);
+            }
+        }
+        self.between[usize::from(!letters)].get()?.as_ref()
+    }
+}
+
+/// The ways to fill a generated picture, as [`FILLED`] counts them.
+const FIRST: usize = 0;
+const BETWEEN: usize = 1;
+
+/// Since the last [`filled_line`], by way: the pictures filled, how many of them were timed on the card, and the microseconds
+/// those took.
+static FILLED: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+
+/// The report's line: how the pictures generated since the last one were filled, and what the last pass takes of the
+/// card, so a test that flips the switch sees what each way costs where it is played.
+pub(crate) fn filled_line() {
+    let [first, between] = [FIRST, BETWEEN].map(|way| {
+        let [pictures, timed, us] = FILLED[way].each_ref().map(|n| n.swap(0, Relaxed));
+        let took = if timed > 0 { format!(" ({:.2} ms of the card each)", us as f64 / 1e3 / timed as f64) } else { String::new() };
+        (pictures, took)
+    });
+    if first.0 + between.0 > 0 {
+        tracing::info!(
+            on = live::on(Live::Between),
+            letters = live::on(Live::Letters),
+            "MVFG frame generation since the last line: {} pictures filled the second way{}, {} the first way{}",
+            between.0,
+            between.1,
+            first.0,
+            first.1
+        );
+    }
+}
+
+/// One generation in so many has its last pass timed.
+const TIMED_EVERY: u32 = 16;
+
+/// The card's clock around the last pass: two timestamps in one generation of [`TIMED_EVERY`], read at the next one
+/// that is timed. By then its list has long run (the tables' ring counts on the same).
+struct Clock {
+    stamps: ID3D12QueryHeap,
+    back: ID3D12Resource,
+    /// Timestamps a second.
+    rate: u64,
+    generations: u32,
+    /// How the picture timed last was filled.
+    timed: Option<usize>,
+}
+
+/// The microseconds between two timestamps; none if they are not two of one picture's.
+fn between_stamps([start, end]: [u64; 2], rate: u64) -> Option<u64> {
+    let us = end.checked_sub(start)?.checked_mul(1_000_000)?.checked_div(rate)?;
+    (1..100_000).contains(&us).then_some(us)
+}
+
+impl Clock {
+    /// `back`: a read-back buffer of two timestamps. `rate`: those of the queue that runs the lists.
+    fn new(device: &ID3D12Device, back: Option<ID3D12Resource>, rate: Option<u64>) -> Option<Clock> {
+        let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 };
+        let mut stamps = None;
+        // SAFETY: plain creation of a query heap.
+        unsafe { device.CreateQueryHeap(&desc, &mut stamps) }.ok()?;
+        Some(Clock { stamps: stamps?, back: back?, rate: rate?, generations: 0, timed: None })
+    }
+
+    /// Whether to time this generation, whose picture is filled `way`; counts what the one timed before it took.
+    fn next(&mut self, way: usize) -> bool {
+        self.generations = self.generations.wrapping_add(1);
+        if !self.generations.is_multiple_of(TIMED_EVERY) {
+            return false;
+        }
+        if let Some(way) = self.timed.replace(way)
+            && let Some(us) = self.read()
+        {
+            FILLED[way][1].fetch_add(1, Relaxed);
+            FILLED[way][2].fetch_add(us, Relaxed);
+        }
+        true
+    }
+
+    fn read(&self) -> Option<u64> {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a read-back buffer of two timestamps, which nothing writes now (see [`Clock`]).
+        let stamps = unsafe {
+            self.back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 16 }), Some(&mut data)).ok()?;
+            let stamps = (!data.is_null()).then(|| data.cast::<[u64; 2]>().read_unaligned());
+            self.back.Unmap(0, Some(&D3D12_RANGE::default()));
+            stamps?
+        };
+        between_stamps(stamps, self.rate)
+    }
+
+    /// # Safety
+    /// An open list for the graphics queue, which has run before this clock's next timed generation.
+    unsafe fn mark(&self, list: &ID3D12GraphicsCommandList, end: bool) {
+        // SAFETY: the caller's.
+        unsafe {
+            list.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, u32::from(end));
+            if end {
+                list.ResolveQueryData(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &self.back, 0);
+            }
         }
     }
 }
 
 /// The frame before: our copies of its picture, depth and motion vectors, the part of the latter in use and their
-/// scale; `valid` once a generation has copied them.
+/// scale; `valid` once a generation has copied them. And the clock, which goes from one generation to the next too.
 struct History {
     picture: ID3D12Resource,
     depth: Option<ID3D12Resource>,
@@ -267,6 +501,7 @@ struct History {
     render: [u32; 2],
     vectors_scale: [f32; 2],
     valid: bool,
+    clock: Option<Clock>,
 }
 
 /// A frame generation context: for pictures of one size and format, and inputs of one render size at most.
@@ -396,6 +631,11 @@ impl Context {
                 render: [0, 0],
                 vectors_scale: [0.0, 0.0],
                 valid: false,
+                clock: Clock::new(
+                    &host.device,
+                    host.read_back_buffer(crate::hostmem::Pool::ReadBack, 16),
+                    host.graphics_timestamp_frequency(),
+                ),
             }),
             memory,
         })
@@ -439,6 +679,14 @@ impl Context {
             history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
             history.valid = false;
         }
+        // The last pass's way: the first until the second is compiled, which the first frame asks for.
+        let between = (live::on(Live::Between) && between_takes(f.format) && switches() & !F_MVFLIP == 0)
+            .then(|| shared.between(live::on(Live::Letters)))
+            .flatten();
+        let way = if between.is_some() { BETWEEN } else { FIRST };
+        // (what follows no frame is the title's picture, whichever way: neither counted nor timed)
+        let filled = history.valid && !f.reset;
+        let timed = filled && history.clock.as_mut().is_some_and(|clock| clock.next(way));
         let (Some(depth_a), Some(vectors_a)) = (history.depth.as_ref(), history.vectors.as_ref()) else {
             return Err("no copies of the frame before".to_owned());
         };
@@ -534,6 +782,8 @@ impl Context {
             tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
         }
 
+        let resolve = resolve_program(live::on(Live::CardWork) && shared.pipelines.len() > PLAIN, f.format, flags);
+        RESOLVED[usize::from(resolve != PLAIN)].fetch_add(count as u64, Relaxed);
         let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
         let all_uav = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -546,68 +796,63 @@ impl Context {
         // resources that live at least as long as the list (the context's, kept by the caller until its lists have
         // run; the caller's inputs and pictures, likewise).
         unsafe {
-            // PREP writes only dilated vectors. CLEAR writes keys and level 0.
-            // Their common consumer KEYS still waits for both, via CLEAR's UAV barrier.
-            let pair_first = true;
-            let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2], need_barrier: bool| {
-                list.SetPipelineState(&shared.pipelines[pass]);
+            let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
+                list.SetPipelineState(between.filter(|_| pass == resolve).unwrap_or(&shared.pipelines[pass]));
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
                 list.SetComputeRootDescriptorTable(1, table);
                 let (x, y) = groups(size);
                 list.Dispatch(x, y, 1);
-                if need_barrier && (pass != PREP || !pair_first) {
-                    list.ResourceBarrier(std::slice::from_ref(&all_uav));
-                }
+                list.ResourceBarrier(std::slice::from_ref(&all_uav));
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
             if !show_b {
-                dispatch(PREP, tables[0], &base, f.render, true);
+                dispatch(PREP, tables[0], &base, f.render);
             }
             for (k, &table) in tables.iter().enumerate() {
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
                 if !show_b {
-                    dispatch(CLEAR, table, &c, f.render, true);
-                    dispatch(KEYS, table, &c, f.render, true);
-                    dispatch(SCATTER, table, &c, f.render, true);
+                    dispatch(CLEAR, table, &c, f.render);
+                    dispatch(KEYS, table, &c, f.render);
+                    dispatch(SCATTER, table, &c, f.render);
                     for l in 0..LEVELS {
                         c.level = l as u32;
-                        dispatch(DOWN, table, &c, self.level_size[l + 1], true);
+                        dispatch(DOWN, table, &c, self.level_size[l + 1]);
                     }
                     for l in (0..LEVELS).rev() {
                         c.level = l as u32;
-                        dispatch(UP, table, &c, self.level_size[l], true);
+                        dispatch(UP, table, &c, self.level_size[l]);
                     }
                     c.level = 0;
                 }
-                // RESOLVE writes only its own generated frame output; the next `k`
-                // overwrites CLEAR/KEYS/SCATTER and CopyResource below emits explicit
-                // transition barriers, so no trailing global UAV flush is needed here.
-                dispatch(RESOLVE, table, &c, f.size, false);
+                let clock = history.clock.as_ref().filter(|_| timed && k == 0);
+                if let Some(clock) = clock {
+                    clock.mark(list, false);
+                }
+                dispatch(resolve, table, &c, f.size);
+                if let Some(clock) = clock {
+                    clock.mark(list, true);
+                }
             }
-            // Batch all 6 history-copy transitions into 2 ResourceBarrier calls
-            // instead of 6 separate pipeline flushes so Pascal executes all 3 copies
-            // back-to-back without redundant L2/compute drains.
-            list.ResourceBarrier(&[
-                transition(f.picture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                transition(&history.picture, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-                transition(f.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                transition(depth_a, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-                transition(f.vectors, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                transition(vectors_a, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-            ]);
-            list.CopyResource(&history.picture, f.picture);
-            list.CopyResource(depth_a, f.depth);
-            list.CopyResource(vectors_a, f.vectors);
-            list.ResourceBarrier(&[
-                transition(f.picture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                transition(&history.picture, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
-                transition(f.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                transition(depth_a, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
-                transition(f.vectors, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                transition(vectors_a, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
-            ]);
+            // This frame becomes the frame before.
+            let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
+                list.ResourceBarrier(&[
+                    transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(to, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                list.CopyResource(to, from);
+                list.ResourceBarrier(&[
+                    transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    transition(to, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+                ]);
+            };
+            copy(f.picture, &history.picture);
+            copy(f.depth, depth_a);
+            copy(f.vectors, vectors_a);
+        }
+        if filled {
+            FILLED[way][0].fetch_add(count as u64, Relaxed);
         }
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;
@@ -633,7 +878,6 @@ pub(crate) fn interface(
     outputs: &[ID3D12Resource],
     size: [u32; 2],
     format: DXGI_FORMAT,
-    leading_barrier: bool,
 ) -> Result<(), String> {
     let host = crate::host::host().ok_or("no host device")?;
     let device = &host.device;
@@ -691,11 +935,8 @@ pub(crate) fn interface(
     // SAFETY: an open list; our heap, root signature and pipeline, live for the run; tables written above; the
     // caller's resources live until the list has run.
     unsafe {
-        // (the generator's writes to the frames finished before they are read here;
-        // MVFG's RESOLVE already ends with an all-UAV barrier so it passes false)
-        if leading_barrier {
-            list.ResourceBarrier(std::slice::from_ref(&all_uav));
-        }
+        // (the generator's writes to the frames finished before they are read here)
+        list.ResourceBarrier(std::slice::from_ref(&all_uav));
         list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
         list.SetComputeRootSignature(&shared.root);
         list.SetPipelineState(&shared.pipelines[INTERFACE]);
@@ -710,33 +951,4 @@ pub(crate) fn interface(
 }
 
 #[cfg(test)]
-#[test]
-#[ignore = "requires a D3D12 GPU"]
-fn pascal_mvfg_3x_on_gpu() {
-    let host = crate::host::host().unwrap();
-    let list = host.new_list().unwrap();
-    let size = [64, 64];
-    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    let input = |fmt| make_resource(&texture_desc(size, fmt, D3D12_RESOURCE_FLAG_NONE), read, "test input").unwrap();
-    let depth = input(DXGI_FORMAT_R32_FLOAT);
-    let vectors = input(DXGI_FORMAT_R16G16_FLOAT);
-    let picture = input(format);
-    let outputs: Vec<_> = (0..2).map(|_| make_resource(&texture_desc(size, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "test output").unwrap()).collect();
-    let context = Context::make(size, format, size).unwrap();
-    for reset in [true, false] {
-        context.generate(&list.list, &Frame { depth: &depth, vectors: &vectors, picture: &picture, outputs: &outputs,
-            size, format, render: size, vectors_scale: [1.0; 2], planes: [1000.0, 0.1], depth_inverted: true, reset }).unwrap();
-    }
-    unsafe {
-        list.list.Close().unwrap();
-        let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-        host.run_own(&list.list, &fence, 1).unwrap();
-        let start = std::time::Instant::now();
-        while fence.GetCompletedValue() == 0 {
-            assert!(start.elapsed().as_secs() < 20);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        host.device.GetDeviceRemovedReason().unwrap();
-    }
-}
+mod between_tests;

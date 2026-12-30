@@ -147,6 +147,8 @@ samplers from the console's sampler words. One the translation uses for comparis
   translator's). Pixel outputs are plain 32-bit values. A mesh program keeps the console's lanes per group,
   its vertex and primitive maxima, triangles; the host draws `DispatchMesh(x, 1, 1)`. A mismatch shows as
   "host pipeline refused" after the "shader replaced" line.
+  A pixel program's draws with a quad sample mask (the title fades one detail level into the next with it) run
+  the translation's quad mask variant, not the replacement.
 
 ## Ray tracing
 

@@ -944,12 +944,6 @@ extern "system" fn hook_update_dynamic() {
     unsafe { tick() };
 }
 
-fn rain_fix_default(value: Option<&str>) -> bool {
-    !value.map(str::trim).is_some_and(|v| {
-        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
-    })
-}
-
 /// Install before the title starts, even when initially off, so F10 works
 /// without restarting. Share the built-in weather hook if it was installed.
 pub(crate) fn install(hash: &str, base: usize, size: usize, weather_hooked: bool) {
@@ -975,7 +969,8 @@ pub(crate) fn install(hash: &str, base: usize, size: usize, weather_hooked: bool
             return;
         }
     }
-    let default_on = rain_fix_default(std::env::var("LARP_RAIN_FIX").ok().as_deref());
+    let default_on =
+        larp_hle::settings::rain_fix_default(std::env::var("LARP_RAIN_FIX").ok().as_deref());
     let _ = SITE.set(Site {
         base,
         globals: w.globals,
@@ -994,6 +989,8 @@ mod tests {
 
     #[test]
     fn rain_fix_defaults_on_unless_explicitly_disabled() {
+        use larp_hle::settings::rain_fix_default;
+
         assert!(rain_fix_default(None));
         for value in ["", "1", "on", "true", " On ", "unknown"] {
             assert!(rain_fix_default(Some(value)), "{value:?}");
@@ -1638,6 +1635,10 @@ mod tests {
         (image, site)
     }
 
+    // Both tests reach the disabled-rain callsite. Its interest cache is
+    // process-wide even though the counting subscriber is thread-local.
+    static DISABLED_RAIN_TRACE: Mutex<()> = Mutex::new(());
+
     #[test]
     fn disabled_wet_weather_logs_once_only_for_missing_free_roam_rain() {
         use std::sync::Arc;
@@ -1668,10 +1669,8 @@ mod tests {
             fn exit(&self, _: &span::Id) {}
         }
 
+        let _trace = DISABLED_RAIN_TRACE.lock().unwrap_or_else(|e| e.into_inner());
         let count = Arc::new(AtomicUsize::new(0));
-        // While only one subscriber exists, an event first reached by another
-        // test's thread, which has none, is switched off for every thread.
-        let _second = tracing::Dispatch::new(CountInfo(Arc::default()));
         let _guard = tracing::subscriber::set_default(CountInfo(count.clone()));
         let (_image, site) = weather_site();
         let world = World::new();
@@ -1709,6 +1708,7 @@ mod tests {
 
     #[test]
     fn weather_ticks_probe_only_on_warmup_and_root_changes() {
+        let _trace = DISABLED_RAIN_TRACE.lock().unwrap_or_else(|e| e.into_inner());
         let world = World::new();
         let replacement = World::new();
         let table = world.init().table;

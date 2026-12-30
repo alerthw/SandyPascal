@@ -24,8 +24,6 @@ larp-tracy = { path = "crates/larp-tracy" }
 larp-ultrawide = { path = "crates/larp-ultrawide" }
 larp-deflate = { path = "crates/larp-deflate" }
 larp-opus = { path = "crates/larp-opus" }
-larp-recomp = { path = "crates/larp-recomp" }
-tequila-sound = { path = "crates/tequila-sound" }
 
 # External crates
 # BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.
@@ -75,9 +73,7 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Whole-program Fat LTO across crates (`larp-hle` <-> `larp-gpu` <-> `larp-recomp`):
-# restores full cross-module inlining (~1.67x faster `thin_draw_ms` & 2x faster
-# `bind_tables_us` vs ThinLTO + CGU=16 + incremental).
+# Whole-program Fat LTO across crates (`larp-hle` <-> `larp-gpu` hot path).
 lto = "fat"
 codegen-units = 1
 

@@ -5,7 +5,8 @@
 //! title Begin or End the host query open on the host list is ended, and if
 //! title queries are still open a new one is begun, so at most one host
 //! occlusion query is active at a time although the title nests them
-//! (Vulkan forbids two active queries of one type). Each segment's count is
+//! (Vulkan forbids two active queries of one type). The new one is begun
+//! with the next draw ([`drawing`]), so none is ever empty. Each segment's count is
 //! added to every title query that was open for it when the list has run;
 //! the title's `ResolveQueryData` stores the answers into its buffer when
 //! the resolving list has run (`crate::list` `resolve_queries`).
@@ -194,6 +195,9 @@ pub(crate) struct OnList {
     /// A title query is open on the list: its draws are told
     /// ([`drawn`]).
     open: std::sync::atomic::AtomicBool,
+    /// The open queries have no segment yet: one begins with the next draw
+    /// ([`drawing`]).
+    wanted: std::sync::atomic::AtomicBool,
 }
 
 impl OnList {
@@ -331,6 +335,7 @@ impl Queries {
 
     /// Ends the open segment, if any: its count goes to every open query.
     fn end_segment(&mut self, list: &crate::host::HostList) {
+        list.queries().wanted.store(false, Ordering::Relaxed);
         let Some(slot) = self.segment.take() else { return };
         let chunk = &self.chunks[(slot / CHUNK) as usize];
         // SAFETY: an open list; our heap, the slot begun on it.
@@ -344,8 +349,19 @@ impl Queries {
         }
     }
 
+    /// The open queries, if there are any, want a segment: it begins with
+    /// the next draw ([`drawing`]). A host query with no draw in it says
+    /// nothing a count of zero does not, and resolved, with a draw behind it,
+    /// it stopped a GTX 1060 (driver 582.66) for two seconds and lost the
+    /// device in a test of its own. A title query is empty where its draws
+    /// are left out or their pipelines are not made yet.
+    fn want_segment(&self, list: &crate::host::HostList) {
+        list.queries().wanted.store(!self.open.is_empty(), Ordering::Relaxed);
+    }
+
     /// Begins a segment for the open queries, if there are any.
     fn begin_segment(&mut self, list: &crate::host::HostList) {
+        list.queries().wanted.store(false, Ordering::Relaxed);
         if self.open.is_empty() {
             return;
         }
@@ -474,7 +490,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
     if q.open.len() >= OPEN_MOST {
         count(C_FULL, 1);
         list.defer_write(heap.answers.answer(index) as *mut u8, crate::queue::Written::Own(OLD), 8);
-        q.begin_segment(list);
+        q.want_segment(list);
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -493,7 +509,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
         cut: false,
         lost: false,
     });
-    q.begin_segment(list);
+    q.want_segment(list);
     list.queries().open.store(true, Ordering::Relaxed);
 }
 
@@ -517,7 +533,7 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
             let mut o = q.open.remove(at);
             q.flush(list, &mut o);
             finish(list, &o);
-            q.begin_segment(list);
+            q.want_segment(list);
         }
     }
     list.queries().open.store(!q.open.is_empty(), Ordering::Relaxed);
@@ -526,6 +542,15 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
         heap.answers.pending(index).store(1, Ordering::Relaxed);
         let at = std::ptr::from_ref(heap.answers.pending(index)) as *mut u8;
         list.defer_write(at, crate::queue::Written::Own(0), 8);
+    }
+}
+
+/// A title draw is recorded into `list` next: the segment that the title
+/// queries open there want begins before it. One load while none does.
+#[inline]
+pub(crate) fn drawing(list: &crate::host::HostList) {
+    if list.queries().wanted.load(Ordering::Relaxed) {
+        list.queries().state().begin_segment(list);
     }
 }
 
@@ -559,14 +584,14 @@ pub(crate) fn drawn(list: &crate::host::HostList, ran: bool, what: impl FnOnce()
 
 /// Records `work`, a draw of the layer's own, into `list` outside the
 /// title's queries: the open segment ends before it and another begins
-/// after, so no query counts its samples.
+/// with the next draw, so no query counts its samples.
 pub(crate) fn outside(list: &crate::host::HostList, work: impl FnOnce()) {
     if !list.queries().open() {
         return work();
     }
     list.queries().state().end_segment(list);
     work();
-    list.queries().state().begin_segment(list);
+    list.queries().state().want_segment(list);
 }
 
 /// `list` is closed where its title list waits for a memory value
@@ -594,7 +619,7 @@ pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
         q.hold(&o.answers);
     }
     q.open = open;
-    q.begin_segment(list);
+    q.want_segment(list);
     list.queries().open.store(true, Ordering::Relaxed);
 }
 
@@ -649,6 +674,7 @@ pub(crate) fn reset(list: &crate::host::HostList) {
     // landing may recycle them. An unreset list drops its chunks outright.
     CHUNK_POOL.release(&mut q.chunks);
     list.queries().open.store(false, Ordering::Relaxed);
+    list.queries().wanted.store(false, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -713,6 +739,58 @@ mod tests {
         let idle = pool.idle.lock().unwrap();
         pool.release(&mut Vec::new());
         assert!(idle.is_empty());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod segment_tests {
+    use super::*;
+
+    /// Records into a list of the real device and never runs it.
+    #[test]
+    #[ignore = "requires an isolated D3D12 device"]
+    fn a_segment_begins_with_a_draw_and_never_without_one() {
+        let list = crate::host::host().expect("a D3D12 device").new_list().expect("a list");
+        let desc = Desc { kind: HEAP_OCCLUSION, count: 8, nodes: 0 };
+        let mut heap: This = std::ptr::null_mut();
+        assert_eq!(create(std::ptr::null_mut(), &desc, &HEAP_IIDS[0], &mut heap), 0);
+        let used = || list.queries().state().used;
+        // Nothing drawn: nothing on the host.
+        begin(&list, heap, OCCLUSION, 0);
+        assert!(list.queries().open());
+        drawn(&list, false, String::new);
+        end(&list, heap, OCCLUSION, 0);
+        assert!(!list.queries().open());
+        drawing(&list);
+        assert_eq!(used(), 0);
+        // Two draws, one segment.
+        begin(&list, heap, OCCLUSION, 1);
+        assert_eq!(used(), 0);
+        for _ in 0..2 {
+            drawing(&list);
+            drawn(&list, true, String::new);
+            assert_eq!(used(), 1);
+        }
+        // Another query inside it, and a draw of the layer's own.
+        begin(&list, heap, OCCLUSION, 2);
+        outside(&list, || assert!(list.queries().state().segment.is_none()));
+        assert_eq!(used(), 1);
+        drawing(&list);
+        assert_eq!(used(), 2);
+        end(&list, heap, OCCLUSION, 2);
+        assert_eq!(list.queries().state().open[0].slots, [0, 1]);
+        // The outer one goes on in the next part of the list; nothing more
+        // is drawn in it.
+        let open = hand_over(&list);
+        drawing(&list);
+        take_over(&list, open);
+        end(&list, heap, OCCLUSION, 1);
+        drawing(&list);
+        assert_eq!(used(), 2);
+        assert!(list.queries().state().segment.is_none());
+        list.close();
+        list.release();
+        release(heap);
     }
 }
 

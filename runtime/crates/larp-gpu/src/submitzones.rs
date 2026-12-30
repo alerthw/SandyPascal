@@ -12,118 +12,8 @@
 //! began.
 //! A reader of the trace finds the frames by "the title's present".
 
-use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Instant;
+use std::cell::RefCell;
 use larp_tracy::Zone;
-
-/// Number of `Host::submit` stages tracked by lightweight atomic counters
-/// (`Place::Lock` through `Place::After`).
-const STAGE_COUNT: usize = 16;
-
-static STAGE_US: [AtomicU64; STAGE_COUNT] = [const { AtomicU64::new(0) }; STAGE_COUNT];
-
-#[inline]
-fn stage_index(place: Place) -> Option<usize> {
-    match place {
-        Place::Lock => Some(0),
-        Place::Plan => Some(1),
-        Place::Blocked => Some(2),
-        Place::Sweep => Some(3),
-        Place::Begin => Some(4),
-        Place::AskOnce => Some(5),
-        Place::Steps => Some(6),
-        Place::Preludes => Some(7),
-        Place::Flush => Some(8),
-        Place::Snapshots => Some(9),
-        Place::PiecesSend => Some(10),
-        Place::TextureSend => Some(11),
-        Place::SmallSend => Some(12),
-        Place::CardBefore => Some(13),
-        Place::Execute => Some(14),
-        Place::After => Some(15),
-        _ => None,
-    }
-}
-
-/// Sub-breakdown of `Place::SmallSend` (`heap_send`, `small_send`, `early_pieces`, `sig_tiles`).
-static SMALL_SUB_US: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-
-pub(crate) const SMALL_HEAP: usize = 0;
-pub(crate) const SMALL_OWNED: usize = 1;
-pub(crate) const SMALL_EARLY_PIECES: usize = 2;
-pub(crate) const SMALL_SIG_TILES: usize = 3;
-
-#[inline]
-pub(crate) fn add_small_sub(slot: usize, started: Instant) {
-    SMALL_SUB_US[slot].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-}
-
-/// Hybrid 28: sub-breakdown of `texture_send` and `heap_scatter_send` + async GPU frame time.
-static DETAIL_SUB_US: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-pub(crate) const SUB_TEX_MIPS: usize = 0;
-pub(crate) const SUB_TEX_DRAIN: usize = 1;
-pub(crate) const SUB_TEX_MIRROR: usize = 2;
-pub(crate) const SUB_HEAP_PREP: usize = 3;
-pub(crate) const SUB_HEAP_REC: usize = 4;
-
-#[inline]
-pub(crate) fn add_detail_sub(slot: usize, started: Instant) {
-    DETAIL_SUB_US[slot].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-}
-
-static GPU_FRAME_RENDER_US: AtomicU64 = AtomicU64::new(0);
-static GPU_FRAME_GAP_US: AtomicU64 = AtomicU64::new(0);
-static GPU_FRAME_SAMPLES: AtomicU64 = AtomicU64::new(0);
-
-#[inline]
-pub(crate) fn note_gpu_frame(render_us: u64, gap_us: u64) {
-    GPU_FRAME_RENDER_US.fetch_add(render_us, Relaxed);
-    GPU_FRAME_GAP_US.fetch_add(gap_us, Relaxed);
-    GPU_FRAME_SAMPLES.fetch_add(1, Relaxed);
-}
-
-/// Logs average per-frame milliseconds for every stage of `Host::submit`
-/// alongside the periodic `submitahead` summary line.
-pub(crate) fn line(frames: f64) {
-    if frames <= 0.0 {
-        return;
-    }
-    let s: [u64; STAGE_COUNT] = std::array::from_fn(|i| STAGE_US[i].swap(0, Relaxed));
-    let sub: [u64; 4] = std::array::from_fn(|i| SMALL_SUB_US[i].swap(0, Relaxed));
-    let det: [u64; 5] = std::array::from_fn(|i| DETAIL_SUB_US[i].swap(0, Relaxed));
-    let gpu_n = GPU_FRAME_SAMPLES.swap(0, Relaxed);
-    let gpu_render = GPU_FRAME_RENDER_US.swap(0, Relaxed);
-    let gpu_gap = GPU_FRAME_GAP_US.swap(0, Relaxed);
-    let total: u64 = s.iter().sum();
-    if total == 0 {
-        return;
-    }
-    let ms = |i: usize| s[i] as f64 / 1e3 / frames;
-    let sms = |i: usize| sub[i] as f64 / 1e3 / frames;
-    let dms = |i: usize| det[i] as f64 / 1e3 / frames;
-    tracing::info!(
-        "submit phases/frame (ms, total {:.2}): lock={:.2} plan={:.2} blocked={:.2} sweep={:.2} begin={:.2} \
-         ask={:.2} steps={:.2} preludes={:.2} flush={:.2} snap={:.2} pieces={:.2} tex={:.2} (mips={:.2} drain={:.2} \
-         mirror={:.2}) small={:.2} (heap={:.2} [prep={:.2} rec={:.2}] owned={:.2} epieces={:.2} tiles={:.2}) \
-         card={:.2} exec={:.2} after={:.2}",
-        total as f64 / 1e3 / frames,
-        ms(0), ms(1), ms(2), ms(3), ms(4),
-        ms(5), ms(6), ms(7), ms(8), ms(9), ms(10), ms(11),
-        dms(0), dms(1), dms(2),
-        ms(12),
-        sms(0), dms(3), dms(4), sms(1), sms(2), sms(3),
-        ms(13), ms(14), ms(15),
-    );
-    if gpu_n > 0 {
-        let r = gpu_render as f64 / 1e3 / gpu_n as f64;
-        let g = gpu_gap as f64 / 1e3 / gpu_n as f64;
-        tracing::info!(
-            "gpu_frame (async, n={gpu_n}): render={r:.2} ms gap={g:.2} ms span={:.2} ms",
-            r + g,
-        );
-    }
-}
 
 /// A place or stage that has a zone.
 #[derive(Clone, Copy)]
@@ -197,8 +87,6 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
-    /// Active lightweight timer for `Host::submit` stage breakdown (always-on, zero locks).
-    static ACTIVE_STAGE: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
 }
 
 fn of(place: Place) -> Zone {
@@ -241,39 +129,30 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
-    prev_stage: Option<(usize, Instant)>,
-    tracks_stage: bool,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None, prev_stage: None, tracks_stage: false };
+        return Opened { zone: None, outer: None };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer, prev_stage: None, tracks_stage: false }
+    Opened { zone: Some(zone), outer }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
-    let now = Instant::now();
-    let prev_stage = ACTIVE_STAGE.replace(Some((0, now)));
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None, prev_stage, tracks_stage: true };
+        return Opened { zone: None, outer: None };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer, prev_stage, tracks_stage: true }
+    Opened { zone: Some(zone), outer }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
-        if self.tracks_stage {
-            if let Some((idx, started)) = ACTIVE_STAGE.replace(self.prev_stage) {
-                STAGE_US[idx].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-            }
-        }
         if !larp_tracy::ON {
             return;
         }
@@ -288,12 +167,6 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
-    if let Some(next_idx) = stage_index(place) {
-        let now = Instant::now();
-        if let Some((prev_idx, started)) = ACTIVE_STAGE.replace(Some((next_idx, now))) {
-            STAGE_US[prev_idx].fetch_add(now.saturating_duration_since(started).as_micros() as u64, Relaxed);
-        }
-    }
     if !larp_tracy::ON {
         return;
     }

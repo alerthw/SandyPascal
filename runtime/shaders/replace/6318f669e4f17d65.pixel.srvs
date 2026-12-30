@@ -1,0 +1,5 @@
+# Packed byte biases in ud[2].w, two bits per root SRV in units of 4 bytes.
+shift 11
+128 1 3 56
+129 0 6 1524
+130 0 4 16

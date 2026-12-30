@@ -23,7 +23,7 @@
 //!   must lie inside its process's. A new thread starts with its process's
 //!   mask, not its creator's (on Windows; Wine's server does the same), so
 //!   each thread is bound by itself, before it runs anything of its own:
-//!   - the title's main thread first thing (`spawn_main`'s start, [`title_thread`]);
+//!   - the title's main thread first thing (`spawn_main`'s start, [`title_main_thread`]);
 //!   - every thread a title image creates: the title's `CreateThread` is
 //!     this module's, which creates it suspended and binds it ([`CreateThread`]);
 //!   - the layer's threads that run title code (the task queues' workers,
@@ -58,16 +58,23 @@
 //! even when `LARP_AUDIO_CORES=primary` is set.
 //! `LARP_AUDIO_MMCSS=1` opts APU, DSP and time-critical title threads into
 //! Pro Audio. XMA decoders retain their separate `LARP_AUDIO_PRIORITY` policy.
+//!
+//! `LARP_PRIORITY_BOOST=title` limits the title's wake-boost requests to its
+//! main thread and threads it creates. The default keeps wake boosts enabled.
+//! `0` or `allow` forwards the request to Windows for the whole process.
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, OwnedHandle};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
@@ -278,7 +285,7 @@ fn mode() -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
-    if let Some(mask) = effective_worker_mask() {
+    if let Some(mask) = bound_to() {
         larp_gpu::set_frame_threads(mask.count_ones() as usize);
         larp_gpu::on_frame_thread(frame_thread);
         if background_ecores_mask().is_some() {
@@ -451,9 +458,9 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`effective_worker_mask`]'s processors, if any.
+/// Binds `thread` to [`bound_to`]'s processors, if any.
 fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = effective_worker_mask() else { return };
+    let Some(mask) = bound_to() else { return };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -505,151 +512,13 @@ impl AudioCores {
     }
 }
 
-/// Reserve a complete fast SMT core, never two arbitrary logical processors.
-/// Unknown or restricted topology leaves scheduling to Windows.
-fn select_dedicated_masks(proc_mask: usize, cores: &[(u8, u64)]) -> Option<(usize, usize)> {
-    if proc_mask.count_ones() < 12 || cores.iter().filter(|(_, m)| *m & proc_mask as u64 != 0).count() < 6 {
-        return None;
-    }
-    let fastest = fastest_mask(cores)?;
-    let audio = cores.iter().map(|&(_, m)| m as usize).filter(|&m| {
-        m.count_ones() == 2 && m & proc_mask == m && m & fastest as usize == m
-    }).max()?;
-    Some((audio, proc_mask & !audio))
-}
-
-fn combine_worker_mask(bound: Option<usize>, dedicated_worker: Option<usize>) -> Option<usize> {
-    match (bound, dedicated_worker) {
-        (Some(b), Some(w)) => {
-            let masked = b & w;
-            Some(if masked != 0 { masked } else { b })
+fn bind_audio(thread: *mut c_void, policy: AudioCores) {
+    if let Some(mask) = policy.mask(placement()) {
+        // SAFETY: a host thread handle and a subset of the process mask.
+        if unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(thread, mask) } == 0 {
+            tracing::debug!("audio: host declined thread affinity");
         }
-        (Some(b), None) => Some(b),
-        (None, Some(w)) => Some(w),
-        (None, None) => None,
     }
-}
-
-/// Reserve one verified SMT pair when the profile requests it.
-fn dedicated_core_masks() -> Option<(usize, usize)> {
-    static MASKS: OnceLock<Option<(usize, usize)>> = OnceLock::new();
-    *MASKS.get_or_init(|| {
-        let on = matches!(
-            std::env::var("LARP_AUDIO_DEDICATED_CORE").ok().as_deref().map(str::trim),
-            Some("1" | "on" | "true" | "yes")
-        );
-        if !on {
-            return None;
-        }
-        let mut proc_mask: usize = 0;
-        let mut sys_mask: usize = 0;
-        // SAFETY: current process pseudo-handle and stack masks.
-        let ok = unsafe {
-            windows_sys::Win32::System::Threading::GetProcessAffinityMask(
-                windows_sys::Win32::System::Threading::GetCurrentProcess(),
-                &raw mut proc_mask,
-                &raw mut sys_mask,
-            ) != 0
-        };
-        if !ok {
-            return None;
-        }
-        let (audio_mask, worker_mask) = select_dedicated_masks(proc_mask, &classed_cores().ok()?)?;
-        tracing::info!(
-            audio_mask = format_args!("{audio_mask:#x}"),
-            worker_mask = format_args!("{worker_mask:#x}"),
-            "audio: dedicated physical core reserved exclusively for real audio mixer (LARP_AUDIO_DEDICATED_CORE=1)"
-        );
-        Some((audio_mask, worker_mask))
-    })
-}
-
-pub(crate) fn dedicated_audio_core_mask() -> Option<usize> {
-    dedicated_core_masks().map(|(audio, _)| audio)
-}
-
-fn dedicated_worker_mask() -> Option<usize> {
-    dedicated_core_masks().map(|(_, worker)| worker)
-}
-
-fn effective_worker_mask() -> Option<usize> {
-    combine_worker_mask(bound_to(), dedicated_worker_mask())
-}
-
-thread_local! {
-    /// True once the calling thread has called an audio mixer HLE entry point
-    /// (`XDspSubmitCommand` or `Xma::advance_read`) at `TIME_CRITICAL` priority.
-    static AUDIO_MIXER_THREAD: Cell<bool> = const { Cell::new(false) };
-    /// True once `pin_audio_mixer_thread` has finished checking/applying affinity on this thread.
-    static AUDIO_MIXER_PINNED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Fast (~0.3 ns TLS) check: true ONLY on the real title audio mixer thread(s),
-/// NOT on `title-main` or D3D12/RTSS render threads that also run at `TIME_CRITICAL`.
-#[inline(always)]
-pub(crate) fn is_audio_mixer_thread() -> bool {
-    AUDIO_MIXER_THREAD.get()
-}
-
-/// Marks the calling thread as a real title audio mixer thread and, when
-/// `LARP_AUDIO_DEDICATED_CORE=1` is active and the thread runs at
-/// `THREAD_PRIORITY_TIME_CRITICAL`, pins it exclusively to the reserved audio core.
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn mark_audio_mixer_thread(source: &'static str) {
-    if AUDIO_MIXER_PINNED.get() {
-        return;
-    }
-    mark_audio_mixer_thread_slow(source);
-}
-
-#[cold]
-fn mark_audio_mixer_thread_slow(source: &'static str) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetThreadPriority, SetThreadAffinityMask};
-    let thread = current_thread();
-    // SAFETY: pseudo-handle refers to the calling thread.
-    let priority = unsafe { GetThreadPriority(thread) };
-    if priority < THREAD_PRIORITY_TIME_CRITICAL || priority == i32::MAX {
-        // Non-realtime helper/init call; do not pin or falsely mark as real-time mixer.
-        return;
-    }
-    AUDIO_MIXER_THREAD.set(true);
-    AUDIO_MIXER_PINNED.set(true);
-    let eco_qos_disabled = disable_thread_power_throttling(thread);
-    if audio_mixer_mmcss() || audio_mmcss() {
-        ensure_title_audio(priority, register_pro_audio);
-    }
-    let mmcss = TITLE_AUDIO.with(|slot| {
-        let guard = slot.take();
-        let registered = guard.is_some();
-        slot.set(guard);
-        registered
-    });
-    if let Some(audio_mask) = dedicated_audio_core_mask() {
-        // SAFETY: pseudo-handle and validated subset of process affinity mask.
-        let prev = unsafe { SetThreadAffinityMask(thread, audio_mask) };
-        let tid = unsafe { GetCurrentThreadId() };
-        tracing::info!(
-            tid,
-            source,
-            priority,
-            mmcss,
-            eco_qos_disabled,
-            audio_mask = format_args!("{audio_mask:#x}"),
-            prev_mask = format_args!("{prev:#x}"),
-            "audio: pinned real audio mixer thread to dedicated physical core"
-        );
-    }
-}
-
-fn bind_audio(thread: *mut c_void, policy: AudioCores) -> Option<usize> {
-    let mask = combine_worker_mask(policy.mask(placement()), dedicated_worker_mask())?;
-    // SAFETY: a host thread handle and a subset of the process mask.
-    if unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(thread, mask) } == 0 {
-        tracing::debug!("audio: host declined thread affinity");
-        return None;
-    }
-    Some(mask)
 }
 
 fn disable_thread_power_throttling(thread: *mut c_void) -> bool {
@@ -686,18 +555,14 @@ impl Drop for ProAudio {
 fn register_pro_audio() -> Option<ProAudio> {
     type Set = unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
     type Revert = unsafe extern "system" fn(*mut c_void) -> i32;
-    type SetPrio = unsafe extern "system" fn(*mut c_void, i32) -> i32;
-    const AVRT_PRIORITY_CRITICAL: i32 = 2;
-    // Resolve exports before acquiring anything. The host caches the DLL.
-    static AVRT: OnceLock<Option<(Set, Revert, Option<SetPrio>)>> = OnceLock::new();
-    let &(set, revert, set_prio) = AVRT.get_or_init(|| {
+    // Resolve both exports before acquiring anything. The host caches the DLL.
+    static AVRT: OnceLock<Option<(Set, Revert)>> = OnceLock::new();
+    let &(set, revert) = AVRT.get_or_init(|| {
         let set = crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW")?;
         let revert = crate::host::function("avrt.dll", "AvRevertMmThreadCharacteristics")?;
-        let set_prio = crate::host::function("avrt.dll", "AvSetMmThreadPriority")
-            .map(|f| unsafe { std::mem::transmute::<usize, SetPrio>(f) });
         // SAFETY: these are the documented signatures of the System32 exports.
         Some(unsafe {
-            (std::mem::transmute::<usize, Set>(set), std::mem::transmute::<usize, Revert>(revert), set_prio)
+            (std::mem::transmute::<usize, Set>(set), std::mem::transmute::<usize, Revert>(revert))
         })
     }).as_ref()?;
     let mut index = 0;
@@ -706,10 +571,6 @@ fn register_pro_audio() -> Option<ProAudio> {
     if handle.is_null() {
         None
     } else {
-        if let Some(set_prio) = set_prio {
-            // SAFETY: valid MMCSS task handle; matches tequila-sound/src/scheduling.rs.
-            let _ = unsafe { set_prio(handle, AVRT_PRIORITY_CRITICAL) };
-        }
         Some(ProAudio { handle, revert })
     }
 }
@@ -719,76 +580,26 @@ fn register_pro_audio() -> Option<ProAudio> {
     None
 }
 
-// Opt-in (`LARP_AUDIO_MMCSS=1`, default OFF) for host DSP/XMA/APU workers:
-// registering every busy worker with MMCSS triggers Windows' SystemResponsiveness
-// throttle (20-60 ms demotion to Priority 1).
+// Keep real-time MMCSS scheduling opt-in on hybrid and small CPUs, where
+// boosting more workers can starve the threads they depend on.
 pub(crate) fn audio_mmcss() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| priority_opt_in(std::env::var("LARP_AUDIO_MMCSS").ok().as_deref()))
 }
 
-// Opt-in (`LARP_AUDIO_MIXER_MMCSS=1`, default OFF): Windows MMCSS "Pro Audio"
-// + AVRT_PRIORITY_CRITICAL elevates mixer threads to priority 26 and enables
-// Windows SystemResponsiveness throttling, which in live HF3 logs caused
-// `DSP late` to regress from 0 to 5-19 (triggering Hybrid19 reduction=2).
-// Keep default OFF so raw TIME_CRITICAL (15) + EcoQoS-off + dedicated core
-// delivers deterministic <50 us scheduling and 0 DSP late.
-#[allow(dead_code)]
-pub(crate) fn audio_mixer_mmcss() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| priority_opt_in(std::env::var("LARP_AUDIO_MIXER_MMCSS").ok().as_deref()))
-}
-
-/// Initializes a `tequila-sound` decoder worker thread (console float mode,
-/// high-QoS power throttling disabled, and audio-core affinity policy).
-pub fn sound_worker() {
-    console_float_mode();
-    let thread = current_thread();
-    let _ = disable_thread_power_throttling(thread);
-    let _ = bind_audio(thread, AudioCores::get());
-}
-
 /// Keep the returned guard for the whole worker loop. XMA can opt out of
 /// priority changes while keeping the console float mode and affinity.
-#[allow(dead_code)]
 #[must_use]
 pub(crate) fn audio_thread(priority: Option<i32>, role: &'static str, mmcss: bool) -> Option<ProAudio> {
     console_float_mode();
     let thread = current_thread();
-    let policy = AudioCores::get();
-    // Lightweight `DSP` (~2-4% CPU, 24 us/job) runs UNPINNED at TIME_CRITICAL so
-    // Windows schedules it immediately on any free core (0 DSP late).
-    // Keep the dedicated audio physical core (`0xc000`) 100% exclusive to the
-    // title's `TIME_CRITICAL` audio mixer threads: route ALL `XMA` workers
-    // (`priority=HIGHEST=2`, strictly above all `NORMAL=0` render/thin threads)
-    // onto `worker_mask` (`0x3fff`) via `bind_audio` so XMA workers never starve
-    // behind the 2 `TIME_CRITICAL` mixer threads on `0xc000`.
-    let apply_affinity = || -> Option<usize> {
-        if role == "DSP" {
-            return None;
-        }
-        bind_audio(thread, policy)
-    };
-    let mut bound = apply_affinity();
+    bind_audio(thread, AudioCores::get());
     let priority = priority?;
     let high_qos = disable_thread_power_throttling(thread);
     // SAFETY: the pseudo-handle refers to this worker.
     let raised = unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) != 0 };
     let guard = if mmcss { register_pro_audio() } else { None };
-    // Windows `AvSetMmThreadCharacteristicsW` resets thread affinity back to the
-    // process mask. Re-apply audio worker affinity AFTER MMCSS registration.
-    if guard.is_some() {
-        bound = apply_affinity();
-    }
-    tracing::info!(
-        role,
-        priority,
-        raised,
-        high_qos,
-        mmcss = guard.is_some(),
-        affinity = ?bound.map(|m| format!("{m:#x}")),
-        "audio: worker scheduling"
-    );
+    tracing::info!(role, priority, raised, high_qos, mmcss = guard.is_some(), "audio: worker scheduling");
     guard
 }
 
@@ -810,9 +621,23 @@ fn ensure_title_audio(priority: i32, register: impl FnOnce() -> Option<ProAudio>
 
 /// Binds the calling thread, one that runs title code, where the title's
 /// threads run and sets the console's floating-point mode. Called first by such a thread.
+pub fn sound_worker() {
+    console_float_mode();
+    bind_audio(current_thread(), AudioCores::get());
+}
+
 pub fn title_thread() {
     console_float_mode();
     bind(current_thread(), Side::Title);
+}
+
+/// Called before DLL attach and TLS callbacks. Layer workers that only run
+/// title callbacks share the placement above, but keep their own wake boosts.
+pub fn title_main_thread() {
+    title_thread();
+    if priority_boost() == PriorityBoost::Title {
+        track_title_thread(current_thread());
+    }
 }
 
 /// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
@@ -873,6 +698,11 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
         ensure_title_audio(priority, register_pro_audio);
     }
     let result = start(parameter);
+    if priority_boost() == PriorityBoost::Title {
+        // SAFETY: this ID cannot be reused while this thread is running.
+        let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        TITLE_BOOST.lock().unwrap_or_else(|e| e.into_inner()).threads.remove(&id);
+    }
     if TITLE_ATTEMPTED.get() {
         drop(TITLE_AUDIO.take());
     }
@@ -926,16 +756,22 @@ pub extern "system" fn CreateThread(
     } else {
         (start, parameter, None)
     };
-    let bind_before_start = effective_worker_mask().is_some();
-    let host_flags = if bind_before_start { flags | CREATE_SUSPENDED } else { flags };
+    let bind_before_start = bound_to().is_some();
+    let track = priority_boost() == PriorityBoost::Title;
+    let host_flags = if bind_before_start || track { flags | CREATE_SUSPENDED } else { flags };
     let thread = create(attributes, stack, start, parameter, host_flags, id);
     if thread.is_null() {
         if let Some(wrapped) = wrapped {
             // SAFETY: Windows did not create a thread to take ownership.
             drop(unsafe { Box::from_raw(wrapped) });
         }
-    } else if bind_before_start {
-        bind(thread, Side::Title);
+    } else if bind_before_start || track {
+        if bind_before_start {
+            bind(thread, Side::Title);
+        }
+        if track {
+            track_title_thread(thread);
+        }
         if flags & CREATE_SUSPENDED == 0 {
             host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
         }
@@ -948,7 +784,7 @@ pub extern "system" fn CreateThread(
 /// better cores); in the other modes the host's call as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
-    match effective_worker_mask() {
+    match bound_to() {
         Some(bound) => {
             SAID.call_once(|| {
                 tracing::debug!(
@@ -1146,6 +982,150 @@ pub fn with_recording_priority<T>(record: impl FnOnce() -> T) -> T {
     )
 }
 
+/// The priority of one thread that others go ahead of, lifted while a switch is
+/// on: one that is as high already, or higher, keeps its own. The thread itself
+/// asks, again and again.
+#[derive(Debug)]
+pub struct Lift {
+    to: i32,
+    /// What it was given here, and what it had in place of that.
+    given: Option<(i32, i32)>,
+}
+
+impl Default for Lift {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Lift {
+    /// To the normal priority.
+    pub const fn new() -> Self {
+        Self::to(windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL)
+    }
+
+    /// To this one, the normal priority or above.
+    pub const fn to(priority: i32) -> Self {
+        Self { to: priority, given: None }
+    }
+
+    /// From the next [`Self::apply`] on ahead of the normal priority, or just
+    /// to it.
+    pub const fn aim(&mut self, ahead: bool) {
+        use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
+        self.to = if ahead { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    }
+
+    /// On the thread itself. What it has now, and its own priority.
+    pub fn apply(&mut self, lifted: bool) -> (i32, i32) {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
+        // SAFETY: the pseudo-handle is used synchronously on the calling thread.
+        let now = unsafe { GetThreadPriority(GetCurrentThread()) };
+        if now == i32::MAX {
+            return (now, now); // (It could not be told.)
+        }
+        let set = self.step(now, lifted);
+        // SAFETY: as above.
+        let has = match set {
+            Some(to) if unsafe { SetThreadPriority(GetCurrentThread(), to) } != 0 => to,
+            _ => now,
+        };
+        (has, self.given.map_or(has, |(_, own)| own))
+    }
+
+    /// Whether the thread has what was given here, as of the last
+    /// [`Self::apply`].
+    pub const fn lifted(&self) -> bool {
+        self.given.is_some()
+    }
+
+    /// What to set, if anything, on a thread that has `now`. Any priority but
+    /// the one given here is its owner's wish, also one asked for since.
+    fn step(&mut self, now: i32, lifted: bool) -> Option<i32> {
+        let own = match self.given {
+            Some((given, own)) if given == now => own,
+            _ => now,
+        };
+        let to = if lifted { own.max(self.to) } else { own };
+        self.given = (to != own).then_some((to, own));
+        (to != now).then_some(to)
+    }
+}
+
+/// How long a thread may go ahead of those it is lifted over: a part of the time
+/// that goes by. What it leaves is kept, and what it took too much is made up
+/// for, but not more than [`Self::KEPT`] either way. What counts is the time it
+/// had a processor while it was ahead: asleep or in line it takes nothing. It is
+/// only asked, and stops nobody: who runs on ahead for longer than that before
+/// asking again gets more than its part.
+#[derive(Debug)]
+pub struct Allowance {
+    part: f64,
+    /// What it has left, in seconds.
+    left: f64,
+    /// The last question: when, what the thread had run ([`cycles`]), and
+    /// whether it has been ahead since.
+    last: Option<(Instant, [u64; 2], bool)>,
+}
+
+impl Allowance {
+    const KEPT: Duration = Duration::from_millis(60);
+
+    /// This part of the time, in percent of one processor's.
+    pub const fn new(percent: u32) -> Self {
+        Self { part: percent as f64 / 100.0, left: Self::KEPT.as_millis() as f64 / 1e3, last: None }
+    }
+
+    /// Asked by the thread itself, again and again: whether it may go ahead from
+    /// now on, until it asks the next time.
+    pub fn ahead(&mut self) -> bool {
+        // (Where the time cannot be told, nobody goes ahead.)
+        let Some(ran) = cycles() else { return false };
+        let now = Instant::now();
+        if let Some((at, before, ahead)) = self.last {
+            let clock = ran[1].saturating_sub(before[1]).max(1);
+            let busy = ran[0].saturating_sub(before[0]) as f64 / clock as f64;
+            self.pass(now.saturating_duration_since(at), if ahead { busy.min(1.0) } else { 0.0 });
+        }
+        let ahead = self.left > 0.0;
+        self.last = Some((now, ran, ahead));
+        ahead
+    }
+
+    /// So much time went by, and in this part of it the thread ran ahead of the
+    /// others.
+    fn pass(&mut self, time: Duration, busy: f64) {
+        let (time, kept) = (time.as_secs_f64(), Self::KEPT.as_secs_f64());
+        self.left = ((self.left + time * self.part).min(kept) - time * busy).max(-kept);
+    }
+}
+
+/// The processor's cycles this thread had so far, and the counter they are
+/// counted by.
+pub(crate) fn cycles() -> Option<[u64; 2]> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Threading::GetCurrentThread;
+
+        // (The binding is behind a feature nothing else here needs.)
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
+        }
+        let mut ran = 0;
+        // SAFETY: this thread's pseudo-handle, and a u64 of ours to write.
+        if unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut ran) } == 0 {
+            return None;
+        }
+        // SAFETY: every x86-64 processor has the counter.
+        let clock = unsafe { core::arch::x86_64::_rdtsc() };
+        Some([ran, clock])
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    None
+}
+
 fn record_at_priority<T>(
     cap: Option<i32>,
     get: impl Fn() -> i32,
@@ -1203,20 +1183,12 @@ fn set_thread_priority(
     }
     if priority == THREAD_PRIORITY_TIME_CRITICAL {
         let eco_qos_disabled = disable_thread_power_throttling(thread);
-        // Do NOT blanket-pin every TIME_CRITICAL thread to the dedicated audio core:
-        // GTA VI also runs `title-main` and the D3D12/Present thread at TIME_CRITICAL.
-        // Only the actual audio mixer thread is surgically pinned in `mark_audio_mixer_thread`.
-        if dedicated_audio_core_mask().is_none() && AudioCores::get().overrides_title(mode()) {
+        if AudioCores::get().overrides_title(mode()) {
             bind_audio(thread, AudioCores::Primary);
         }
         static LOGGED: OnceLock<()> = OnceLock::new();
         LOGGED.get_or_init(|| {
-            tracing::info!(
-                eco_qos_disabled,
-                mmcss_opt_in = mmcss,
-                dedicated_core = dedicated_audio_core_mask().is_some(),
-                "audio: time-critical title thread"
-            )
+            tracing::info!(eco_qos_disabled, mmcss_opt_in = mmcss, "audio: time-critical title thread")
         });
     }
     // Remote raises after title_start and remote lowerings cannot register or
@@ -1240,18 +1212,121 @@ fn set_thread_priority(
     result
 }
 
-/// Keeps Windows wake boosts active when the title tries to disable them.
-pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    let keep = *KEEP.get_or_init(|| {
-        !std::env::var("LARP_PRIORITY_BOOST")
-            .is_ok_and(|value| value.trim() == "0" || value.trim().eq_ignore_ascii_case("allow"))
-    });
-    if keep && disable != 0 {
-        tracing::debug!("priority boost: kept Windows wake boosts enabled");
-        return 1;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriorityBoost {
+    Keep,
+    Allow,
+    Title,
+}
+
+fn parse_priority_boost(value: Option<&str>) -> PriorityBoost {
+    let value = value.unwrap_or_default().trim();
+    if value.eq_ignore_ascii_case("title") {
+        PriorityBoost::Title
+    } else if value == "0" || value.eq_ignore_ascii_case("allow") {
+        PriorityBoost::Allow
+    } else {
+        PriorityBoost::Keep
     }
-    host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32)(process, disable)
+}
+
+fn priority_boost() -> PriorityBoost {
+    static MODE: OnceLock<PriorityBoost> = OnceLock::new();
+    *MODE.get_or_init(|| parse_priority_boost(std::env::var("LARP_PRIORITY_BOOST").ok().as_deref()))
+}
+
+// Serialize registration and Windows writes so a racing creation cannot
+// miss a change or overwrite a newer request. None leaves initial boosts alone.
+struct TitleBoost {
+    disable: Option<bool>,
+    threads: BTreeMap<u32, OwnedHandle>,
+}
+
+static TITLE_BOOST: Mutex<TitleBoost> = Mutex::new(TitleBoost { disable: None, threads: BTreeMap::new() });
+
+impl TitleBoost {
+    fn prune(&mut self) {
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        // ExitThread and termination can bypass title_start's normal return.
+        // SAFETY: the registry owns each handle throughout the zero-time wait.
+        self.threads.retain(|_, thread| unsafe { WaitForSingleObject(thread.as_raw_handle(), 0) == WAIT_TIMEOUT });
+    }
+}
+
+fn apply_title_boost(thread: *mut c_void, disable: bool) -> std::io::Result<()> {
+    use windows_sys::Win32::System::Threading::SetThreadPriorityBoost;
+    // SAFETY: a live borrowed handle during registration or an owned duplicate
+    // protected by TITLE_BOOST. Windows never takes ownership.
+    if unsafe { SetThreadPriorityBoost(thread, i32::from(disable)) } == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn track_title_thread(thread: *mut c_void) {
+    use windows_sys::Win32::System::Threading::GetThreadId;
+    // SAFETY: either our own pseudo-handle or a newly created suspended
+    // thread, before the caller can close its handle. Only keep a duplicate.
+    let borrowed = unsafe { BorrowedHandle::borrow_raw(thread) };
+    let owned = borrowed.try_clone_to_owned();
+    let mut state = TITLE_BOOST.lock().unwrap_or_else(|e| e.into_inner());
+    state.prune();
+    let update = state.disable.map(|disable| apply_title_boost(thread, disable));
+    let tracked = owned.map(|owned| {
+        // SAFETY: the duplicate is valid and refers to this same thread.
+        let id = unsafe { GetThreadId(owned.as_raw_handle()) };
+        state.threads.insert(id, owned);
+    });
+    drop(state);
+    if let Some(Err(error)) = update {
+        tracing::warn!(%error, "priority boost: title thread update failed");
+    }
+    if let Err(error) = tracked {
+        tracing::warn!(%error, "priority boost: could not track title thread");
+    }
+}
+
+/// Keep the process policy intact in title mode, including on re-enable.
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    match priority_boost() {
+        PriorityBoost::Title => {
+            let mut state = TITLE_BOOST.lock().unwrap_or_else(|e| e.into_inner());
+            state.disable = Some(disable != 0);
+            state.prune();
+            let count = state.threads.len();
+            let mut errors = Vec::new();
+            for thread in state.threads.values() {
+                if let Err(error) = apply_title_boost(thread.as_raw_handle(), disable != 0) {
+                    errors.push(error);
+                }
+            }
+            drop(state);
+            if disable != 0 && count > errors.len() {
+                static LOGGED: OnceLock<()> = OnceLock::new();
+                LOGGED.get_or_init(|| {
+                    tracing::info!(
+                        threads = count,
+                        failed = errors.len(),
+                        "priority boost: disabled wake boosts on title threads only (LARP_PRIORITY_BOOST=title)"
+                    )
+                });
+            }
+            for error in errors {
+                tracing::warn!(%error, "priority boost: title thread update failed");
+            }
+            1
+        }
+        PriorityBoost::Keep if disable != 0 => {
+            tracing::debug!("priority boost: kept Windows wake boosts enabled");
+            1
+        }
+        _ => {
+            host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32)(process, disable)
+        }
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1287,6 +1362,135 @@ pub(crate) mod tests {
         let fast = fastest_mask(&cores).unwrap();
         let selected = select_cores(&cores, allowed, fast, fast, Mode::Fast);
         (selected.bound.unwrap_or(allowed as usize).count_ones() as usize, selected.physical)
+    }
+
+    #[test]
+    fn a_lifted_thread_gets_its_own_priority_back() {
+        let mut lift = super::Lift::new();
+        // Below the normal one: lifted, and left alone from then on.
+        assert_eq!([lift.step(-1, true), lift.step(0, true)], [Some(0), None]);
+        assert_eq!([lift.step(0, false), lift.step(-1, false)], [Some(-1), None]);
+        // What its owner asks for meanwhile is its own from then on.
+        assert_eq!(lift.step(-2, true), Some(0));
+        assert_eq!([lift.step(-1, true), lift.step(0, false)], [Some(0), Some(-1)]);
+        assert_eq!(lift.step(-1, true), Some(0));
+        assert_eq!([lift.step(2, true), lift.step(2, false)], [None, None]);
+        // Not below what it has.
+        assert_eq!([super::Lift::new().step(1, true), super::Lift::new().step(0, true)], [None, None]);
+    }
+
+    #[test]
+    fn a_lift_above_the_normal_priority_leaves_those_alone_that_are_as_high() {
+        let mut lift = super::Lift::to(1);
+        assert_eq!([lift.step(-15, true), lift.step(1, true), lift.step(1, false)], [Some(1), None, Some(-15)]);
+        assert_eq!([lift.step(0, true), lift.step(1, false)], [Some(1), Some(0)]);
+        assert_eq!([1, 2, 15].map(|own| super::Lift::to(1).step(own, true)), [None; 3]);
+    }
+
+    #[test]
+    fn a_lift_that_aims_elsewhere_still_knows_the_threads_own_priority() {
+        for own in [-1, 0] {
+            let mut lift = super::Lift::new();
+            let mut has = own;
+            let mut step = |ahead: bool, lifted| {
+                lift.aim(ahead);
+                has = lift.step(has, lifted).unwrap_or(has);
+                (has, lift.given.map_or(has, |(_, own)| own))
+            };
+            assert_eq!([step(false, true), step(true, true), step(true, true)], [(0, own), (1, own), (1, own)]);
+            assert_eq!([step(false, true), step(true, true), step(true, false)], [(0, own), (1, own), (own, own)]);
+        }
+    }
+
+    #[test]
+    fn who_is_busy_goes_ahead_for_his_part_of_the_time() {
+        let ms = std::time::Duration::from_millis;
+        for (percent, round) in [(60, 5), (60, 1), (30, 5), (90, 10)] {
+            // Always busy, asked once a round, for ten seconds.
+            let mut this = super::Allowance::new(percent);
+            let (mut ahead, mut longest, mut run) = (0, 0, 0);
+            for _ in 0..10_000 / round {
+                let first = this.left > 0.0;
+                this.pass(ms(round), if first { 1.0 } else { 0.0 });
+                ahead += if first { round } else { 0 };
+                run = if first { run + round } else { 0 };
+                longest = longest.max(run);
+            }
+            let part = ahead as f64 / 100.0;
+            assert!((part - f64::from(percent)).abs() < 2.0, "{percent} % in rounds of {round} ms: {part} %");
+            // At once no longer than the kept 60 ms last.
+            assert!(longest as f64 <= 60.0 / (1.0 - f64::from(percent) / 100.0) + round as f64 + 0.5, "{longest} ms");
+        }
+    }
+
+    #[test]
+    fn neither_a_long_sleep_nor_a_long_round_is_remembered_for_long() {
+        let ms = std::time::Duration::from_millis;
+        let mut this = super::Allowance::new(60);
+        this.pass(ms(3_600_000), 0.0);
+        assert!((this.left - 0.06).abs() < 1e-9);
+        // A round of a second, all of it ahead: over the limit, and made up for
+        // in 100 ms, whether it is busy meanwhile or not.
+        this.pass(ms(1000), 1.0);
+        assert!((this.left + 0.06).abs() < 1e-9);
+        this.pass(ms(99), 0.0);
+        assert!(this.left <= 0.0);
+        this.pass(ms(2), 0.0);
+        assert!(this.left > 0.0);
+        // One that wants less than its part always goes ahead.
+        let mut this = super::Allowance::new(60);
+        assert!((0..1000).all(|_| {
+            this.pass(ms(20), 0.55);
+            this.left > 0.0
+        }));
+    }
+
+    #[test]
+    fn the_time_is_that_of_the_thread_that_asks() {
+        // Without a part of its own it has the kept 60 ms and no more. Asleep it
+        // takes none of them.
+        let mut this = super::Allowance::new(0);
+        for _ in 0..12 {
+            assert!(this.ahead());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(this.left > 0.03, "{}", this.left);
+        let start = std::time::Instant::now();
+        while this.ahead() {
+            assert!(start.elapsed().as_secs() < 30, "busy for {:?}", start.elapsed());
+            std::hint::black_box((0..1000_u32).fold(0, |a, b| a ^ b));
+        }
+        assert!(start.elapsed().as_secs_f64() > 0.03);
+    }
+
+    #[test]
+    fn who_is_not_ahead_and_as_busy_as_before_is_ahead_again() {
+        // What it runs meanwhile takes nothing from its part.
+        let mut this = super::Allowance::new(50);
+        let start = std::time::Instant::now();
+        for ahead in [true, false, true] {
+            while this.ahead() == ahead {
+                assert!(start.elapsed().as_secs() < 30, "{ahead}: {this:?}");
+                std::hint::black_box((0..1000_u32).fold(0, |a, b| a ^ b));
+            }
+        }
+    }
+
+    #[test]
+    fn a_lift_changes_the_calling_thread_and_changes_it_back() {
+        let apart = std::thread::spawn(|| {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
+            // SAFETY: the thread's own handle, used here only.
+            let has = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            // SAFETY: as above.
+            assert_ne!(unsafe { SetThreadPriority(GetCurrentThread(), -1) }, 0);
+            let mut lift = super::Lift::new();
+            assert!(!lift.lifted());
+            assert_eq!((lift.apply(true), has(), lift.lifted()), ((0, -1), 0, true));
+            assert_eq!((lift.apply(true), has(), lift.lifted()), ((0, -1), 0, true));
+            assert_eq!((lift.apply(false), has(), lift.lifted()), ((-1, -1), -1, false));
+        });
+        apart.join().unwrap();
     }
 
     #[test]
@@ -1417,8 +1621,8 @@ pub(crate) mod tests {
             u32::from(super::TITLE_ATTEMPTED.get())
         }
 
-        // Each process reads the opt-in once (default OFF; LARP_AUDIO_MMCSS=1 opts in).
-        // Exercise all settings without changing the environment under other tests.
+        // Each process reads the opt-in once. Exercise all settings without
+        // changing the environment under other tests.
         let Ok(expected) = std::env::var("VODKA_TEST_AUDIO_MMCSS") else {
             for value in [None, Some("0"), Some("1")] {
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap());
@@ -1461,6 +1665,153 @@ pub(crate) mod tests {
             assert_eq!(attempted, u32::from(expected == "1" && priority == super::THREAD_PRIORITY_TIME_CRITICAL));
             assert!(!super::TITLE_ATTEMPTED.get());
         }
+    }
+
+    #[test]
+    fn priority_boost_modes_preserve_keep_and_allow() {
+        use super::{PriorityBoost, parse_priority_boost};
+        for value in [None, Some("1"), Some(" keep "), Some(" OFF "), Some(""), Some("unknown")] {
+            assert_eq!(parse_priority_boost(value), PriorityBoost::Keep);
+        }
+        for value in ["0", "allow"] {
+            assert_eq!(parse_priority_boost(Some(value)), PriorityBoost::Allow);
+        }
+        assert_eq!(parse_priority_boost(Some(" Title ")), PriorityBoost::Title);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wake_boost_requests_reach_only_the_selected_threads() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetExitCodeThread, GetProcessPriorityBoost, GetThreadPriorityBoost,
+            ResumeThread, SetProcessPriorityBoost, WaitForSingleObject,
+        };
+
+        // Isolate the cached mode and real process-wide policy from other tests.
+        let Ok(mode) = std::env::var("VODKA_TEST_PRIORITY_BOOST") else {
+            for value in ["default", "off", "0", "title"] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", std::thread::current().name().unwrap()])
+                    .env("VODKA_TEST_PRIORITY_BOOST", value)
+                    .env("LARP_CORES", "free")
+                    .env_remove("LARP_PRIORITY_BOOST");
+                if value != "default" {
+                    child.env("LARP_PRIORITY_BOOST", value);
+                }
+                let output = child.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{value}: {stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+
+        fn disabled(thread: *mut std::ffi::c_void) -> bool {
+            let mut value = 0;
+            // SAFETY: the test keeps the queried thread handle valid.
+            assert_ne!(unsafe { GetThreadPriorityBoost(thread, &mut value) }, 0);
+            value != 0
+        }
+
+        extern "system" fn entry(_: *mut std::ffi::c_void) -> u32 {
+            let mut value = 0;
+            // SAFETY: our own thread and a writable result.
+            if unsafe { GetThreadPriorityBoost(super::current_thread(), &mut value) } == 0 {
+                return 2;
+            }
+            u32::from(value != 0)
+        }
+
+        fn worker(flags: u32) -> OwnedHandle {
+            let thread = super::CreateThread(null(), 0, entry as *const _, null_mut(), flags, null_mut());
+            assert!(!thread.is_null());
+            // SAFETY: the successful creation transfers a fresh handle to us.
+            unsafe { OwnedHandle::from_raw_handle(thread) }
+        }
+
+        fn join(thread: OwnedHandle, expected: bool) {
+            let mut result = 0;
+            // SAFETY: we own the handle until the query completes.
+            unsafe {
+                assert_eq!(WaitForSingleObject(thread.as_raw_handle(), 5000), WAIT_OBJECT_0);
+                assert_ne!(GetExitCodeThread(thread.as_raw_handle(), &mut result), 0);
+            }
+            assert_eq!(result, u32::from(expected));
+        }
+
+        // SAFETY: establish a known baseline in this disposable child only.
+        let process = unsafe { GetCurrentProcess() };
+        assert_ne!(unsafe { SetProcessPriorityBoost(process, 0) }, 0);
+        let process_disabled = || {
+            let mut value = 0;
+            // SAFETY: this process and a writable result.
+            assert_ne!(unsafe { GetProcessPriorityBoost(process, &mut value) }, 0);
+            value != 0
+        };
+        super::title_main_thread();
+        let early = worker(super::CREATE_SUSPENDED);
+        assert!(!disabled(early.as_raw_handle()));
+        // Close the title's original handle before the hook runs.
+        let retained = early.try_clone().unwrap();
+        drop(early);
+        assert_ne!(super::SetProcessPriorityBoost(process, 1), 0);
+        assert_eq!(process_disabled(), mode == "0");
+        if mode != "0" {
+            let title = mode == "title";
+            assert_eq!(disabled(super::current_thread()), title);
+            assert_eq!(disabled(retained.as_raw_handle()), title);
+            join(worker(0), title);
+            std::thread::spawn(|| {
+                super::title_thread();
+                assert!(!disabled(super::current_thread()));
+            }).join().unwrap();
+        }
+        let late = worker(super::CREATE_SUSPENDED);
+        if mode == "title" {
+            assert!(disabled(late.as_raw_handle()));
+        }
+        assert_ne!(super::SetProcessPriorityBoost(process, 0), 0);
+        assert!(!process_disabled());
+        assert!(!disabled(super::current_thread()));
+        for thread in [retained, late] {
+            assert!(!disabled(thread.as_raw_handle()));
+            // SAFETY: the test owns this suspended thread's handle.
+            assert_eq!(unsafe { ResumeThread(thread.as_raw_handle()) }, 1);
+            join(thread, false);
+        }
+        join(worker(0), false);
+        if mode == "title" {
+            // ExitThread bypasses title_start's normal deregistration. The
+            // next creation must prune its signalled handle, even without
+            // another process policy request.
+            extern "system" fn exit_early(_: *mut std::ffi::c_void) -> u32 {
+                // SAFETY: exit only this disposable worker, with no live guards.
+                unsafe { windows_sys::Win32::System::Threading::ExitThread(0) }
+            }
+            let thread = super::CreateThread(null(), 0, exit_early as *const _, null_mut(), 0, null_mut());
+            assert!(!thread.is_null());
+            // SAFETY: the successful creation transfers a fresh handle to us.
+            join(unsafe { OwnedHandle::from_raw_handle(thread) }, false);
+            assert_eq!(super::TITLE_BOOST.lock().unwrap().threads.len(), 2);
+            join(worker(0), false);
+            assert_eq!(super::TITLE_BOOST.lock().unwrap().threads.len(), 1);
+
+            // A host policy change must survive the title's re-enable request.
+            // SAFETY: this test runs alone in a disposable child process.
+            assert_ne!(unsafe { SetProcessPriorityBoost(process, 1) }, 0);
+            assert_ne!(super::SetProcessPriorityBoost(process, 0), 0);
+            assert!(process_disabled());
+            assert!(!disabled(super::current_thread()));
+        }
+        let state = super::TITLE_BOOST.lock().unwrap();
+        assert_eq!(state.disable, (mode == "title").then_some(false));
+        assert_eq!(state.threads.len(), usize::from(mode == "title"));
     }
 
     #[test]
@@ -1620,27 +1971,5 @@ pub(crate) mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
-    }
-
-    #[test]
-    fn dedicated_audio_masks_require_verified_fast_siblings() {
-        use super::{combine_worker_mask, select_dedicated_masks};
-        let smt: Vec<_> = (0..8).map(|n| (0, 3u64 << (2*n))).collect();
-        assert_eq!(select_dedicated_masks(0xff, &smt), None);
-        assert_eq!(select_dedicated_masks(0xffff, &smt), Some((0xc000, 0x3fff)));
-        assert_eq!(select_dedicated_masks(0xffff, &[]), None);
-        let split: Vec<_> = (0..8).map(|n| (1, 0x101u64 << n)).collect();
-        assert_eq!(select_dedicated_masks(0xffff, &split), Some((0x8080, 0x7f7f)));
-        assert_eq!(select_dedicated_masks(0x7fff, &split), Some((0x4040, 0x3fbf)));
-        let hybrid: Vec<_> = (0..6).map(|n| (1, 3u64 << (2*n)))
-            .chain((12..16).map(|n| (0, 1u64 << n))).collect();
-        assert_eq!(select_dedicated_masks(0xffff, &hybrid), Some((0x0c00, 0xf3ff)));
-        let single: Vec<_> = (0..16).map(|n| (0, 1u64 << n)).collect();
-        assert_eq!(select_dedicated_masks(0xffff, &single), None);
-        assert_eq!(combine_worker_mask(None, Some(0x3FFF)), Some(0x3FFF));
-        assert_eq!(combine_worker_mask(Some(0x0FFF), Some(0x3FFF)), Some(0x0FFF));
-        assert_eq!(combine_worker_mask(Some(0xC000), Some(0x3FFF)), Some(0xC000)); // never collapses to 0
-        assert_eq!(combine_worker_mask(Some(0x0FFF), None), Some(0x0FFF));
-        assert_eq!(combine_worker_mask(None, None), None);
     }
 }

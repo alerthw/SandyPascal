@@ -2,7 +2,7 @@
 use crate::sys::dll_dir;
 
 const INI_NAME: &str = "uw-options.ini";
-const HEADER: &str = "// GTA VI ultrawide options for VIctory. Edit, save, then start the game again.
+const HEADER: &str = "// Ultrawide options for VODKA. Edit, save, then start the game again.
 // Anything left empty (or missing) is ignored: its effect is simply not applied.
 // This file is created once; updates only add options that are missing, they never change your values.
 ";
@@ -154,9 +154,8 @@ pub struct Options {
     pub borderless: Borderless,
     /// Loading screen art zoomed to fill the screen (the game's own way) instead of fitted with bars.
     pub loading_fill: bool,
-    /// VODKA: started for its own Resolution option (a size the title does not list). VODKA sizes the back-buffer
-    /// block, the render-target heaps and the page pool itself (from that size, at stock-byte-checked sites), so
-    /// those are left alone here; only the resolution, aspect and UI patches are made.
+    /// VODKA sizes the back-buffer block, render-target heaps and page pool at stock-byte-checked sites.
+    /// Leave those sites alone for its Resolution option and for ini settings its pools cover.
     pub hosted: bool,
 }
 
@@ -181,25 +180,48 @@ fn number(text: &str, key: &str, lo: f64, hi: f64) -> Option<f64> {
     }
 }
 
-pub fn options() -> Options {
-    let path = dll_dir().join(INI_NAME);
-    let mut text = std::fs::read_to_string(&path).ok();
-    if let Some(migrated) = text.as_deref().and_then(migrate_disable_fsr) {
-        match std::fs::write(&path, &migrated) {
+/// The ini text to parse, creating or topping up the file as needed. A file that exists but cannot be read
+/// (not UTF-8, locked, no permission) is left exactly as it is and no options are applied: only a missing
+/// file gets the shipped defaults, so an unreadable file can never be replaced by them.
+fn load_ini(path: &std::path::Path) -> String {
+    use std::io::Write;
+    let mut text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let out = missing(None);
+            // create_new, so a file that appeared since the read is never clobbered.
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(path).and_then(|mut f| f.write_all(out.as_bytes())) {
+                Ok(()) => eprintln!("uw: created {}", path.display()),
+                Err(e) => eprintln!("uw: cannot write {}: {e}", path.display()),
+            }
+            return out;
+        }
+        Err(e) => {
+            eprintln!("uw: cannot read {}: {e}; leaving it unchanged and ignoring its options", path.display());
+            return String::new();
+        }
+    };
+    if let Some(migrated) = migrate_disable_fsr(&text) {
+        match std::fs::write(path, &migrated) {
             Ok(()) => eprintln!("uw: migrated disable_fsr to disable_upscaling in {}", path.display()),
             Err(e) => eprintln!("uw: cannot write {}: {e}", path.display()),
         }
-        text = Some(migrated);
+        text = migrated;
     }
-    if !missing(text.as_deref()).is_empty() {
-        let out = match &text { None => missing(None), Some(t) => top_up(t) };
-        match std::fs::write(&path, &out) {
-            Ok(()) => eprintln!("uw: {} {}", if text.is_none() { "created" } else { "added missing options to" }, path.display()),
+    if !missing(Some(&text)).is_empty() {
+        let out = top_up(&text);
+        match std::fs::write(path, &out) {
+            Ok(()) => eprintln!("uw: added missing options to {}", path.display()),
             Err(e) => eprintln!("uw: cannot write {}: {e}", path.display()),
         }
-        text = Some(out);
+        text = out;
     }
-    let mut o = parse(&text.unwrap_or_default());
+    text
+}
+
+pub fn options() -> Options {
+    let path = dll_dir().join(INI_NAME);
+    let mut o = parse(&load_ini(&path));
     if o.res.is_none() && o.auto_res {
         o.res = screen_size();
         match o.res {
@@ -210,11 +232,18 @@ pub fn options() -> Options {
     o
 }
 
+/// Non-Windows: no monitor query; auto_res leaves the resolution alone.
+#[cfg(not(windows))]
+fn screen_size() -> Option<(u32, u32)> {
+    None
+}
+
 /// The primary monitor's size in pixels, if it is inside the range res_x/res_y accept.
 ///
 /// VODKA: asked per-monitor DPI aware. vodka.exe is not DPI aware at startup, so Windows answered with the size
 /// divided by the display scale (5120x2160 at 150% came back as 3413x1440) and the game was patched to that, then
 /// stretched to the monitor: HUD and text drawn at two thirds of the monitor's resolution.
+#[cfg(windows)]
 fn screen_size() -> Option<(u32, u32)> {
     use crate::sys::{GetSystemMetrics, SetThreadDpiAwarenessContext};
     const PER_MONITOR_AWARE_V2: isize = -4;
@@ -277,6 +306,7 @@ fn parse(text: &str) -> Options {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn screen_size_leaves_the_threads_dpi_awareness_as_it_was() {
         use crate::sys::{AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext};
@@ -337,6 +367,73 @@ mod tests {
         assert!(new.find("This file is created once").unwrap() < a && a < r && r < h, "{new}");
         assert!(new.contains("auto_res = true\n\n// Output resolution") && new.contains("res_x = 3440\nres_y = 1440\n"));
         assert_eq!(top_up(&new), new, "nothing to add twice");
+    }
+
+    fn temp_ini(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("uw-options-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(INI_NAME)
+    }
+
+    #[test]
+    fn an_unreadable_ini_is_left_alone_and_ignored() {
+        // Saved as ANSI/Windows-1252 (the é is not UTF-8): not missing, so never replaced with defaults.
+        let path = temp_ini("unreadable");
+        let original = b"res_x = 3440\nres_y = 1440\n// caf\xe9\n";
+        std::fs::write(&path, original).unwrap();
+        let o = parse(&load_ini(&path));
+        assert_eq!(std::fs::read(&path).unwrap(), original, "file unchanged byte for byte");
+        assert!(o.res.is_none() && !o.auto_res, "no options applied, shipped defaults not used");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_missing_ini_is_created_with_the_shipped_defaults() {
+        let path = temp_ini("missing");
+        let text = load_ini(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), missing(None));
+        assert!(parse(&text).auto_res);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_valid_ini_is_topped_up_and_its_values_kept() {
+        let path = temp_ini("valid");
+        std::fs::write(&path, "res_x = 3440\nres_y = 1440\n").unwrap();
+        let o = parse(&load_ini(&path));
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("res_x = 3440\nres_y = 1440\n") && on_disk.contains("hud_scale ="), "{on_disk}");
+        assert_eq!(o.res, Some((3440, 1440)));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_directory_where_the_ini_belongs_is_not_overwritten() {
+        // A portable unreadable path: reading a directory fails on every platform, root included.
+        let path = temp_ini("directory");
+        std::fs::create_dir(&path).unwrap();
+        let o = parse(&load_ini(&path));
+        assert!(path.is_dir() && std::fs::read_dir(&path).unwrap().next().is_none(), "nothing written");
+        assert!(o.res.is_none() && !o.auto_res);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn native_ini_uses_host_pools_only_when_both_targets_fit() {
+        for (size, mode, hosted) in [
+            ("res_x=2560\nres_y=1440", "full", true),
+            ("res_x=2562\nres_y=1440", "full", false),
+            ("res_x=3440\nres_y=1440", "full", false),
+            ("", "full", false),
+            ("res_x=3840\nres_y=960\nhud_scale=0.8", "full", false),
+            ("res_x=2560\nres_y=1440", "game", false),
+            ("res_x=3440\nres_y=1440", "off", true),
+        ] {
+            let ini = format!("{size}\ndisable_upscaling={mode}\n");
+            let o = crate::resolve_options(None, || parse(&ini));
+            assert_eq!(o.hosted, hosted, "{ini}");
+        }
     }
 
     #[test]

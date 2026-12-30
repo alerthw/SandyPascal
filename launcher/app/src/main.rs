@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -321,6 +322,187 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
     Ok(json!({ "launched": true, "close_on_launch": eng.close_on_launch }))
 }
 
+#[derive(Default)]
+struct PrepareState {
+    running: bool,
+    pid: Option<u32>,
+    mode: String,
+    ok: Option<bool>,
+    lines: Vec<String>,
+    summary: String,
+}
+
+fn prepare_state() -> &'static Arc<Mutex<PrepareState>> {
+    static STATE: OnceLock<Arc<Mutex<PrepareState>>> = OnceLock::new();
+    STATE.get_or_init(|| Arc::new(Mutex::new(PrepareState::default())))
+}
+
+fn normalize_prepare_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fast" => "fast",
+        "full" => "full",
+        _ => "balanced",
+    }
+}
+
+fn start_prepare_shaders(paths: &Paths, raw_mode: &str) -> Result<Value, String> {
+    if !find_pids("vodka.exe").is_empty() {
+        return Err("Сначала закройте игру (vodka.exe) или дождитесь завершения прекомпиляции.".into());
+    }
+    {
+        let st = prepare_state().lock().unwrap_or_else(|e| e.into_inner());
+        if st.running {
+            return Err("Прекомпиляция шейдеров уже выполняется.".into());
+        }
+    }
+    if !portable::attached(paths) {
+        return Err("Подтвердите папку игры в профиле".into());
+    }
+    let dir = portable::game(paths);
+    discovery::validate(&dir)?;
+    let plan = portable::plan(paths)?;
+    let vodka_exe = paths.vodka_dir.join("vodka.exe");
+    if !vodka_exe.is_file() {
+        return Err(format!("Не найден бинарь: {}", vodka_exe.display()));
+    }
+    let cache_dir = portable::cache(paths, &plan);
+    let data_dir = paths.data_dir();
+    let logs_dir = paths.local_root.join("logs");
+    for d in [&cache_dir, &data_dir, &logs_dir] {
+        fs::create_dir_all(d).map_err(|e| format!("Cannot create {}: {e}", d.display()))?;
+    }
+    let mode = normalize_prepare_mode(raw_mode);
+    let log_path = logs_dir.join("prepare-shaders.log");
+
+    let mut cmd = Command::new(&vodka_exe);
+    cmd.current_dir(&paths.vodka_dir)
+        .args(["prepare-shaders", "--console", "series-s", "--prepare-mode", mode])
+        .arg(&dir)
+        .env("LARP_GAME_DIR", &dir)
+        .env("LARP_CACHE_DIR", &cache_dir)
+        .env("LARP_DATA_DIR", &data_dir)
+        .env("VODKA_LOG_DIR", &logs_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+    portable::configure_prepare(&mut cmd, paths, &plan)?;
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Ошибка запуска prepare-shaders: {e}"))?;
+    let pid = child.id();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    {
+        let mut st = prepare_state().lock().unwrap_or_else(|e| e.into_inner());
+        st.running = true;
+        st.pid = Some(pid);
+        st.mode = mode.to_owned();
+        st.ok = None;
+        st.lines.clear();
+        st.lines.push(format!("Запуск оффлайн-прекомпиляции (режим: {mode})…"));
+        st.summary = format!("Выполняется прекомпиляция ({mode})…");
+    }
+
+    let state = Arc::clone(prepare_state());
+    let log_file = Arc::new(Mutex::new(File::create(&log_path).ok()));
+    let push_line = |state: &Arc<Mutex<PrepareState>>, log_file: &Arc<Mutex<Option<File>>>, line: String| {
+        if let Ok(mut guard) = log_file.lock()
+            && let Some(ref mut f) = *guard
+        {
+            let _ = writeln!(f, "{line}");
+        }
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        if !line.trim().is_empty() {
+            st.summary = line.clone();
+        }
+        st.lines.push(line);
+        if st.lines.len() > 160 {
+            let drain = st.lines.len() - 160;
+            st.lines.drain(..drain);
+        }
+    };
+
+    if let Some(err_stream) = stderr {
+        let st_err = Arc::clone(&state);
+        let lf_err = Arc::clone(&log_file);
+        std::thread::spawn(move || {
+            for line in BufReader::new(err_stream).lines().map_while(Result::ok) {
+                push_line(&st_err, &lf_err, line);
+            }
+        });
+    }
+
+    std::thread::spawn(move || {
+        if let Some(out_stream) = stdout {
+            for line in BufReader::new(out_stream).lines().map_while(Result::ok) {
+                push_line(&state, &log_file, line);
+            }
+        }
+        let status = child.wait();
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.running = false;
+        st.pid = None;
+        match status {
+            Ok(s) if s.success() => {
+                let msg = "Оффлайн-прекомпиляция шейдеров завершена успешно.".to_owned();
+                st.ok = Some(true);
+                st.summary = msg.clone();
+                st.lines.push(msg);
+            }
+            Ok(s) => {
+                let msg = format!("Прекомпиляция остановлена (код: {}).", s.code().unwrap_or(-1));
+                st.ok = Some(false);
+                st.summary = msg.clone();
+                st.lines.push(msg);
+            }
+            Err(e) => {
+                let msg = format!("Ошибка ожидания процесса: {e}");
+                st.ok = Some(false);
+                st.summary = msg.clone();
+                st.lines.push(msg);
+            }
+        }
+    });
+
+    Ok(json!({ "started": true, "mode": mode, "pid": pid }))
+}
+
+fn read_prepare_status() -> Value {
+    let st = prepare_state().lock().unwrap_or_else(|e| e.into_inner());
+    json!({
+        "running": st.running,
+        "mode": st.mode,
+        "ok": st.ok,
+        "summary": st.summary,
+        "lines": st.lines,
+    })
+}
+
+fn cancel_prepare_shaders() -> Result<Value, String> {
+    let pid = {
+        let st = prepare_state().lock().unwrap_or_else(|e| e.into_inner());
+        if !st.running {
+            return Ok(json!({ "cancelled": false }));
+        }
+        st.pid
+    };
+    if let Some(pid) = pid {
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+        // SAFETY: terminates only the launcher-spawned prepare-shaders child PID.
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !h.is_null() {
+                let _ = TerminateProcess(h, 1);
+                CloseHandle(h);
+            }
+        }
+    }
+    Ok(json!({ "cancelled": true }))
+}
+
 fn run_check(paths: &Paths) -> Result<Value, String> {
     let dir=portable::game(paths);
     discovery::validate(&dir)?;
@@ -376,8 +558,8 @@ fn handle_api(
     control_flow: &mut ControlFlow,
 ) -> Result<Value, String> {
     let selected;
-    let paths = if matches!(cmd,"get_bootstrap"|"save_f10"|"save_binding"|"open_path"|"run_check"|"launch_game") {
-        selected=paths.active(matches!(cmd,"get_bootstrap"|"run_check"|"launch_game"|"open_path"));
+    let paths = if matches!(cmd,"get_bootstrap"|"save_f10"|"save_binding"|"open_path"|"run_check"|"launch_game"|"prepare_shaders") {
+        selected=paths.active(matches!(cmd,"get_bootstrap"|"run_check"|"launch_game"|"open_path"|"prepare_shaders"));
         &selected
     } else {paths};
     match cmd {
@@ -484,6 +666,12 @@ fn handle_api(
             portable::close(paths)
         }
         "run_check" => run_check(paths),
+        "prepare_shaders" => {
+            let mode = payload.get("mode").and_then(|v| v.as_str()).unwrap_or("balanced");
+            start_prepare_shaders(paths, mode)
+        }
+        "prepare_status" => Ok(read_prepare_status()),
+        "cancel_prepare" => cancel_prepare_shaders(),
         "clear_dstorage" => portable::clear_dstorage(paths),
         "open_path" => {
             let target = payload.get("target").and_then(|v| v.as_str()).unwrap_or("");
@@ -565,6 +753,37 @@ fn main() {
                 }
             }
             Err(e) => { eprintln!("{e}"); std::process::exit(1); }
+        }
+        return;
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--prepare-shaders")) {
+        let mode = std::env::args().nth(2).unwrap_or_else(|| "balanced".into());
+        let mode = normalize_prepare_mode(&mode);
+        let p = Paths::detect().active(true);
+        let dir = portable::game(&p);
+        let run = discovery::validate(&dir).and_then(|()| {
+            let plan = portable::plan(&p)?;
+            let cache_dir = portable::cache(&p, &plan);
+            let data_dir = p.data_dir();
+            let logs_dir = p.local_root.join("logs");
+            for d in [&cache_dir, &data_dir, &logs_dir] {
+                fs::create_dir_all(d).map_err(|e| e.to_string())?;
+            }
+            let mut cmd = Command::new(p.vodka_dir.join("vodka.exe"));
+            cmd.current_dir(&p.vodka_dir)
+                .args(["prepare-shaders", "--console", "series-s", "--prepare-mode", mode])
+                .arg(&dir)
+                .env("LARP_GAME_DIR", &dir)
+                .env("LARP_CACHE_DIR", &cache_dir)
+                .env("LARP_DATA_DIR", &data_dir)
+                .env("VODKA_LOG_DIR", &logs_dir);
+            portable::configure_prepare(&mut cmd, &p, &plan)?;
+            let status = cmd.status().map_err(|e| e.to_string())?;
+            if status.success() { Ok(()) } else { Err(format!("prepare-shaders exited with {status}")) }
+        });
+        if let Err(e) = run {
+            eprintln!("{e}");
+            std::process::exit(1);
         }
         return;
     }

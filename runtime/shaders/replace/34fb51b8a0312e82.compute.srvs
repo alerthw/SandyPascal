@@ -1,0 +1,3 @@
+# 34fb51b8a0312e82: no root SRVs; its constants are raw table views (.tsrvs): on Pascal a compute program reads those
+# from its constant registers, but root SRVs once a thread
+shift 7

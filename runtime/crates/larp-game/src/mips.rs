@@ -224,6 +224,9 @@ pub struct Globals {
     pub jobs_pending: usize,
     pub jobs_reading: usize,
     pub jobs_reading_tail: usize,
+    /// `dword_14A9437AC`: the title's count of its frames (u32), which its
+    /// pump compares with the frame a pending job is to wait for (+0x88).
+    pub frame: usize,
     /// `word_14A943AB8`: a texture is tracked (has a resource object of
     /// its own) when its +0x12 minus 1 is below this u16.
     pub tracked: usize,
@@ -430,6 +433,7 @@ const MIPS: &[Mips] = &[Mips {
         jobs_pending: 0x9C3_D808,
         jobs_reading: 0x9C3_D818,
         jobs_reading_tail: 0x9C3_D820,
+        frame: 0xA94_37AC,
         tracked: 0xA94_3AB8,
         readback_done: 0x8D4_2B44,
         readback_dict: 0x8D4_2B40,

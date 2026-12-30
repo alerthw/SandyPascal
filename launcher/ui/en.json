@@ -371,5 +371,21 @@
   "Блокировка аудио-памяти (Audio Lock)": "Lock Audio Memory (Audio Lock)",
   "Удерживает буферы XMA в ОЗУ без сброса в файл подкачки": "Keeps XMA buffers resident in RAM so Windows paging never stalls audio",
   "Аппаратный буфер WASAPI (мс)": "WASAPI Hardware Audio Buffer (ms)",
-  "Запас звуковой карты Windows (0% нагрузки CPU, защита от щелчков при фризах; 0 = выкл.)": "Windows audio endpoint buffer floor (0% CPU cost, prevents crackles on frame hitches; 0 = off)"
+  "Запас звуковой карты Windows (0% нагрузки CPU, защита от щелчков при фризах; 0 = выкл.)": "Windows audio endpoint buffer floor (0% CPU cost, prevents crackles on frame hitches; 0 = off)",
+  "Оффлайн прекомпиляция шейдеров": "Offline Shader Precompilation",
+  "Заранее собирает кэш шейдеров без запуска игры, снижая фризы": "Pre-builds the shader cache without launching the game to reduce stutters",
+  "Режим прекомпиляции": "Precompilation mode",
+  "Баланс (Рекомендуется)": "Balanced (Recommended)",
+  "Быстро (Только трансляция)": "Fast (Translate only)",
+  "Полная (Все пайплайны)": "Full (All pipelines)",
+  "Запустить": "Start",
+  "Остановить прекомпиляцию": "Stop Precompilation",
+  "Остановка прекомпиляции…": "Stopping precompilation…",
+  "Прекомпиляция шейдеров завершена": "Shader precompilation finished",
+  "Прекомпиляция шейдеров уже выполняется.": "Shader precompilation is already running.",
+  "Сначала закройте игру (vodka.exe) или дождитесь завершения прекомпиляции.": "Close the game (vodka.exe) or wait for precompilation to finish first.",
+  "Пресет освещения (День / Ночь)": "Lighting Preset (Day / Night)",
+  "Живой пресет непрямого света ambient-live.txt": "Live indirect lighting preset from ambient-live.txt",
+  "День / Интерьер": "Day / Indoor",
+  "Ночь / Контраст": "Night / Contrast"
 }

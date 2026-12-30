@@ -5,6 +5,8 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+mod nonuniform;
+
 #[cfg(test)]
 thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
@@ -19,12 +21,31 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// Where Tier-3 promoted 1-DWORD root descriptor table SRVs (dynamic-offset raw
+/// buffers and static-table textures/typed buffers) are bound: `t0..` in this space.
+pub const PROMOTED_TABLE_SRV_SPACE: u32 = 2;
+/// First shader register (`b<PROMOTED_CBV_BASE>` in [`ROOT_CBV_SPACE`]) used
+/// for static table-bound constant buffers promoted to native root CBVs
+/// (`LARP_PROMOTE_CBVS`).
+pub const PROMOTED_CBV_BASE: u8 = 128;
+/// First shader register (`t<PROMOTED_SRV_BASE>` in [`ROOT_CBV_SPACE`]) used
+/// for static read-only raw/structured table buffer SRVs promoted to native
+/// root SRVs (`LARP_PROMOTE_SRVS`).
+pub const PROMOTED_SRV_BASE: u8 = 128;
+/// Bit position in a non-heap [`SLOT_TABLES`] word where `shift >> 2` (`0..=3`,
+/// for raw buffer view shifts 0, 4, 8 or 12) is packed when `HostShader::packed_shifts`
+/// is true (`LARP_PACKED_SHIFTS`).
+pub const SHIFT_PACK_SHIFT: u32 = 28;
+/// Mask stripping [`BYTES_IN_HEAP`] and packed shift bits (`28..=31`) from a
+/// [`SLOT_TABLES`] word to recover the clean host view-heap slot index.
+pub const TABLE_SLOT_MASK: u32 = 0x0fff_ffff;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
 /// [`SLOT_STRIDES_COUNT`] dwords the host keeps, dword `i` the bytes per
-/// element of the buffer view at heap slot `i` (0: none or not a buffer).
+/// element of the buffer view at heap slot `i` (0: none or not a buffer,
+/// [`SLOT_STRIDE_CBV`]: a constant buffer on Radeon).
 /// The console's descriptor holds that stride and its hardware multiplies
 /// the element index by it; the program's code does not say it, and the
 /// used-resource list only names what tables hold. A shader that has this
@@ -35,6 +56,10 @@ pub const SLOT_STRIDES: u8 = 255;
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// Low bits of each [`SLOT_STRIDES`] dword holding the element stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// A genuine Radeon CBV must be distinct from a texture or null slot.
+/// This value survives the stride mask, leaves both format flags clear,
+/// and lies above the D3D12 maximum buffer element stride (2048).
+pub const SLOT_STRIDE_CBV: u32 = VIEW_STRIDE_BITS;
 /// High bit of a [`SLOT_STRIDES`] dword: typed integer buffer view (`UINT`/`SINT`).
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) integer buffer format.
@@ -251,14 +276,19 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
 /// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
-/// every other user-data read of a graphics stage adds it to its row
-/// (`lower.rs` `user_at`, `user_zero_wanted`), so the
+/// every other user-data read of a translated graphics stage, and every read of
+/// a table's constant buffer promoted to a root CBV, adds it to its row
+/// (`lower.rs` `unknown_row`, `user_zero_wanted`), so the
 /// row is one the driver cannot know when it compiles the program: NVIDIA
 /// drivers (seen on generations 20 to 50, drivers 566 to 621) return stale
 /// values for some reads of root constants at a row the code names, in pixel
 /// programs of mesh-shader pipelines (objects drawn black or flashing). The
 /// same rows read at an unknown row are always right. Ported from LarpCity #2811.
 pub const USER_ZERO: u32 = 0x10a;
+/// `RootType::Other` code of a packed 32-bit user-data dword holding 2-bit
+/// `(bias >> 2)` alignment shifts (`0, 4, 8, or 12` bytes) for up to 16
+/// promoted static table root SRVs (`t<PROMOTED_SRV_BASE + k>`).
+pub const USER_PROMOTED_SRV_SHIFTS: u32 = 0x10b;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -268,6 +298,7 @@ pub(crate) mod flags {
     pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
+    pub const UAVS_64: u64 = 1 << 15;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
@@ -319,6 +350,7 @@ static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
+    super::key::settings_changed();
 }
 
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
@@ -335,6 +367,7 @@ static TITLE_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// See [`TITLE_LIMIT`].
 pub fn set_view_title_limit(null_slot: u32) {
     TITLE_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
+    super::key::settings_changed();
 }
 
 /// See [`TITLE_LIMIT`].
@@ -364,11 +397,21 @@ pub(crate) struct Shader {
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
+    /// Tier-3 promoted 1-DWORD descriptor-table SRVs in [`PROMOTED_TABLE_SRV_SPACE`].
+    pub table_srvs: Vec<(u8, u8, u8, V)>,
+    /// Promoted table samplers in [`PROMOTED_TABLE_SRV_SPACE`].
+    pub table_samplers: Vec<(u8, bool, V)>,
+    /// Promoted table UAVs in [`PROMOTED_TABLE_SRV_SPACE`].
+    pub table_uavs: Vec<(u8, u8, u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Quad-masked pixel shader variant (`lower::QUAD_MASK`): injects `discard`.
+    pub quad_mask: bool,
+    /// Every UAV globally coherent (`lower::coherent_views_enabled`).
+    pub coherent_views: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -416,6 +459,9 @@ impl Shader {
 
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
+        if pixel {
+            m.set_pixel_stage();
+        }
         let void = m.void();
         let i1 = m.int(1);
         let i8 = m.int(8);
@@ -455,9 +501,14 @@ impl Shader {
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
+            table_srvs: Vec::new(),
+            table_samplers: Vec::new(),
+            table_uavs: Vec::new(),
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            quad_mask: false,
+            coherent_views: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -472,12 +523,19 @@ impl Shader {
     /// then requires waves of 32 and declares half the console's threads, in one row (a
     /// width that is a multiple of the wave size, so the host fills its waves). A group of
     /// several console waves gets one dword of group memory, from which its host waves take
-    /// their console wave's number behind a group barrier of `mode` in the entry block.
+    /// their console wave's number behind a group barrier of `mode` in the entry block, and
+    /// can have no other group memory. A group of one console wave may have it: that group is
+    /// one host wave, which holds all of the wave's lanes.
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
+        let no_memory = self.lds_dwords == 0 && self.lds.is_none();
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None) if g % 64 == 0 && (no_memory || g == 64) => g,
+            _ => {
+                return Err(
+                    "lane pairs: not a compute program of whole 64-lane waves, with group memory only in one wave",
+                );
+            }
         };
         let counter = if group > 64 {
             self.lds_dwords = 1;
@@ -514,6 +572,8 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        #[cfg(test)]
+        record(|| name.to_owned());
         // A buffer offset or element index stays below 2 GiB of bytes.
         // Offsets the title computes from data wrap to near 2^32 (a record
         // before the first, `(x - 1) * stride`); the console reads zeros
@@ -642,6 +702,98 @@ impl Shader {
         h
     }
 
+    /// The handle of a Tier-3 promoted 1-DWORD descriptor-table SRV `t<slot>` in
+    /// [`PROMOTED_TABLE_SRV_SPACE`], annotated with `props`, made in the entry block.
+    pub fn table_srv_handle(&mut self, slot: u8, props: (u32, u32)) -> V {
+        let shape = (props.0 & 0xFF) as u8;
+        let comp_type = if shape == 11 {
+            0u8
+        } else {
+            (props.1 & 0xFF) as u8
+        };
+        if let Some(&(_, _, _, h)) = self
+            .table_srvs
+            .iter()
+            .find(|r| r.0 == slot && r.1 == shape && r.2 == comp_type)
+        {
+            return h;
+        }
+        let r = self.m.i32(u32::from(slot));
+        let bind = [r, r, self.m.i32(PROMOTED_TABLE_SRV_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, props.0, props.1);
+        if shape == 11 {
+            self.flags |= flags::RAW_BUFFERS;
+        }
+        self.table_srvs.push((slot, shape, comp_type, h));
+        h
+    }
+
+    /// The handle of promoted table sampler `s<reg>` in [`PROMOTED_TABLE_SRV_SPACE`].
+    pub fn table_sampler_handle(&mut self, reg: u8, cmp: bool) -> V {
+        if let Some(&(_, _, h)) = self.table_samplers.iter().find(|r| r.0 == reg && r.1 == cmp) {
+            return h;
+        }
+        let r = self.m.i32(u32::from(reg));
+        let bind = [r, r, self.m.i32(PROMOTED_TABLE_SRV_SPACE), self.m.i8(3)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 14 | if cmp { 0x8000 } else { 0 }, 0);
+        self.table_samplers.push((reg, cmp, h));
+        h
+    }
+
+    /// The handle of promoted table UAV `u<reg>` in [`PROMOTED_TABLE_SRV_SPACE`].
+    pub fn table_uav_handle(&mut self, reg: u8, props: (u32, u32)) -> V {
+        let shape = (props.0 & 0xFF) as u8;
+        let comp_type = (props.1 & 0xFF) as u8;
+        if let Some(&(_, _, _, h)) = self
+            .table_uavs
+            .iter()
+            .find(|r| r.0 == reg && r.1 == shape && r.2 == comp_type)
+        {
+            return h;
+        }
+        let r = self.m.i32(u32::from(reg));
+        let bind = [r, r, self.m.i32(PROMOTED_TABLE_SRV_SPACE), self.m.i8(1)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, props.0 | 0x1000, props.1);
+        if shape == 11 {
+            self.flags |= flags::RAW_BUFFERS;
+        }
+        self.table_uavs.push((reg, shape, comp_type, h));
+        h
+    }
+
     /// The handle of the host ray-tracing structure `t<slot>` in [`ROOT_CBV_SPACE`]
     /// (`crate::emit::sites::SLOT_RTAS`), made in the entry block.
     pub fn rtas_handle(&mut self, slot: u8) -> V {
@@ -721,6 +873,8 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
+        #[cfg(test)]
+        record(|| format!("handle {props0:#x} {props1:#x}"));
         let p = [self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(
@@ -743,6 +897,20 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // Decide before lane scalarization so the descriptor index survives on every lane.
+        let nonuniform = nonuniform::for_index(index, nonuniform);
+        let index = if self.pixel
+            && !nonuniform
+            && !matches!(index, V::Const(_))
+            && !super::lower::in_lane_pairs()
+            && super::lower::heap_first_lane_enabled()
+        {
+            self.flags |= flags::WAVE_OPS;
+            let i32t = self.t.i32;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -787,6 +955,8 @@ impl Shader {
         } else {
             props.0
         };
+        // (bit 14: globally coherent)
+        let props0 = if self.coherent_views && props0 & 0x1000 != 0 { props0 | 0x4000 } else { props0 };
         self.annotate(block, h, props0, props.1)
     }
 
@@ -848,21 +1018,24 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
-    /// The finished container.
-    pub fn finish(self) -> Vec<u8> {
-        self.finish_with_precision(false)
+    fn should_place_shared(&self) -> bool {
+        self.threads.is_some()
+            && self.mesh.is_none()
+            && super::host_is_amd()
+            && super::lower::place_values()
+            // Otherwise sibling masks can move to the same block and merge there.
+            && !super::by_hash::local_lane_masks()
+            && super::by_hash::current_opt_profile() == super::by_hash::OptProfile::Auto
     }
 
-    // Expanded positions reach a raw UAV, invisible to strict_fp_insts after
-    // the mesh signature is removed. Keep depth and color arithmetic identical
-    // even when dead attributes change the use count of a multiply.
-    pub(super) fn finish_with_precision(mut self, expansion: bool) -> Vec<u8> {
+    /// The finished container.
+    pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let fast_fp = !expansion && super::shader_opt() & super::FAST_FP != 0;
+        let fast_fp = super::shader_opt() & super::FAST_FP != 0;
         self.m.set_fast_fp(fast_fp);
         let strict_outputs: Vec<u32> = self
             .outputs
@@ -873,9 +1046,42 @@ impl Shader {
             .collect();
         self.m.set_strict_outputs(strict_outputs);
         self.m.set_allow_fmad_contract(fast_fp);
+        if self.root_uavs.len() + self.table_uavs.len() > 8 {
+            self.flags |= flags::UAVS_64;
+        }
+        if self.pixel {
+            for i in 0..self.inputs.len() {
+                let e = &self.inputs[i];
+                if e.usage == 0 && e.kind == 0 && e.row.is_some() {
+                    let mode = self.inputs.iter()
+                        .find(|other| other.row == e.row && other.usage != 0)
+                        .or_else(|| self.inputs.iter().find(|other| other.row == e.row))
+                        .map(|other| other.interp);
+                    if let Some(mode) = mode {
+                        self.inputs[i].interp = mode;
+                    }
+                }
+            }
+        }
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            self.m.place_shared = self.should_place_shared();
             self.m.optimise(passes);
+            if self.threads.is_some()
+                && self.mesh.is_none()
+                && self.geometry.is_none()
+                && !self.m.place_shared
+                && super::by_hash::screen_probe_reuse(super::by_hash::current_hash())
+            {
+                self.m.reuse_screen_probe_values(passes);
+            }
+            if (self.threads.is_some() || self.pixel)
+                && self.mesh.is_none()
+                && self.geometry.is_none()
+                && passes & super::bitcode::opt::GUARDS != 0
+            {
+                self.m.guard_material_work();
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
@@ -893,6 +1099,9 @@ impl Shader {
             if used.wave_ops {
                 self.flags |= flags::WAVE_OPS;
             }
+            if self.can_recover_early_depth(&used) && early_depth_recover() {
+                self.flags |= flags::EARLY_DEPTH;
+            }
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -904,6 +1113,9 @@ impl Shader {
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
+            || !self.table_srvs.is_empty()
+            || !self.table_samplers.is_empty()
+            || !self.table_uavs.is_empty()
             || !self.root_uavs.is_empty()
         {
             let empty = self.m.md_str("");
@@ -959,16 +1171,15 @@ impl Shader {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            if !self.root_srvs.is_empty() {
-                let ty = self
+            if !self.root_srvs.is_empty() || !self.table_srvs.is_empty() {
+                let raw_ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
-                let p = self.m.ptr(ty);
-                let u = self.m.undef(p);
+                let raw_p = self.m.ptr(raw_ty);
+                let raw_u = self.m.undef(raw_p);
                 let mut list = Vec::new();
-                for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
-                    // A host ray-tracing structure (`crate::emit::sites`): shape 16, its element
-                    // type (tag 0) i32 (4), as the HLSL compiler declares one.
+                for (slot, _) in self.root_srvs.clone() {
+                    let id = list.len() as u32;
                     let rtas = super::sites::is_rtas_slot(slot);
                     let (u, shape, extra) = if rtas {
                         let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
@@ -976,10 +1187,10 @@ impl Shader {
                         let extra = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
                         (self.m.undef(p), 16, Some(self.m.md_node(extra)))
                     } else {
-                        (u, 11, None)
+                        (raw_u, 11, None)
                     };
                     let ops = vec![
-                        Some(i32c(&mut self, n as u32)),
+                        Some(i32c(&mut self, id)),
                         Some(self.m.md_value(u)),
                         Some(empty),
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
@@ -997,22 +1208,127 @@ impl Shader {
                         dxil_kind: shape,
                     });
                 }
+                for (slot, shape, comp_type, _) in self.table_srvs.clone() {
+                    let id = list.len() as u32;
+                    let (u, extra, psv_kind) = if shape == 11 {
+                        (raw_u, None, 4u32)
+                    } else {
+                        let elem = if comp_type == 5 { self.t.i32 } else { self.t.f32 };
+                        let vec4 = self.m.vector(4, elem);
+                        let cname = match (shape, comp_type) {
+                            (1, 5) => "class.Texture1D<vector<uint, 4> >",
+                            (1, _) => "class.Texture1D<vector<float, 4> >",
+                            (2, 5) => "class.Texture2D<vector<uint, 4> >",
+                            (2, _) => "class.Texture2D<vector<float, 4> >",
+                            (4, 5) => "class.Texture3D<vector<uint, 4> >",
+                            (4, _) => "class.Texture3D<vector<float, 4> >",
+                            (5, 5) => "class.TextureCube<vector<uint, 4> >",
+                            (5, _) => "class.TextureCube<vector<float, 4> >",
+                            (6, 5) => "class.Texture1DArray<vector<uint, 4> >",
+                            (6, _) => "class.Texture1DArray<vector<float, 4> >",
+                            (7, 5) => "class.Texture2DArray<vector<uint, 4> >",
+                            (7, _) => "class.Texture2DArray<vector<float, 4> >",
+                            (9, 5) => "class.TextureCubeArray<vector<uint, 4> >",
+                            (9, _) => "class.TextureCubeArray<vector<float, 4> >",
+                            (10, 5) => "class.Buffer<vector<uint, 4> >",
+                            _ => "class.Buffer<vector<float, 4> >",
+                        };
+                        let ty = self.m.named_struct(cname, vec![vec4]);
+                        let p = self.m.ptr(ty);
+                        let extra = vec![
+                            Some(i32c(&mut self, 0)),
+                            Some(i32c(&mut self, u32::from(comp_type))),
+                        ];
+                        (self.m.undef(p), Some(self.m.md_node(extra)), 3u32)
+                    };
+                    let ops = vec![
+                        Some(i32c(&mut self, id)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, PROMOTED_TABLE_SRV_SPACE)),
+                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, u32::from(shape))),
+                        Some(i32c(&mut self, 0)),
+                        extra,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: psv_kind,
+                        space: PROMOTED_TABLE_SRV_SPACE,
+                        register: u32::from(slot),
+                        dxil_kind: u32::from(shape),
+                    });
+                }
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() {
+            if !self.root_uavs.is_empty() || !self.table_uavs.is_empty() {
+                let no = self.m.bool(false);
+                let no = self.m.md_value(no);
+                let mut list = Vec::new();
+                for (reg, shape, comp_type, _) in self.table_uavs.clone() {
+                    let id = list.len() as u32;
+                    let (u, extra, psv_kind) = if shape == 11 {
+                        let ty = self
+                            .m
+                            .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
+                        let p = self.m.ptr(ty);
+                        (self.m.undef(p), None, 7u32)
+                    } else {
+                        let elem = if comp_type == 5 { self.t.i32 } else { self.t.f32 };
+                        let vec4 = self.m.vector(4, elem);
+                        let cname = match (shape, comp_type) {
+                            (1, 5) => "class.RWTexture1D<vector<uint, 4> >",
+                            (1, _) => "class.RWTexture1D<vector<float, 4> >",
+                            (4, 5) => "class.RWTexture3D<vector<uint, 4> >",
+                            (4, _) => "class.RWTexture3D<vector<float, 4> >",
+                            (6, 5) => "class.RWTexture1DArray<vector<uint, 4> >",
+                            (6, _) => "class.RWTexture1DArray<vector<float, 4> >",
+                            (7, 5) => "class.RWTexture2DArray<vector<uint, 4> >",
+                            (7, _) => "class.RWTexture2DArray<vector<float, 4> >",
+                            (10, 5) => "class.RWBuffer<vector<uint, 4> >",
+                            (10, _) => "class.RWBuffer<vector<float, 4> >",
+                            (_, 5) => "class.RWTexture2D<vector<uint, 4> >",
+                            _ => "class.RWTexture2D<vector<float, 4> >",
+                        };
+                        let ty = self.m.named_struct(cname, vec![vec4]);
+                        let p = self.m.ptr(ty);
+                        let extra = vec![
+                            Some(i32c(&mut self, 0)),
+                            Some(i32c(&mut self, u32::from(comp_type))),
+                        ];
+                        (self.m.undef(p), Some(self.m.md_node(extra)), 6u32)
+                    };
+                    let ops = vec![
+                        Some(i32c(&mut self, id)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, PROMOTED_TABLE_SRV_SPACE)),
+                        Some(i32c(&mut self, u32::from(reg))),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, u32::from(shape))),
+                        Some(no),
+                        Some(no),
+                        Some(no),
+                        extra,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: psv_kind,
+                        space: PROMOTED_TABLE_SRV_SPACE,
+                        register: u32::from(reg),
+                        dxil_kind: u32::from(shape),
+                    });
+                }
                 let ty = self
                     .m
                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
-                let no = self.m.bool(false);
-                let no = self.m.md_value(no);
-                let mut list = Vec::new();
+                let first = list.len();
                 for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
-                    // Id, variable, name, space, lower bound, range size,
-                    // shape (11: raw buffer), globally coherent, counter,
-                    // rasterizer ordered, no extra properties.
+                    let n = first + n;
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
@@ -1037,7 +1353,7 @@ impl Shader {
                 uavs = Some(self.m.md_node(list));
             }
             let mut samplers = None;
-            if self.samplers > 0 {
+            if self.samplers > 0 || !self.table_samplers.is_empty() {
                 let ty = self.m.named_struct("struct.SamplerState", vec![self.t.i32]);
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
@@ -1051,7 +1367,6 @@ impl Shader {
                         Some(i32c(&mut self, SAMPLER_SPACE)),
                         Some(i32c(&mut self, n)),
                         Some(i32c(&mut self, 1)),
-                        // Sampler kind: 1 comparison.
                         Some(i32c(&mut self, kind)),
                         None,
                     ];
@@ -1063,14 +1378,38 @@ impl Shader {
                         dxil_kind: 14,
                     });
                 }
+                let mut declared: Vec<u8> = Vec::new();
+                for (reg, cmp, _) in self.table_samplers.clone() {
+                    if declared.contains(&reg) {
+                        continue;
+                    }
+                    declared.push(reg);
+                    let id = list.len() as u32;
+                    let ops = vec![
+                        Some(i32c(&mut self, id)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, PROMOTED_TABLE_SRV_SPACE)),
+                        Some(i32c(&mut self, u32::from(reg))),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, u32::from(cmp))),
+                        None,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 1,
+                        space: PROMOTED_TABLE_SRV_SPACE,
+                        register: u32::from(reg),
+                        dxil_kind: 14,
+                    });
+                }
                 samplers = Some(self.m.md_node(list));
             }
             resources = Some(self.m.md_node(vec![srvs, uavs, cbvs, samplers]));
-            // PSV0 lists them as the module does: CBVs, samplers, SRVs, UAVs.
             bindings.sort_by_key(|b| match b.kind {
                 2 => 0,
                 1 => 1,
-                7 => 3,
+                6 | 7 => 3,
                 _ => 2,
             });
         }
@@ -1079,9 +1418,8 @@ impl Shader {
         }
 
         let graphics = self.threads.is_none() || self.mesh.is_some();
+        let mut view_id_deps: Option<Vec<u128>> = None;
         if graphics {
-            // shortcut: every output is declared to depend on every input; the
-            // exact sets need a dependence pass. Drivers read this state.
             let scalars = |els: &[SigElement]| {
                 els.iter()
                     .filter_map(|e| e.row.map(|r| r * 4 + u32::from(e.col + e.cols)))
@@ -1089,23 +1427,31 @@ impl Shader {
                     .unwrap_or(0)
             };
             let (ni, no) = (scalars(&self.inputs), scalars(&self.outputs));
+            if self.mesh.is_none() && self.geometry.is_none() {
+                view_id_deps = self.m.view_id_deps(&self.inputs, &self.outputs, ni, no);
+            }
             let mut view = vec![ni, no];
-            // Mesh shaders have no inputs: then the primitive outputs' count.
             if self.mesh.is_some() {
                 view.push(scalars(&self.prims));
             }
-            for _ in 0..ni {
+            for i in 0..ni {
                 for k in 0..no.div_ceil(32) {
-                    let bits = (no - 32 * k).min(32);
-                    view.push(if bits == 32 {
-                        u32::MAX
-                    } else {
-                        (1 << bits) - 1
-                    });
+                    let word = match view_id_deps.as_deref() {
+                        Some(deps) => {
+                            ((deps[i as usize] >> (32 * k)) & u128::from(u32::MAX)) as u32
+                        }
+                        None => {
+                            let bits = (no - 32 * k).min(32);
+                            if bits == 32 {
+                                u32::MAX
+                            } else {
+                                (1 << bits) - 1
+                            }
+                        }
+                    };
+                    view.push(word);
                 }
             }
-            // A geometry shader lists four streams: the other three have
-            // no outputs.
             if self.geometry.is_some() {
                 view.extend([0, 0, 0]);
             }
@@ -1206,7 +1552,11 @@ impl Shader {
 
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
+        if super::translator_facts().join_edges {
+            self.m.skip_empty_edges();
+        }
         self.m.single_latches();
+        self.m.shape_loops();
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
@@ -1218,6 +1568,9 @@ impl Shader {
         dxil.extend(&bitcode);
 
         let mut features = 0u64;
+        if self.flags & flags::UAVS_64 != 0 {
+            features |= 0x8;
+        }
         if self.flags & flags::DOUBLES != 0 {
             features |= 0x1;
         }
@@ -1273,6 +1626,7 @@ impl Shader {
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
             wave_size: self.wave_size,
+            deps: view_id_deps.as_deref(),
         });
         let hash = [0u8; 20];
         let psg1 = program_signature(&self.prims, false);
@@ -1286,6 +1640,15 @@ impl Shader {
     }
 
     /// The user-data buffer's annotation carries its size, known only now.
+    fn can_recover_early_depth(&self, used: &super::bitcode::opt::Usage) -> bool {
+        self.pixel
+            && !self.quad_mask
+            && !used.discard
+            && !used.uav_writes
+            && !used.rovs
+            && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+    }
+
     fn fix_user_data_size(&mut self, size: u32) {
         let old = [self.m.i32(13), self.m.i32(u32::MAX)];
         let old = self.m.aggregate(self.t.props, &old);
@@ -1333,6 +1696,11 @@ impl Shader {
         }
         Some(self.m.md_node(list))
     }
+}
+
+fn early_depth_recover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::lower::env_switch_on("LARP_EARLY_DEPTH_RECOVER"))
 }
 
 fn program_signature(elements: &[SigElement], input: bool) -> Vec<u8> {
@@ -1392,6 +1760,60 @@ fn packed_signature_rows_follow_semantic_name_offsets() {
 mod tests {
     use super::*;
     use crate::emit::bitcode::{Bin, Term};
+
+    #[test]
+    fn shared_values_only_for_radeon_compute() {
+        use crate::emit::{set_host_amd, set_host_nvidia};
+
+        // Each child gets fresh host flags and a fresh switch cache.
+        const CHILD: &str = "TEST_PLACE_VALUES";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let mut compute = Shader::new(false);
+            compute.threads = Some([64, 1, 1]);
+            for amd in [false, true] {
+                set_host_nvidia(!amd);
+                set_host_amd(amd);
+                assert_eq!(compute.should_place_shared(), amd && mode == "default");
+                assert!(!Shader::new(true).should_place_shared());
+                assert!(!Shader::new(false).should_place_shared());
+                crate::emit::set_host_rdna2(true);
+                for hash in [0xa53a7977fe762268, 0x5a51983c7d66607b] {
+                    let _hash = crate::emit::by_hash::enter_hash(hash);
+                    assert!(!compute.should_place_shared());
+                }
+                crate::emit::set_host_rdna2(false);
+                for (hash, eligible) in [
+                    (0x922e1d0ee1e19a85, false), // NoHoist
+                    (0x5a51983c7d66607b, false), // WideLoads
+                    (0x39f0e9aeb156a61c, true),
+                ] {
+                    let _hash = crate::emit::by_hash::enter_hash(hash);
+                    assert_eq!(compute.should_place_shared(), amd && mode == "default" && eligible);
+                }
+            }
+            return;
+        }
+        for mode in ["default", "disabled"] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "emit::shader::tests::shared_values_only_for_radeon_compute",
+            ])
+            .env(CHILD, mode)
+            .env_remove("LARP_SHADER_PROFILES")
+            .env_remove("LARP_PLACE_VALUES");
+            if mode == "disabled" {
+                cmd.env("LARP_PLACE_VALUES", "0");
+            }
+            let output = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 
     fn slow_op(
         s: &mut Shader,
@@ -1460,4 +1882,117 @@ mod tests {
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
     }
+
+    #[test]
+    fn early_depth_recover_rejects_discard_uav_rov_depth_export_and_quad_mask() {
+        let check = |pixel: bool, quad_mask: bool, configure: fn(&mut Shader, usize), extra_kind: Option<u8>| -> bool {
+            let mut s = Shader::new(pixel);
+            s.quad_mask = quad_mask;
+            let b = s.entry;
+            if pixel {
+                s.outputs.push(SigElement {
+                    name: "SV_Target".into(),
+                    index: 0,
+                    kind: 0,
+                    cols: 4,
+                    row: Some(0),
+                    col: 0,
+                    interp: 0,
+                    comp: 3,
+                    usage: 0b1111,
+                    half: false,
+                });
+                if let Some(kind) = extra_kind {
+                    s.outputs.push(SigElement {
+                        name: "SV_Depth".into(),
+                        index: 0,
+                        kind,
+                        cols: 1,
+                        row: Some(1),
+                        col: 0,
+                        interp: 0,
+                        comp: 3,
+                        usage: 0b0001,
+                        half: false,
+                    });
+                }
+            } else {
+                s.threads = Some([64, 1, 1]);
+            }
+            configure(&mut s, b);
+            s.m.terminate(b, Term::Ret);
+            let used = s.m.usage();
+            let recovered = s.can_recover_early_depth(&used);
+            let dxbc = s.finish();
+            assert_eq!(&dxbc[..4], b"DXBC");
+            recovered
+        };
+
+        // Clean pixel shader recovers EARLY_DEPTH.
+        assert!(check(true, false, |_, _| {}, None));
+        // Non-pixel stage never recovers EARLY_DEPTH.
+        assert!(!check(false, false, |_, _| {}, None));
+        // Quad-masked pixel shader rejects EARLY_DEPTH.
+        assert!(!check(true, true, |_, _| {}, None));
+        // Discard rejects EARLY_DEPTH.
+        assert!(!check(
+            true,
+            false,
+            |s, b| {
+                let cond = s.m.bool(true);
+                let voidt = s.t.void;
+                s.op(b, "discard", Attr::NoUnwind, voidt, 82, &[cond]);
+            },
+            None,
+        ));
+        // UAV store rejects EARLY_DEPTH.
+        assert!(!check(
+            true,
+            false,
+            |s, b| {
+                let h = s.root_uav_handle(0);
+                let zero = s.m.i32(0);
+                let undef = s.m.undef(s.t.i32);
+                let mask = s.m.i8(1);
+                let four = s.m.i32(4);
+                let voidt = s.t.void;
+                s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h, zero, undef, zero, zero, zero, zero, mask, four]);
+            },
+            None,
+        ));
+        // ROVs reject EARLY_DEPTH.
+        let rov_s = Shader::new(true);
+        let mut rov_used = rov_s.m.usage();
+        rov_used.rovs = true;
+        assert!(!rov_s.can_recover_early_depth(&rov_used));
+        // Depth / depth-GE / depth-LE / coverage / stencil-ref exports reject EARLY_DEPTH.
+        for kind in [14u8, 17, 18, 19, 20] {
+            assert!(!check(true, false, |_, _| {}, Some(kind)), "kind {kind} must reject EARLY_DEPTH");
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set ([`recording`]): the `dx.op` calls a translation on this
+    /// thread emits, by name, and its handles' properties, in order.
+    static RECORDED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record(what: impl FnOnce() -> String) {
+    RECORDED.with(|r| {
+        if let Some(all) = r.borrow_mut().as_mut() {
+            all.push(what());
+        }
+    });
+}
+
+/// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.
+#[cfg(test)]
+pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    (out, all)
 }

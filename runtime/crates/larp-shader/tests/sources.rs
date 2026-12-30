@@ -73,6 +73,10 @@ fn sources_holds_every_source_but_the_data_entries_once() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
+        // (Keyed by a tag of their own: `translation_format::stock_source`.)
+        if name.ends_with("/rr_raw.rs") {
+            continue;
+        }
         let text = std::fs::read_to_string(&path).unwrap();
         let in_sources = listed.contains(text.as_str());
         if text.starts_with(DATA_ENTRIES) {

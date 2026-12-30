@@ -15,40 +15,47 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
-pub mod hybrid16;
-mod hybrid18;
 mod submitzones;
 mod submitahead;
 pub mod framewaits;
+pub mod chain;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+pub mod ambient;
+mod heappass;
 mod askwhy;
 mod texheap;
-pub mod ambient;
 mod barriers;
+mod bubbles;
+mod tickhold;
 mod byteviews;
 mod cullfirst;
 pub mod nvprofile;
 mod pix;
 mod made;
 mod heaps;
+mod refill;
 mod sparse;
 pub mod cardmem;
-mod stream6;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
+mod directslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
 pub mod pager;
 pub mod pieces;
+pub mod live;
+mod target;
+mod lent;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
 mod detile_gpu;
 mod bufobj;
+mod byplace;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
@@ -61,13 +68,17 @@ pub mod dlss;
 pub mod dlssfg;
 pub mod framewarp;
 pub mod rr;
+pub mod rrraw;
 pub(crate) mod mip_bias;
 pub mod ffx;
 pub mod fsr;
 pub mod xess;
 pub mod xefg;
 mod fsrfg;
+mod cache_gc;
 pub mod capture;
+pub mod color_filter;
+mod fit;
 pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
@@ -90,49 +101,31 @@ pub mod frame;
 pub mod hdr;
 mod finals;
 pub mod cardzones;
+/// The graphics pipe drained between listed mesh programs' dispatches.
+mod meshdrain;
 mod fillclose;
+mod foliage;
 mod formatviews;
+mod hairtables;
 mod halves;
 mod host;
-pub mod portable;
-/// Preloads the neighbouring `d3d12.dll` mesh-shader proxy (or System32 when
-/// `LARP_MESHEMU=0`) before mods and title startup.
-pub fn preload_mesh_proxy() {
-    meshemu::preload();
-}
-
-/// Module handle returned by `apps/larp/src/delayload.rs` for delay-loaded
-/// `d3d12.dll` imports (`0` falls back to default Windows resolution).
-pub fn mesh_proxy_module() -> usize {
-    meshemu::proxy_module()
-}
-
-/// Check the same device and feature gates used for pipeline construction.
-pub fn portable_device_ready() -> bool {
-    let Some(device) = host::host() else { return false };
-    match std::env::var("SP_MESH").as_deref().unwrap_or("auto") {
-        "native" => device.mesh_shaders(),
-        "auto" | "emulated" => true,
-        _ => false,
-    }
-}
 mod indirect;
-mod mesh_batch;
 mod meshemu;
 mod mvfg;
-mod hudless;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
+mod outputrate;
 pub mod overlay;
 mod perf_flags;
+mod ui_half;
 pub mod pipeline;
+pub mod portable;
 mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
-mod refill;
 pub mod reflex;
 pub mod streamline;
 pub mod regions;
@@ -143,14 +136,20 @@ pub mod rootsize;
 mod renderopt;
 mod rt;
 mod sampler;
+pub use sampler::{
+    ask_aniso16, ask_manual_mip_bias, ask_texture_sharpness, parse_texture_sharpness, sampler_options,
+    upscaler_bias_is_whole, with_asked_samplers,
+};
+mod screen;
 pub mod shader_cache;
 pub mod shader_replace;
+mod sanitize;
 pub mod sharpen;
 mod memory;
+mod ram;
 mod shadow;
-pub mod shadow_rendering;
-pub use draw::set_live_dead_rt_skip;
 mod safecopy;
+mod takes;
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
@@ -162,24 +161,36 @@ pub mod texevents;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
+#[cfg(test)]
+mod testcard;
 mod texture;
 mod titleviews;
-mod planes;
+pub mod planes;
+mod hudless;
 mod stall;
+pub use stall::{disk_read, notices_from, settings_applied};
+#[cfg(feature = "diagnostics")]
+pub use stall::ticks;
 pub mod streamed;
 pub mod tablefill;
+mod vendor;
+pub use vendor::{TranslationFixture, TranslationProfile, runs_under_wine, stand_in_for};
 mod vmcalls;
 mod watch;
+mod water;
+mod water_calm;
 pub mod wcheap;
 pub mod wcdemand;
+mod windowqueue;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use draw::world_drawn_for;
 pub use heaps::on_ram_pressure;
 pub use host::{
-    alt_enter, ask_display_mode, closes_game_window, display_mode_status, on_background_thread, on_every_report,
-    on_failure, on_frame_thread, set_frame_threads,
-    on_report, on_window_input, window_input,
+    alt_enter, ask_display_mode, card_wait_standing, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
+    on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
+    require_gameplay_device, set_frame_threads, window_input,
 };
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
@@ -248,6 +259,20 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+/// Loads the mesh shader proxy (`d3d12.dll` beside the exe) before mods or
+/// the title start (#76). See `meshemu::preload`.
+pub fn preload_mesh_proxy() {
+    meshemu::preload();
+}
+
+/// The mesh shader proxy's module handle (`d3d12.dll` beside the exe, loaded
+/// by full path), 0 when absent. The delay-load hook in `apps/larp` returns
+/// it for `d3d12.dll` so mods loading System32's `d3d12.dll` cannot take the
+/// layer's delay-loaded D3D12 imports away from the proxy (#79).
+pub fn mesh_proxy_module() -> usize {
+    meshemu::proxy_module()
+}
 
 fn enabled_by_default(name: &str) -> bool {
     !std::env::var(name).is_ok_and(|value| {

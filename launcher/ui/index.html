@@ -75,8 +75,8 @@
         <div class="side-bottom">
           <button id="btn-tools" class="side-row">Инструменты<span>›</span></button>
           <button id="manage-game" class="side-row"><span>Профиль · <b id="mode-label">Авто</b></span><span>›</span></button>
-          <button class="row-item" type="button" id="btn-update"><span class="row-text"><span class="row-title" id="update-title">Обновления</span><span class="row-desc" id="update-desc">v1.1.4 · Проверить на GitHub</span></span><span id="update-action">↻</span></button>
-          <div id="ver-badge">SP v1.1.4</div>
+          <button class="row-item" type="button" id="btn-update"><span class="row-text"><span class="row-title" id="update-title">Обновления</span><span class="row-desc" id="update-desc">v2.0.0 · Проверить на GitHub</span></span><span id="update-action">↻</span></button>
+          <div id="ver-badge">SP v2.0.0</div>
         </div>
       </aside>
 
@@ -212,7 +212,8 @@
 <dialog id="report" aria-labelledby="report-title">
   <header><strong id="report-title"></strong><button type="button" id="close-report" aria-label="Закрыть">×</button></header>
   <pre id="check-output"></pre>
-  <footer><button type="button" id="release">GitHub Releases ↗</button>
+  <footer><button type="button" id="cancel-prepare" hidden>Остановить прекомпиляцию</button>
+  <button type="button" id="release">GitHub Releases ↗</button>
   <button type="button" id="accept-update">Установить и перезапустить</button></footer>
 </dialog>
 <dialog id="tools" aria-labelledby="tools-title">
@@ -231,6 +232,20 @@
                     </div>
                     <input type="checkbox" class="ios-switch" id="quick-close-launch" />
                   </label>
+  <div class="prepare-box">
+    <div class="row-text">
+      <span class="row-title">Оффлайн прекомпиляция шейдеров</span>
+      <span class="row-desc">Заранее собирает кэш шейдеров без запуска игры, снижая фризы</span>
+    </div>
+    <div class="prepare-controls">
+      <select id="prepare-mode" aria-label="Режим прекомпиляции">
+        <option value="balanced">Баланс (Рекомендуется)</option>
+        <option value="fast">Быстро (Только трансляция)</option>
+        <option value="full">Полная (Все пайплайны)</option>
+      </select>
+      <button type="button" id="btn-prepare-shaders">Запустить</button>
+    </div>
+  </div>
   <button type="button" id="btn-check">Проверить сборку</button>
   <button type="button" id="btn-clear-dstorage">Сбросить кэш DirectStorage</button>
 </dialog>

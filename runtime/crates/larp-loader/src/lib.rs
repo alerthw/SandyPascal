@@ -26,6 +26,10 @@ mod console_insn;
 #[cfg(windows)]
 mod cpu_compat;
 mod crash;
+mod frame_batch_take;
+mod parachute_guard;
+mod script_guard;
+mod script_report;
 mod detour;
 pub mod ps5_rumble;
 pub mod vehicle_notch;
@@ -46,8 +50,13 @@ mod windows;
 #[cfg(windows)]
 pub use cpu_compat::{initialize as initialize_cpu_compat, prepare_image as prepare_cpu_compat};
 pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    card_wait_from, locate, log_crash, log_crashes_to, note_title_output, print_crash, report_crashes, report_unhandled,
+    report_unhandled_crashes, save_crash, PsoContext, PsoPhase, PsoKind, PsoStage, with_pso_context,
 };
+pub use frame_batch_take::enable_frame_batch_take;
+pub use parachute_guard::enable_parachute_guard;
+pub use script_guard::{enable_script_guard, script_guard_notice};
+pub use script_report::report_script_faults;
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
@@ -63,7 +72,7 @@ pub use tls::title_tls_index;
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{
     BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
-    load_title_dlls,
+    load_title_dlls, needs_translated_images, reserve_translation_scratch,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

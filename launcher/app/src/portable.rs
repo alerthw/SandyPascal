@@ -472,6 +472,19 @@ pub fn save(p: &Paths, c: &Value) -> Res<Value> {
 }
 // An older updater overlays ZIPs, leaving obsolete .views files behind.
 // Build an isolated pack in that case, leaving the user's files intact.
+fn count_files_recursive(dir: &std::path::Path) -> Res<usize> {
+    let mut total = 0usize;
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.is_dir() {
+            total += count_files_recursive(&path)?;
+        } else if path.is_file() {
+            total += 1;
+        }
+    }
+    Ok(total)
+}
+
 fn verify_shaders(dir: &std::path::Path) -> Res<bool> {
     use sha2::{Digest, Sha256};
     let manifest = include_str!("../shaders.sha256");
@@ -482,7 +495,7 @@ fn verify_shaders(dir: &std::path::Path) -> Res<bool> {
             return Err(format!("Повреждён шейдер {name}. Распакуйте полный ZIP в новую папку."));
         }
     }
-    Ok(fs::read_dir(dir).map_err(|e| e.to_string())?.count() == manifest.lines().count())
+    Ok(count_files_recursive(dir)? == manifest.lines().count())
 }
 
 fn shader_pack(src: PathBuf, root: &std::path::Path) -> Res<PathBuf> {
@@ -494,7 +507,11 @@ fn shader_pack(src: PathBuf, root: &std::path::Path) -> Res<PathBuf> {
     fs::create_dir(&stage).map_err(|e| e.to_string())?;
     for line in include_str!("../shaders.sha256").lines() {
         let (_, name) = line.split_once("  ").ok_or("Invalid shader manifest")?;
-        fs::copy(src.join(name), stage.join(name)).map_err(|e| e.to_string())?;
+        let dst = stage.join(name);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::copy(src.join(name), &dst).map_err(|e| e.to_string())?;
     }
     if !verify_shaders(&stage)? { return Err("Invalid shader pack".into()); }
     if fs::rename(&stage, &clean).is_ok() { Ok(clean) } else { Ok(stage) }
@@ -753,6 +770,20 @@ fn apply_audio_plan(cmd: &mut Command, a: &Value) {
         .env("LARP_AUDIO_DEDICATED_CORE", if a["audio_dedicated_core"] == true { "1" } else { "0" });
 }
 
+pub fn configure_prepare(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
+    let a = &plan.0;
+    let use_meshemu = check_mesh_files(&p.vodka_dir, a)?;
+    sync_meshemu_cache(&p.vodka_dir, &p.local_root, &p.game_root, use_meshemu);
+    let legacy_gpu = a["legacy"] == true;
+    cmd.env("LARP_SHADER_REPLACE", shader_pack(p.vodka_dir.join("shader-replace"), &p.local_root)?)
+        .env("SP_CPU", text(&a["cpu"]))
+        .env("SP_MESH", text(&a["mesh"]))
+        .env("SP_LUID", text(&a["gpu"]["luid"]))
+        .env("LARP_LEGACY_BARRIERS", if legacy_gpu { "1" } else { "0" })
+        .env("LARP_MESHEMU", if use_meshemu { "1" } else { "0" });
+    Ok(())
+}
+
 pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
     let a = &plan.0;
     let use_meshemu = check_mesh_files(&p.vodka_dir, a)?;
@@ -760,6 +791,10 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
     sync_meshemu_shadows(&p.vodka_dir, &p.settings_ini, use_meshemu);
     sync_meshemu_cache(&p.vodka_dir, &p.local_root, &p.game_root, use_meshemu);
     let legacy_gpu = a["legacy"] == true;
+    let ambient_live = p.vodka_dir.join("ambient-live.txt");
+    if ambient_live.is_file() {
+        cmd.env("LARP_AMBIENT_LIVE", &ambient_live);
+    }
     cmd.env("LARP_SHADER_REPLACE", shader_pack(p.vodka_dir.join("shader-replace"), &p.local_root)?)
         .env("SP_CPU", text(&a["cpu"]))
         .env("SP_MESH", text(&a["mesh"]))
@@ -767,7 +802,7 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
         .env("SP_TELEMETRY", p.local_root.join("status.json"))
         // Isolated legacy D3D12 / Wave64 fallback (0 on all modern GPUs).
         .env("LARP_LEGACY_BARRIERS", if legacy_gpu { "1" } else { "0" })
-        // Universal MeshEmu routing: enable single-step corner meshemu ONLY for
+        // Universal MeshEmu routing: enable meshemu v1.5.1 ONLY for
         // non-mesh Wave32 GPUs (Pascal/RDNA1) when d3d12.dll proxy is present;
         // strictly disable on native mesh GPUs and isolated legacy Wave64 GPUs.
         .env("LARP_MESHEMU", if use_meshemu { "1" } else { "0" })
@@ -778,7 +813,7 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
         // Keep upstream frame-path patches opt-in (`0` by default) to prevent model flickering
         .env("LARP_RECOMP_TUPDATE_OPT", "0")
         .env("LARP_ANIM_LPT_PRIO", "0")
-        // Universal v1.1.0 stability, triple-buffered swapchain, tear-free FG & CPU/RAM optimizations
+        // Universal v2.0.0 (PascalVice 0.9.22 + SandyPascal) stability & pacing defaults
         .env("LARP_SWAP_BUFFERS", "3")
         .env("LARP_FG_NO_TEARING", "auto")
         .env("LARP_TEXTURE_AT_CACHE", "1")
@@ -795,7 +830,14 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
         .env("LARP_D16_BIAS", "1")
         .env("LARP_SHED_DXIL", "1")
         .env("LARP_DSTORAGE_ZLIB_RECLAIM", "1")
+        .env("LARP_DSTORAGE_STORE_ZLIB", "0")
         .env("LARP_MVFG_PACER_SMOOTH", "1")
+        .env("LARP_SMOOTH_PRESENTS", "1")
+        .env("LARP_SMOOTH_COPY", "1")
+        .env("LARP_SMOOTH_SYNC", "1")
+        .env("LARP_ALIAS_TILED_KINDS", "1")
+        .env("LARP_MESH_INDEXED", "1")
+        .env("LARP_COMPUTE_CONST_TABLES", "1")
         .env("LARP_GPU_FRAME_MS", "1");
     if use_meshemu {
         cmd.env("LARP_MESH_CORNER", "1")

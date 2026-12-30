@@ -67,7 +67,59 @@ use crate::ShaderError;
 /// Whether the sites with a candidate body count their lanes, candidates, commits and hits
 /// and keep samples of the hits ([`SLOT_RT_COUNTS`]; diagnostics builds).
 pub fn counted() -> bool {
-    cfg!(feature = "diagnostics")
+    cfg!(feature = "diagnostics") && !missed()
+}
+
+/// `LARP_RT_MISS=1` (off by default): every query of a substituted site misses, with no
+/// host structure bound and no ray query in the program (`rayquery`, `synthetic_missed`).
+/// For cards below ray-tracing tier 1.1 (GTX 10 / Pascal): there a program with host
+/// queries is refused and its dispatches dropped, and what it writes (reflections and the
+/// like) is left as whatever the memory held: rainbow specks on glossy surfaces, eyes and
+/// lights. A miss gives what the title's own fallbacks draw where a ray finds nothing.
+/// One of [`crate::SWITCHES`].
+pub fn missed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_RT_MISS").is_some_and(|v| v == "1"))
+        || HOST_NO_RT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the host's device reports a ray-tracing tier below 1.1: the GPU side sets this
+/// once the device is made. The substituted sites then miss, as `LARP_RT_MISS=1` makes
+/// them, instead of being refused by the host (which drops the passes that write them).
+static HOST_NO_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`HOST_NO_RT`]: called by the GPU side after the device is made.
+pub fn set_host_no_rt(on: bool) {
+    HOST_NO_RT.store(on, std::sync::atomic::Ordering::Relaxed);
+    super::key::settings_changed();
+}
+
+/// `LARP_SOFT_RT=1` (off by default): no site is substituted, so every program keeps its
+/// BVH walk and the node test runs in software ([`super::intersect`]). Real lighting on a
+/// card without ray tracing, at the shader cores' cost. One of [`crate::SWITCHES`].
+fn soft_rt() -> bool {
+    static SOFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SOFT.get_or_init(|| std::env::var_os("LARP_SOFT_RT").is_some_and(|v| v != "0"))
+}
+
+/// Whether a node test of the console's structure walks whose nodes are in title memory answers
+/// as a node of an empty structure (`intersect`): a box node with no children, any other kind a
+/// miss, and nothing is read. Nothing builds the console's structures in title memory (the layer
+/// builds host structures for host queries, and none on a card without ray tracing), so such a
+/// walk read whatever lay there and found hits that are not in the scene: reflections of other
+/// places, wrong far shadows and bounce light, and time spent on them.
+///
+/// On where every query of a substituted site misses ([`missed`]), unless the software walk is
+/// asked for ([`soft_rt`]). `LARP_EMPTY_WALKS=1` or `0` says it for the run. One of
+/// [`crate::SWITCHES`]. From LumeGX (gabztoo, commit 0fc7e85).
+pub fn empty_walks() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_EMPTY_WALKS").as_deref().map(str::trim) {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(|| missed() && !soft_rt())
 }
 
 /// D3D12 ray flags.
@@ -386,17 +438,6 @@ pub fn program_hash(k: usize) -> Option<u64> {
 /// The site with ordinal `n`.
 pub(crate) fn site(n: u32) -> Option<&'static Site> {
     TABLE.iter().flat_map(|e| e.sites.iter()).nth(n as usize)
-}
-
-static HOST_INLINE_RAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// Whether the host device supports DXR 1.1 inline queries.
-pub fn set_host_inline_rays(supported: bool) {
-    HOST_INLINE_RAYS.store(supported, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn host_without_inline_rays() -> bool {
-    !HOST_INLINE_RAYS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The structure view of the site with ordinal `n`: the place of its view load among the
@@ -742,6 +783,10 @@ impl Plan {
 /// without substitution, whose resources `native` describes): `None` when the program is not
 /// listed; otherwise the plan, or the name of the first check that failed.
 pub(crate) fn plan(hash: u64, native: &crate::NativeProgram, p: &Program) -> Option<Result<Plan, String>> {
+    // `LARP_SOFT_RT=1`: not listed, so the program is translated with its walk intact.
+    if soft_rt() {
+        return None;
+    }
     let entry = TABLE.iter().find(|e| e.hash == hash)?;
     Some(check_all(entry, native, p))
 }

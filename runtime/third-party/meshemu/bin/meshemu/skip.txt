@@ -1,0 +1,11 @@
+# Mesh shaders whose draws are left out: no run has used them for a long time.
+# Rename this file to skip.txt.off to draw them.
+2bd2ace59f9309da023c977d1f36b85f
+4eb0cdcd6f5cb1ce84e6899828a12305
+7d927af5f5e66e940199e4df270820ca
+9af994030c19d108c0798fda144a2b73
+a62306219bb55494b2c66676e25912c2
+adc011f88ba57835359b10e48820d7a2
+c39d16ae62fc3538382be5b4854a865e
+c6127848d4b738472e42a147baa2cd7f
+cbcfb34072a336d6fd628c46b452ec88

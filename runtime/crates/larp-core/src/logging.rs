@@ -75,11 +75,10 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
 };
 
 pub fn init() {
-    let filter = std::env::var("LARP_LOG")
-        .or_else(|_| std::env::var("RUST_LOG"))
-        .ok()
-        .and_then(|v| EnvFilter::try_new(v).ok())
-        .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+    let filter = filter(
+        std::env::var("LARP_LOG").ok(),
+        std::env::var("RUST_LOG").ok(),
+    );
     let path = std::env::var_os("LARP_LOG_FILE");
     let writer = AsyncMakeWriter::new(path.as_deref().map(Path::new));
     let queue = writer.queue.clone();
@@ -433,7 +432,10 @@ fn drain(
                         let _ = file.flush();
                     }
                     let _ = stderr.write_all(&buf);
-                    break;
+                    // Keep draining: a Flush queued behind this error must
+                    // still get its ack in this pass, and the dropped-count
+                    // notice below must not run mid-batch.
+                    continue;
                 }
                 LogMsg::Flush(done) => {
                     ack = Some(done);
@@ -650,6 +652,47 @@ mod tests {
     }
 
     #[test]
+    fn flush_behind_an_urgent_error_in_the_same_batch_is_acked() {
+        struct FlushProbe<'a> {
+            ack: Receiver<()>,
+            ack_seen: &'a mut Vec<bool>,
+            output: &'a mut Vec<u8>,
+        }
+
+        impl Write for FlushProbe<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.output.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.ack_seen.push(self.ack.try_recv().is_ok());
+                Ok(())
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let (ack, done) = mpsc::sync_channel(1);
+        tx.send(LogMsg::Error(Arc::new(Mutex::new(Some(b"urgent error\n".to_vec()))))).unwrap();
+        tx.send(LogMsg::Line(b"tail\n".to_vec())).unwrap();
+        tx.send(LogMsg::Flush(ack)).unwrap();
+        drop(tx);
+
+        let mut ack_seen = Vec::new();
+        let mut output = Vec::new();
+        drain(
+            rx,
+            &AtomicU64::new(1),
+            &AtomicU64::new(0),
+            FlushProbe { ack: done, ack_seen: &mut ack_seen, output: &mut output },
+            None,
+        );
+        // The drain sends the ack after flushing stderr. The next flush is
+        // the closing pass, so it must already be able to receive the ack.
+        assert_eq!(ack_seen, [false, true]);
+        assert_eq!(output, b"urgent error\ntail\n[logging: dropped 1 events while output was slow]\n");
+    }
+
+    #[test]
     fn shutdown_counts_in_flight_reservations_and_rejects_new_ones() {
         let queue = Queue::start(io::sink(), None).unwrap();
         assert!(queue.reserve());
@@ -780,5 +823,60 @@ mod tests {
             assert!(status.success());
             assert!(fs::read_to_string(&path).unwrap().contains("before flush"));
         }
+    }
+}
+
+/// The filter `LARP_LOG`'s value asks for, else `RUST_LOG`'s, else
+/// [`DEFAULT`]. Surrounding whitespace goes, as cmd keeps it (`set
+/// LARP_LOG=info && ...` stores `"info "`, which the filter would read as a
+/// target named `info `), and an empty value is as unset (the filter reads
+/// it as no level at all, not even errors).
+fn filter(larp: Option<String>, rust: Option<String>) -> EnvFilter {
+    [larp, rust]
+        .into_iter()
+        .flatten()
+        .map(|v| v.trim().to_owned())
+        .find(|v| !v.is_empty())
+        .and_then(|v| EnvFilter::try_new(v).ok())
+        .unwrap_or_else(|| EnvFilter::new(DEFAULT))
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::{DEFAULT, filter};
+    use tracing_subscriber::filter::LevelFilter;
+
+    fn read(larp: Option<&str>, rust: Option<&str>) -> String {
+        filter(larp.map(str::to_owned), rust.map(str::to_owned)).to_string()
+    }
+
+    #[test]
+    fn an_empty_value_is_as_unset() {
+        assert_eq!(read(Some(""), None), DEFAULT);
+        assert_eq!(read(Some("  "), None), DEFAULT);
+        assert_eq!(read(Some(""), Some("warn")), "warn");
+        let off = filter(Some(String::new()), None).max_level_hint();
+        assert_ne!(
+            off,
+            Some(LevelFilter::OFF),
+            "an empty LARP_LOG must not silence every line"
+        );
+    }
+
+    #[test]
+    fn the_spaces_cmd_keeps_are_not_part_of_the_filter() {
+        assert_eq!(read(Some("info "), None), "info");
+        assert_eq!(
+            read(Some("larp_loader=trace,info "), None),
+            "larp_loader=trace,info"
+        );
+        assert_eq!(read(None, Some(" debug\r")), "debug");
+    }
+
+    #[test]
+    fn larp_log_wins_over_rust_log() {
+        assert_eq!(read(Some("warn"), Some("trace")), "warn");
+        assert_eq!(read(None, Some("trace")), "trace");
+        assert_eq!(read(None, None), DEFAULT);
     }
 }

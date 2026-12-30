@@ -5,6 +5,7 @@
 //! - Normals + packed roughness (`RGBA16F`, `oct24` decoded + normalized, `1 - gloss`)
 //! - Optional hit distance (`R16F`, resampled from half-res reflection hit distance)
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use smallvec::SmallVec;
@@ -57,8 +58,10 @@ impl Kinds {
     }
 }
 
+// The root signature is made in code ([`root_signature`]), not embedded with
+// `[RootSignature(...)]`: Wine's `vkd3d-shader` compiler drops that
+// attribute, and `CreateRootSignature` on its blob fails.
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -77,11 +80,58 @@ Texture2D<float4> rough_in : register(t2);
 Texture2D<float4> specular_in : register(t3);
 Texture2D<float> hit_in : register(t4);
 Texture2D<float4> color_in : register(t5);
+Texture2D<float> reactive_in : register(t6);
+Texture2D<float> transparency_in : register(t7);
+// The kept water; for keep_water the title's.
+Texture2D<float4> water_in : register(t8);
+Texture2D<float> water_depth_in : register(t9);
+Texture2D<float> depth_in : register(t10);
+Texture2D<float> water_hit_in : register(t11);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
 RWTexture2D<float> hit_out : register(u3);
 RWTexture2D<unorm float> reactive_out : register(u4);
+RWTexture2D<float4> color_out : register(u5);
+
+// The picture's light without the values no light has: one of those stays in Ray
+// Reconstruction's history and spreads.
+float3 clean(float3 c) {
+    return float3(isfinite(c.r) && c.r > 0.0 ? min(c.r, 65000.0) : 0.0,
+        isfinite(c.g) && c.g > 0.0 ? min(c.g, 65000.0) : 0.0,
+        isfinite(c.b) && c.b > 0.0 ? min(c.b, 65000.0) : 0.0);
+}
+
+float light_at(int2 at) {
+    return dot(clean(color_in.Load(int3(at, 0)).rgb), float3(0.2126, 0.7152, 0.0722));
+}
+
+// How far a pixel is a lone spark, from the 3x3 around it: a bright one among bright ones (a
+// sunlit wall, what a car's paint mirrors) keeps the frames before it. After larp-more-better's.
+float spark(int2 id) {
+    float here = light_at(id);
+    if (here <= 4.0) {
+        return 0.0;
+    }
+    float sum = 0.0;
+    float count = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            int2 q = id + int2(x, y);
+            if ((x == 0 && y == 0) || any(q < 0) || q.x >= int(width) || q.y >= int(height)) {
+                continue;
+            }
+            sum += light_at(q);
+            count += 1.0;
+        }
+    }
+    float contrast = saturate((here / max(sum / max(count, 1.0), 0.25) - 2.5) / 1.5);
+    return saturate((here - 4.0) / 12.0) * 0.85 * contrast;
+}
+
+// For keep_water alone.
+RWTexture2D<float> water_depth_out : register(u6);
+RWTexture2D<unorm float4> water_out : register(u7);
 
 float3 oct24(float3 gba) {
     uint3 b = (uint3)round(saturate(gba) * 255.0);
@@ -116,22 +166,58 @@ float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
     return mad(SpecularColor, max(0, scale), max(0, bias));
 }
 
-[RootSignature(RS)]
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= width || id.y >= height) {
-        return;
+float3 view_ray(uint2 pixel) {
+    float2 ndc = float2(((float)pixel.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)pixel.y + 0.5) / height * 2.0);
+    return normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
+}
+
+// A negative trace missed the scene. Zero is an untraced pixel.
+// Look in ray space, nearest first, so a half-rate block gets one answer.
+float distance_guide(Texture2D<float> rays, uint2 pixel) {
+    uint2 size;
+    rays.GetDimensions(size.x, size.y);
+    if (any(size == 0u)) return 0.0;
+    int2 p = int2(pixel * size / uint2(width, height));
+    float d = rays[p];
+    if ((flags & 32u) == 0u) return d;
+    if (!(isfinite(d) && d != 0.0)) {
+        static const int2 offsets[8] = {
+            int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+            int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1)
+        };
+        [loop] for (int i = 0; i < 8; ++i) {
+            // Out-of-bounds Texture2D loads return zero.
+            d = rays[p + offsets[i]];
+            if (isfinite(d) && d != 0.0) break;
+        }
     }
+    if (!isfinite(d) || d == 0.0) return 0.0;
+    return d < 0.0 ? 65504.0 : min(d, 65504.0);
+}
+
+void scene(uint3 id) {
     if ((flags & 1u) != 0u) {
-        uint2 hit_size;
-        hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        hit_out[id.xy] = distance_guide(hit_in, id.xy);
     }
     if ((flags & 2u) != 0u) {
-        float3 c = color_in[id.xy].rgb;
-        float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
-        float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-        reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
+        float bias;
+        if ((flags & 4u) != 0u) {
+            bias = saturate(reactive_in[id.xy]);
+        } else if ((flags & 256u) != 0u) {
+            bias = spark(int2(id.xy));
+        } else {
+            float3 c = color_in[id.xy].rgb;
+            float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
+            float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
+            bias = saturate((luma - 4.0) / 12.0) * 0.85;
+        }
+        if ((flags & 8u) != 0u) {
+            bias = max(bias, saturate(transparency_in[id.xy]));
+        }
+        reactive_out[id.xy] = bias;
+        if ((flags & 256u) != 0u) {
+            color_out[id.xy] = float4(clean(color_in[id.xy].rgb), 1.0);
+        }
     }
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
@@ -155,13 +241,12 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
 #if SPECULAR == 2
     float3 x2 = specular * specular;
+    // Match the title's material mask F0 decode: x^2 * (2 - x^2).
     specular = x2 * (2.0 - x2);
 #endif
     float n_dot_v = nov;
     if (camera != 0) {
-        float2 ndc = float2(((float)id.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)id.y + 0.5) / height * 2.0);
-        float3 ray = normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
-        n_dot_v = dot(n, -ray);
+        n_dot_v = dot(n, -view_ray(id.xy));
     }
 #if SPECULAR != 0
     specular = EnvBRDFApprox2(specular, roughness * roughness, n_dot_v);
@@ -170,11 +255,106 @@ void main(uint3 id : SV_DispatchThreadID) {
     specular_out[id.xy] = float4(specular, 1.0);
     normals_out[id.xy] = float4(n, roughness);
 }
+
+// Where water is in front of what the G-buffer holds, its own surface goes to the guides: Ray
+// Reconstruction then takes what it reflects for a reflection and cleans it. Water has no colour
+// of its own here: all of its light is reflected or comes from below. The larger depth is the
+// nearer. Flags 6 and 7 are the turn this frame's water was kept in: another turn's is left.
+void water(uint2 pixel) {
+    float4 texel = water_in[pixel];
+    uint bits = (uint)round(saturate(texel.a) * 255.0);
+    uint gloss = bits & 63u;
+    float depth = water_depth_in[pixel];
+    float behind = depth_in[pixel];
+    bool there = bits >> 6 == (flags >> 6 & 3u) && any(texel.rgb) && gloss != 0u && depth > 0.0 && depth <= 1.0;
+    if (!there || !(behind >= 0.0 && depth >= behind * 0.999)) {
+        return;
+    }
+    float3 n = normalize(oct24(texel.rgb));
+    float roughness = (float)gloss / 63.0;
+    float n_dot_v = camera != 0 ? saturate(dot(n, -view_ray(pixel))) : nov;
+    albedo_out[pixel] = float4(0.0, 0.0, 0.0, 1.0);
+    specular_out[pixel] = float4(EnvBRDFApprox2(float3(0.02, 0.02, 0.02), roughness * roughness, n_dot_v), 1.0);
+    normals_out[pixel] = float4(n, roughness);
+    if ((flags & 1u) != 0u) {
+        hit_out[pixel] = (flags & 32u) != 0u ? distance_guide(water_hit_in, pixel) : 0.0;
+    }
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height) {
+        return;
+    }
+    scene(id);
+    if ((flags & 16u) != 0u) {
+        water(id.xy);
+    }
+}
+
+[numthreads(8, 8, 1)]
+void keep_water(uint3 id : SV_DispatchThreadID) {
+    if (id.x < width && id.y < height) {
+        float4 texel = water_in[id.xy];
+        uint gloss = (uint)round(saturate(texel.a) * 255.0) & 63u;
+        water_out[id.xy] = float4(texel.rgb, (float)((flags & 192u) | gloss) / 255.0);
+        water_depth_out[id.xy] = water_depth_in[id.xy];
+    }
+}
 "#;
 
-struct Made {
-    root: ID3D12RootSignature,
+/// The 32-bit root constants at `b0`.
+const CONSTANTS: u32 = 16;
+const ROOT_WORDS: u32 = 24;
+/// The table's shader resource views, `t0..t11`, from its start.
+const SRVS: u32 = 12;
+/// The table's unordered access views, `u0..u7`, after the SRVs: the [`GUIDES`], then the kept
+/// water's depth and surface ([`super::water`]).
+const UAVS: u32 = 8;
+
+/// The root table's ranges, as [`Table`] fills a slot.
+fn ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
+    let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
+        RangeType: kind,
+        NumDescriptors: count,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: at,
+    };
+    [
+        range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, SRVS, 0),
+        range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UAVS, SRVS),
+    ]
+}
+
+/// Root parameter 0: the constants; 1: the table over `ranges`.
+fn params(ranges: &[D3D12_DESCRIPTOR_RANGE; 2]) -> [D3D12_ROOT_PARAMETER; 2] {
+    [
+        crate::host::root_param_constants(0, ROOT_WORDS),
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: ranges.len() as u32,
+                    pDescriptorRanges: ranges.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ]
+}
+
+fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    let ranges = ranges();
+    crate::host::root_signature_from_params(device, &params(&ranges))
+}
+
+pub(super) struct Made {
+    pub(super) root: ID3D12RootSignature,
+    pub(super) motion: Result<ID3D12PipelineState, String>,
     pso: ID3D12PipelineState,
+    /// The shader's `keep_water`, or why there is none: the guides do without the water then.
+    keep: Result<ID3D12PipelineState, String>,
 }
 
 unsafe impl Send for Made {}
@@ -183,29 +363,72 @@ unsafe impl Sync for Made {}
 impl Made {
     fn new(device: &ID3D12Device, kinds: Kinds) -> Result<Made, String> {
         let source = format!("{}{SOURCE}", kinds.defines());
-        let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-            .map_err(|e| format!("HLSL compile: {e}"))?;
-        // SAFETY: valid compiled DXBC blob containing `[RootSignature(RS)]`.
-        unsafe {
-            let root: ID3D12RootSignature = device
-                .CreateRootSignature(0, &code)
-                .map_err(|e| format!("CreateRootSignature: {e}"))?;
-            let pso: ID3D12PipelineState = device
-                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        let root = root_signature(device).map_err(|e| format!("root signature: {e}"))?;
+        let pipeline = |source: &str, entry| -> Result<ID3D12PipelineState, String> {
+            let code = crate::host::compile(source, entry, windows::core::s!("cs_5_1")).map_err(|e| format!("HLSL compile: {e}"))?;
+            // SAFETY: valid compiled DXBC blob; the root signature is live.
+            unsafe {
+                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
                     CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
                     ..Default::default()
                 })
-                .map_err(|e| format!("CreateComputePipelineState: {e}"))?;
-            Ok(Made { root, pso })
-        }
+            }
+            .map_err(|e| format!("CreateComputePipelineState: {e}"))
+        };
+        let pso = pipeline(&source, windows::core::s!("main"))?;
+        let keep = pipeline(&source, windows::core::s!("keep_water"));
+        let motion = if super::motion::asked() {
+            let shader = format!("#define RR_CHECK {}\n{}", u32::from(super::checking()), super::motion::SOURCE);
+            pipeline(&shader, windows::core::s!("main"))
+        } else {
+            Err("disabled".into())
+        };
+        Ok(Made { root, pso, keep, motion })
     }
 }
 
+/// Something made once on a thread of its own, for callers that must not
+/// wait for it. The conversion pass is first asked for on one of the title's
+/// threads, and the driver can take longer to make its pipeline than the
+/// title's watchdog (30 s) allows.
+struct Behind<T> {
+    asked: AtomicBool,
+    made: OnceLock<Result<T, String>>,
+}
+
+impl<T: Send + Sync + 'static> Behind<T> {
+    const fn new() -> Behind<T> {
+        Behind { asked: AtomicBool::new(false), made: OnceLock::new() }
+    }
+
+    /// What `make` made, or why it failed (a panic is a failure too); `None`
+    /// until it is done. The first call starts it, and no call waits for it.
+    fn get(&'static self, make: impl FnOnce() -> Result<T, String> + Send + 'static) -> Option<&'static Result<T, String>> {
+        if let Some(made) = self.made.get() {
+            return Some(made);
+        }
+        if !self.asked.swap(true, Ordering::Relaxed)
+            && let Err(e) = crate::pipeline::worker_builder()
+                .name("larp-rr-convert".into())
+                .spawn(move || {
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make));
+                    _ = self.made.set(made.unwrap_or_else(|_| Err("panicked while being made".to_owned())));
+                })
+        {
+            _ = self.made.set(Err(format!("no thread to make it on: {e}")));
+        }
+        None
+    }
+}
+
+/// The pass for `kinds`. An error until it is made, so DLSS SR upscales
+/// meanwhile ([`super::gather`]).
 fn made(device: &ID3D12Device, kinds: Kinds) -> Result<&'static Made, String> {
-    static MADE: OnceLock<Result<(Kinds, Made), String>> = OnceLock::new();
-    let entry = MADE.get_or_init(|| {
-        let res = Made::new(device, kinds).map(|m| (kinds, m));
+    static MADE: Behind<(Kinds, Made)> = Behind::new();
+    let device = device.clone();
+    let entry = MADE.get(move || {
+        let res = Made::new(&device, kinds).map(|m| (kinds, m));
         match &res {
             Ok(_) => tracing::info!(?kinds, "Ray Reconstruction: G-buffer conversion pass ready"),
             Err(why) => tracing::warn!("Ray Reconstruction: conversion pass failed: {why}"),
@@ -213,9 +436,18 @@ fn made(device: &ID3D12Device, kinds: Kinds) -> Result<&'static Made, String> {
         res
     });
     match entry {
-        Ok((k, m)) if *k == kinds => Ok(m),
-        Ok((k, _)) => Err(format!("compiled for {k:?}, asked for {kinds:?}")),
-        Err(why) => Err(why.clone()),
+        None => Err("G-buffer conversion pass still being made".to_owned()),
+        Some(Ok((k, m))) if *k == kinds => Ok(m),
+        Some(Ok((k, _))) => Err(format!("compiled for {k:?}, asked for {kinds:?}")),
+        Some(Err(why)) => Err(why.clone()),
+    }
+}
+
+/// As [`made`], for the G-buffer the run is set to.
+pub(super) fn made_for_map(device: &ID3D12Device) -> Result<&'static Made, String> {
+    match super::map() {
+        Some(Ok(map)) if map.converts() => made(device, Kinds::of(map)),
+        _ => Err("the G-buffer is not converted".to_owned()),
     }
 }
 
@@ -224,14 +456,26 @@ pub(super) struct Input<'a> {
     pub view_format: u32,
 }
 
+/// The turns of kept water the shader tells apart: the two bits of alpha the roughness leaves.
+pub(super) const TURNS: u32 = 4;
+
+/// The kept water ([`super::water`]) and the scene it stands in, as the pass reads them.
+pub(super) struct Water {
+    pub surface: ID3D12Resource,
+    pub depth: ID3D12Resource,
+    /// The turn they were kept in, below [`TURNS`].
+    pub turn: u32,
+    pub scene_depth: (ID3D12Resource, DXGI_FORMAT),
+}
+
 pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
     // SAFETY: live D3D12 resource.
     let own = unsafe { input.texture.GetDesc() }.Format;
     if super::typeless(own.0 as u32) { DXGI_FORMAT(input.view_format as i32) } else { own }
 }
 
-/// The views of one conversion: the six inputs' and the five outputs'.
-const VIEWS: u32 = 11;
+/// A ring slot holds the entire descriptor table.
+const VIEWS: u32 = SRVS + UAVS;
 /// The slots of views the ring starts with: a slot is taken each
 /// conversion and free again once the list that named it has run, so a
 /// slot per frame the card may still be on, with room to spare.
@@ -349,12 +593,14 @@ enum Guide {
     Normals,
     Hit,
     Reactive,
+    /// The picture cleaned (raw reflections), in the format its own has.
+    Color,
 }
 
 impl Guide {
     fn format(self) -> DXGI_FORMAT {
         match self {
-            Guide::Albedo | Guide::Specular | Guide::Normals => FORMAT,
+            Guide::Albedo | Guide::Specular | Guide::Normals | Guide::Color => FORMAT,
             Guide::Hit => HIT_FORMAT,
             Guide::Reactive => REACTIVE_FORMAT,
         }
@@ -380,6 +626,7 @@ pub(super) struct Outputs<T = ID3D12Resource> {
     pub normals: T,
     pub hit: Option<T>,
     pub reactive: Option<T>,
+    pub color: Option<T>,
 }
 
 /// This frame's targets from `held`, made with `make` where the size
@@ -411,7 +658,14 @@ fn fill<T: Clone, E>(
         normals,
         hit: t.hit.clone().filter(|_| want[0]),
         reactive: t.reactive.clone().filter(|_| want[1]),
+        color: None,
     })
+}
+
+/// The hit distance guide for a frame without the title's own: Beer RR writes it whole.
+pub(super) fn hit_target(size: [u32; 2]) -> Option<ID3D12Resource> {
+    let host = crate::host::host()?;
+    targets(&host.device, size, [true, false]).ok()?.hit
 }
 
 struct HeldTargets(Option<Targets<ID3D12Resource>>);
@@ -419,15 +673,50 @@ struct HeldTargets(Option<Targets<ID3D12Resource>>);
 unsafe impl Send for HeldTargets {}
 static TARGETS: Mutex<HeldTargets> = Mutex::new(HeldTargets(None));
 
+type HeldColor = Option<(ID3D12Resource, [u32; 2], DXGI_FORMAT)>;
+static COLOR: Mutex<HeldColor> = Mutex::new(None);
+
+/// The cleaned picture's texture for a frame of `size` in the format of `color`; none for a format
+/// it cannot be written in or while it cannot be made (Ray Reconstruction then reads the title's).
+fn color_target(device: &ID3D12Device, size: [u32; 2], color: &ID3D12Resource) -> Option<ID3D12Resource> {
+    // SAFETY: live D3D12 resource.
+    let format = match unsafe { color.GetDesc() }.Format {
+        DXGI_FORMAT_R11G11B10_FLOAT => DXGI_FORMAT_R11G11B10_FLOAT,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT => FORMAT,
+        _ => return None,
+    };
+    let mut held = COLOR.lock().unwrap_or_else(|e| e.into_inner());
+    if held.as_ref().is_none_or(|(_, made, of)| (*made, *of) != (size, format)) {
+        *held = None;
+        let made = crate::rrraw::made_once("picture", size, format, || {
+            create_texture(device, size, format).map_err(|error| {
+                tracing::warn!(%error, ?size, "Beer RR: the cleaned picture's texture could not be made");
+                "creating the cleaned picture's texture failed"
+            })
+        });
+        if let Ok(texture) = made {
+            tracing::info!(?size, format = format.0, "Beer RR: the cleaned picture's texture made");
+            *held = Some((texture, size, format));
+        }
+    }
+    held.as_ref().map(|(texture, ..)| texture.clone())
+}
+
+pub(super) fn release_color() {
+    let color = COLOR.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(color);
+}
+
 pub(super) fn release_targets() {
     let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).0.take();
     drop(targets);
+    release_color();
     // Lists that still name the ring's heap keep it.
     let ring = RING.lock().unwrap_or_else(|e| e.into_inner()).0.take();
     drop(ring);
 }
 
-const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
+pub(super) const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
     Type: D3D12_HEAP_TYPE_DEFAULT,
     CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
     MemoryPoolPreference: D3D12_MEMORY_POOL_UNKNOWN,
@@ -435,8 +724,8 @@ const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
     VisibleNodeMask: 0,
 };
 
-/// A guide texture, counted in the memory account until it is destroyed.
-fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
+/// A texture of the guides' or for them, counted in the memory account until it is destroyed.
+pub(super) fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: committed texture created in `D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE` (`LAYOUT_SHADER_RESOURCE`).
     unsafe {
@@ -476,56 +765,131 @@ fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 2]) -> Result<Out
     .map_err(|e| format!("failed creating {}x{} RR guide textures: {e}", size[0], size[1]))
 }
 
-/// Writes the conversion's views into slot `slot` of `heap`, a null view
-/// for an output not made this frame (the shader's writes to it go
-/// nowhere); the slot's start for the root table.
-fn make_views(
-    device: &ID3D12Device,
-    heap: &ID3D12DescriptorHeap,
-    slot: usize,
-    inputs: &[Input<'_>; 4],
-    hit: Option<&ID3D12Resource>,
-    color: Option<&ID3D12Resource>,
-    outputs: &[Option<&ID3D12Resource>; 5],
-) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-    let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: format,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
-    };
-    // SAFETY: views of live resources into a slot no list on the card names ([`Ring`]).
-    unsafe {
-        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+/// A slot of views to fill, in the order of the root table.
+pub(super) struct Table {
+    device: ID3D12Device,
+    heap: ID3D12DescriptorHeap,
+    start: usize,
+    step: usize,
+    gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
+}
+
+impl Table {
+    pub(super) fn new(list: &HostList, device: &ID3D12Device) -> windows::core::Result<Table> {
+        let (heap, slot) = views_slot(list, device)?;
+        // SAFETY: plain reads of a live heap's places.
+        let (step, cpu, gpu) = unsafe {
+            (
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+                heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                heap.GetGPUDescriptorHandleForHeapStart().ptr,
+            )
+        };
         let offset = slot_offset(slot, step);
-        let start = heap.GetCPUDescriptorHandleForHeapStart().ptr + offset;
-        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i * step };
-        for (i, input) in inputs.iter().enumerate() {
-            device.CreateShaderResourceView(input.texture, Some(&srv(view_format(input))), at(i));
-        }
-        let hit_format = hit.map_or(DXGI_FORMAT_R32_FLOAT, |h| h.GetDesc().Format);
-        device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
-        let color_format = color.map_or(FORMAT, |c| c.GetDesc().Format);
-        device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
-        for (i, (output, guide)) in outputs.iter().zip(GUIDES).enumerate() {
-            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: guide.format(),
-                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
-            };
-            device.CreateUnorderedAccessView(*output, None, Some(&desc), at(6 + i));
-        }
-        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + offset as u64 }
+        Ok(Table { device: device.clone(), heap, start: cpu + offset, step, gpu: D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu + offset as u64 } })
+    }
+
+    fn at(&self, view: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        debug_assert!(view < VIEWS);
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + view as usize * self.step }
+    }
+
+    /// `t<register>`, a null view for no texture.
+    pub(super) fn srv(&self, register: u32, texture: Option<&ID3D12Resource>, format: DXGI_FORMAT) {
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        };
+        // SAFETY: a view of a live resource into a slot no list on the card names ([`Ring`]).
+        unsafe { self.device.CreateShaderResourceView(texture, Some(&desc), self.at(register)) };
+    }
+
+    /// `u<register>`, a null view for no texture (the shader's writes to it go nowhere).
+    pub(super) fn uav(&self, register: u32, texture: Option<&ID3D12Resource>, format: DXGI_FORMAT) {
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+        };
+        // SAFETY: as in `srv`.
+        unsafe { self.device.CreateUnorderedAccessView(texture, None, Some(&desc), self.at(SRVS + register)) };
     }
 }
 
-/// The outputs in the order of the shader's `u0..u4`.
-const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive];
+#[derive(Clone, Copy, Default)]
+pub(super) struct Hits<'a> {
+    pub scene: Option<&'a ID3D12Resource>,
+    pub water: Option<&'a ID3D12Resource>,
+    pub real: bool,
+}
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; 16] {
+/// Fills the conversion's views, a null one for each input and output this frame has not.
+fn make_views(
+    table: &Table,
+    inputs: &[Input<'_>; 4],
+    hits: Hits<'_>,
+    color: Option<&ID3D12Resource>,
+    masks: &crate::dlss::RrMasks,
+    water: Option<&Water>,
+    outputs: &[Option<&ID3D12Resource>; GUIDES.len()],
+) {
+    // SAFETY: live resources.
+    let own = |t: Option<&ID3D12Resource>, or| t.map_or(or, |t| unsafe { t.GetDesc() }.Format);
+    for (i, input) in (0..).zip(inputs) {
+        table.srv(i, Some(input.texture), view_format(input));
+    }
+    table.srv(4, hits.scene, own(hits.scene, DXGI_FORMAT_R32_FLOAT));
+    table.srv(11, hits.water, own(hits.water, HIT_FORMAT));
+    table.srv(5, color, own(color, FORMAT));
+    for (i, mask) in (6..).zip(masks) {
+        let (resource, format) = mask.as_ref().map_or((None, REACTIVE_FORMAT), |(r, f)| (Some(r), *f));
+        table.srv(i, resource, format);
+    }
+    table.srv(8, water.map(|w| &w.surface), super::water::SURFACE);
+    table.srv(9, water.map(|w| &w.depth), super::water::DEPTH);
+    let scene = water.map(|w| &w.scene_depth);
+    table.srv(10, scene.map(|(depth, _)| depth), scene.map_or(super::water::DEPTH, |(_, view)| *view));
+    for (i, (output, guide)) in (0..).zip(outputs.iter().zip(GUIDES)) {
+        table.uav(i, *output, own(*output, guide.format()));
+    }
+    table.uav(6, None, super::water::DEPTH);
+    table.uav(7, None, super::water::SURFACE);
+}
+
+/// The outputs in the order of the shader's `u0..u5`.
+const GUIDES: [Guide; 6] =
+    [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive, Guide::Color];
+
+/// What a conversion has besides the G-buffer.
+#[derive(Clone, Copy, Debug, Default)]
+struct Has {
+    hit: bool,
+    real: bool,
+    reactive: bool,
+    masks: [bool; 2],
+    /// The turn the water was kept in.
+    water: Option<u32>,
+    /// The cleaned picture's texture.
+    color: bool,
+}
+
+impl Has {
+    fn flags(self) -> u32 {
+        let Has { hit, real, reactive, masks, water, color } = self;
+        // 6 and 7 are the turn.
+        let low = [hit, reactive, reactive && masks[0], reactive && masks[1], water.is_some(), real]
+            .into_iter()
+            .rev()
+            .fold(water.unwrap_or(0) % TURNS, |flags, bit| flags << 1 | u32::from(bit));
+        low | u32::from(color) << 8
+    }
+}
+
+fn constants(render: [u32; 2], view: Option<super::View>, has: Has) -> [u32; CONSTANTS as usize] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let flags = u32::from(hit) | (u32::from(reactive) << 1);
-    let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];
+    let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, has.flags()];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
             words[4 + row * 4..7 + row * 4].copy_from_slice(&[axis[0], axis[1], axis[2]].map(f32::to_bits));
@@ -535,9 +899,59 @@ fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: b
     words
 }
 
-/// The barriers around the dispatch, for the outputs made this frame only.
-fn barriers_for(outputs: &[Option<&ID3D12Resource>; 5]) -> (SmallVec<[Texture; 5]>, SmallVec<[Texture; 5]>) {
-    outputs.iter().flatten().map(|t| srv_to_uav_around(t)).map(|[to_uav, to_srv]| (to_uav, to_srv)).unzip()
+/// Records `pso` over `size` pixels with `table`, the textures of ours it `writes` made writable
+/// for it and readable again after.
+pub(super) fn run(
+    list: &HostList,
+    (root, pso): (&ID3D12RootSignature, &ID3D12PipelineState),
+    table: &Table,
+    words: &[u32],
+    writes: &[&ID3D12Resource],
+) {
+    for texture in writes {
+        list.keep(*texture);
+    }
+    list.keep(&table.heap);
+    let (to_uav, to_srv): (SmallVec<[Texture; 8]>, SmallVec<[Texture; 8]>) =
+        writes.iter().map(|t| srv_to_uav_around(t)).map(|[to_uav, to_srv]| (to_uav, to_srv)).unzip();
+    list.note_gpu_work();
+    // The title's transitions to what this pass reads go first.
+    list.flush_pending_barriers();
+    record_textures(&list.list, &to_uav);
+    // SAFETY: open command list, the ring's shader-visible heap & compiled root signature/PSO.
+    unsafe {
+        list.list.SetDescriptorHeaps(&[Some(table.heap.clone())]);
+        list.list.SetComputeRootSignature(root);
+        list.list.SetPipelineState(pso);
+        list.list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+        list.list.SetComputeRootDescriptorTable(1, table.gpu);
+        list.list.Dispatch(words[0].div_ceil(GROUP), words[1].div_ceil(GROUP), 1);
+    }
+    record_textures(&list.list, &to_srv);
+}
+
+/// Copies the title's water surface and depth to ours ([`super::water`]), both of `size`, marked
+/// as of `turn`.
+pub(super) fn record_keep(
+    list: &HostList,
+    device: &ID3D12Device,
+    made: &Made,
+    size: [u32; 2],
+    turn: u32,
+    from: [(&ID3D12Resource, DXGI_FORMAT); 2],
+    [surface, depth]: [&ID3D12Resource; 2],
+) -> Result<(), String> {
+    let pso = made.keep.as_ref().map_err(String::clone)?;
+    let table = Table::new(list, device).map_err(|e| format!("no views for it: {e}"))?;
+    for (register, (texture, view)) in (8..).zip(from) {
+        list.keep(texture);
+        table.srv(register, Some(texture), view);
+    }
+    table.uav(6, Some(depth), super::water::DEPTH);
+    table.uav(7, Some(surface), super::water::SURFACE);
+    let words = constants(size, None, Has { water: Some(turn), ..Has::default() });
+    run(list, (&made.root, pso), &table, &words, &[depth, surface]);
+    Ok(())
 }
 
 pub(super) fn record(
@@ -545,38 +959,47 @@ pub(super) fn record(
     render: [u32; 2],
     kinds: Kinds,
     inputs: &[Input<'_>; 4],
-    hit: Option<&ID3D12Resource>,
+    hits: Hits<'_>,
     color: Option<&ID3D12Resource>,
     view: Option<super::View>,
+    water: Option<&Water>,
+    raw: bool,
 ) -> Result<Outputs, String> {
     let Some(host) = crate::host::host() else {
         return Err("host device unavailable".to_owned());
     };
     let made = made(&host.device, kinds)?;
-    let outputs = targets(&host.device, render, [hit.is_some(), color.is_some()])?;
-    let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
-    let (heap, slot) =
-        views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let table = make_views(&host.device, &heap, slot, inputs, hit, color, &present);
-    let words = constants(render, view, hit.is_some(), color.is_some());
-    for tex in present.iter().flatten() {
-        list.keep(*tex);
+    let hit = hits.scene.is_some() || hits.water.is_some();
+    let mut outputs = targets(&host.device, render, [hit, color.is_some()])?;
+    outputs.color = color.filter(|_| raw).and_then(|color| color_target(&host.device, render, color));
+    let present = [
+        Some(&outputs.albedo),
+        Some(&outputs.specular),
+        Some(&outputs.normals),
+        outputs.hit.as_ref(),
+        outputs.reactive.as_ref(),
+        outputs.color.as_ref(),
+    ];
+    let table = Table::new(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
+    let masks = crate::dlss::take_rr_masks();
+    make_views(&table, inputs, hits, color, &masks, water, &present);
+    for (texture, _) in masks.iter().flatten() {
+        list.keep(texture);
     }
-    list.keep(&heap);
-
-    let (to_uav, to_srv) = barriers_for(&present);
-    list.note_gpu_work();
-    record_textures(&list.list, &to_uav);
-    // SAFETY: open command list, the ring's shader-visible heap & compiled root signature/PSO.
-    unsafe {
-        list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
-        list.list.SetComputeRootSignature(&made.root);
-        list.list.SetPipelineState(&made.pso);
-        list.list.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
-        list.list.SetComputeRootDescriptorTable(1, table);
-        list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
+    for texture in water.iter().flat_map(|w| [&w.surface, &w.depth]) {
+        list.keep(texture);
     }
-    record_textures(&list.list, &to_srv);
+    let has = Has {
+        hit,
+        real: hits.real,
+        reactive: color.is_some(),
+        masks: masks.each_ref().map(Option::is_some),
+        water: water.map(|w| w.turn),
+        color: outputs.color.is_some(),
+    };
+    let writes: SmallVec<[&ID3D12Resource; 6]> = present.into_iter().flatten().collect();
+    run(list, (&made.root, &made.pso), &table, &constants(render, view, has), &writes);
+    drop(writes);
     Ok(outputs)
 }
 
@@ -585,12 +1008,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_slow_conversion_pass_is_made_behind_and_never_waited_for() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        static SLOT: Behind<u32> = Behind::new();
+        let (release, held) = mpsc::channel::<()>();
+        let (done, finished) = mpsc::channel();
+        // A driver that answers only once the caller has gone on: a caller
+        // that waited for it would time out here.
+        let first = SLOT.get(move || {
+            done.send(held.recv_timeout(Duration::from_secs(5)).is_ok()).unwrap();
+            Ok(7)
+        });
+        assert!(first.is_none(), "nothing is made yet");
+        // Asked again meanwhile: not made twice, not waited for.
+        assert!(SLOT.get(|| panic!("made twice")).is_none());
+        release.send(()).unwrap();
+        assert!(finished.recv().unwrap(), "the first caller waited for the pass");
+        assert_eq!(SLOT.made.wait(), &Ok(7));
+        assert_eq!(SLOT.get(|| panic!("made twice")), Some(&Ok(7)));
+
+        // A failure is kept, not tried again every frame.
+        static FAILED: Behind<u32> = Behind::new();
+        assert!(FAILED.get(|| Err("refused".to_owned())).is_none());
+        assert_eq!(FAILED.made.wait(), &Err("refused".to_owned()));
+        assert_eq!(FAILED.get(|| panic!("made twice")), Some(&Err("refused".to_owned())));
+
+        // A panic is told like a failure, not left "still being made".
+        static PANICKED: Behind<u32> = Behind::new();
+        assert!(PANICKED.get(|| panic!("on purpose")).is_none());
+        assert_eq!(PANICKED.made.wait(), &Err("panicked while being made".to_owned()));
+    }
+
+    #[test]
     fn convert_hlsl_compiles_for_default_kinds() {
         let map = Map::parse(super::super::BUILT_IN).unwrap();
         let source = format!("{}{SOURCE}", Kinds::of(&map).defines());
-        let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-            .expect("RR convert HLSL must compile under FXC cs_5_1");
-        assert!(!code.is_empty());
+        for entry in [windows::core::s!("main"), windows::core::s!("keep_water")] {
+            let code = crate::host::compile(&source, entry, windows::core::s!("cs_5_1"))
+                .expect("RR convert HLSL must compile under FXC cs_5_1");
+            assert!(!code.is_empty());
+        }
+    }
+
+    #[test]
+    fn root_signature_is_made_in_code_and_matches_the_shader() {
+        // Wine's vkd3d-shader compiler drops an embedded root signature, so
+        // the shader must not depend on one.
+        assert!(!SOURCE.contains("RootSignature"));
+        for t in 0..SRVS {
+            assert_eq!(SOURCE.matches(&format!("register(t{t})")).count(), 1, "t{t}");
+        }
+        assert!(!SOURCE.contains(&format!("register(t{SRVS})")));
+        for u in 0..UAVS {
+            assert_eq!(SOURCE.matches(&format!("register(u{u})")).count(), 1, "u{u}");
+        }
+        assert!(!SOURCE.contains(&format!("register(u{UAVS})")));
+        assert_eq!(GUIDES.len() + 2, UAVS as usize, "the guides, and the kept water's depth and surface");
+
+        // The table as `Table` fills a slot: the SRVs, then the UAVs.
+        let ranges = ranges();
+        let laid = |r: &D3D12_DESCRIPTOR_RANGE| (r.RangeType, r.NumDescriptors, r.OffsetInDescriptorsFromTableStart);
+        assert_eq!(laid(&ranges[0]), (D3D12_DESCRIPTOR_RANGE_TYPE_SRV, SRVS, 0));
+        assert_eq!(laid(&ranges[1]), (D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UAVS, SRVS));
+        assert!(ranges.iter().all(|r| r.BaseShaderRegister == 0 && r.RegisterSpace == 0));
+
+        let params = params(&ranges);
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            ..Default::default()
+        };
+        let mut blob = None;
+        // SAFETY: `desc` points at the live `params` and `ranges`.
+        unsafe { D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None) }
+            .expect("the RR convert root signature serializes");
+        assert!(blob.is_some());
     }
 
     /// The body of the first block in [`SOURCE`] opened by `header`, braces matched.
@@ -612,10 +1105,304 @@ mod tests {
     fn optional_guides_are_written_only_when_their_input_is_there() {
         // A frame without the input binds a null view for the optional target:
         // the shader writes it only under its flag.
-        for (flag, write) in [("if ((flags & 1u) != 0u) {", "hit_out[id.xy] ="), ("if ((flags & 2u) != 0u) {", "reactive_out[id.xy] =")] {
+        for (flag, write) in [("if ((flags & 1u) != 0u) {", "hit_out[id.xy] ="), ("if ((flags & 2u) != 0u) {", "reactive_out[id.xy] ="), ("reactive_out[id.xy] = bias;\n        if ((flags & 256u) != 0u) {", "color_out[id.xy] =")] {
             assert_eq!(SOURCE.matches(write).count(), 1, "`{write}` once in the shader");
             assert!(block_after(flag).contains(write), "`{write}` sits under `{flag}`");
         }
+    }
+
+    #[test]
+    fn mask_combine_uses_independent_inputs_only_with_a_reactive_output() {
+        for (masks, flags) in [([false, false], 2), ([true, false], 6), ([false, true], 10), ([true, true], 14)] {
+            let flags_of = |has| constants([1280, 720], None, has)[15];
+            assert_eq!(flags_of(Has { reactive: true, masks, ..Has::default() }), flags);
+            assert_eq!(flags_of(Has { hit: true, masks, ..Has::default() }), 1);
+            assert_eq!(flags_of(Has { hit: true, reactive: true, masks, water: Some(2), ..Has::default() }), flags + 17 + (2 << 6));
+        }
+        assert_eq!(Has { water: Some(0), ..Has::default() }.flags(), 16);
+        assert_eq!(Has { color: true, water: Some(3), ..Has::default() }.flags(), 256 + 192 + 16);
+    }
+
+    /// Waits for the pass, which is made on a thread of its own.
+    fn ready(device: &ID3D12Device, kinds: Kinds) -> &'static Made {
+        loop {
+            match made(device, kinds) {
+                Ok(made) => return made,
+                Err(why) => assert!(why.contains("still being made"), "{why}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// A finite half float.
+    fn half(bits: u16) -> f32 {
+        let (exponent, fraction) = (i32::from(bits >> 10 & 31), f32::from(bits & 1023));
+        let size = if exponent == 0 { fraction * 2f32.powi(-24) } else { (1.0 + fraction / 1024.0) * 2f32.powi(exponent - 15) };
+        if bits >> 15 == 0 { size } else { -size }
+    }
+
+    const ROW: usize = 8;
+
+    /// Fills the 8x1 (or 1x1) `texture` at rest with `pixels`.
+    fn upload(list: &HostList, device: &ID3D12Device, texture: &ID3D12Resource, pixels: &[u8]) {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let mut desc = crate::poolheap::buffer_desc(256);
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        let mut buffer: Option<ID3D12Resource> = None;
+        let rest = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+        // SAFETY: a mapped buffer of 256 bytes, one row of at most eight pixels, and live resources.
+        unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer).unwrap();
+            let buffer = buffer.unwrap();
+            let mut at = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut at)).unwrap();
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), at.cast(), pixels.len());
+            buffer.Unmap(0, None);
+            let mut placed = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            device.GetCopyableFootprints(&texture.GetDesc(), 0, 1, 0, Some(&mut placed), None, None, None);
+            list.keep(&buffer);
+            list.list.ResourceBarrier(&[crate::host::transition(texture, rest, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: placed },
+            };
+            list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            list.list.ResourceBarrier(&[crate::host::transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, rest)]);
+        }
+    }
+
+    /// The first component of each pixel of the first row of `texture` at rest, once the list ran.
+    fn copied(list: &HostList, device: &ID3D12Device, texture: &ID3D12Resource) -> ID3D12Resource {
+        let rest = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+        // SAFETY: an open list and a live texture.
+        unsafe { list.list.ResourceBarrier(&[crate::host::transition(texture, rest, D3D12_RESOURCE_STATE_COPY_SOURCE)]) };
+        let (buffer, _) = crate::capture::read_back(device, &list.list, texture).unwrap();
+        // SAFETY: as above.
+        unsafe { list.list.ResourceBarrier(&[crate::host::transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, rest)]) };
+        buffer
+    }
+
+    fn first_of(buffer: &ID3D12Resource, pixel: usize) -> [f32; ROW] {
+        let mut at = std::ptr::null_mut();
+        // SAFETY: a read-back buffer that holds a row of eight pixels of `pixel` bytes.
+        unsafe {
+            buffer.Map(0, None, Some(&mut at)).unwrap();
+            std::array::from_fn(|x| half(at.cast::<u8>().add(x * pixel).cast::<u16>().read()))
+        }
+    }
+
+    fn submit_and_wait(device: &ID3D12Device, list: &HostList) {
+        list.close();
+        // SAFETY: a queue of the test's own runs the closed list; the fence is waited for.
+        unsafe {
+            use windows::core::Interface;
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            queue.ExecuteCommandLists(&[Some(list.list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            // No event: the call returns when the fence is there.
+            fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+            device.GetDeviceRemovedReason().unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires D3D12; reads the reflection motion shader back without NGX"]
+    fn motion_pixels_use_signed_scale_and_reject_bad_history() {
+        use super::super::{Check, Guides, View, motion};
+        let host = crate::host::host().unwrap();
+        let device = &host.device;
+        let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
+        ready(device, kinds);
+        let size = [ROW as u32, 1];
+        let list = host.new_list().unwrap();
+        let fill = |format, pixels: Vec<u8>| {
+            let t = create_texture(device, size, format).unwrap();
+            upload(&list, device, &t, &pixels);
+            t
+        };
+        let depth = fill(DXGI_FORMAT_R32_FLOAT, 0.5f32.to_le_bytes().repeat(ROW));
+        // Static geometry moves +2 pixels at scale -2. The last two
+        // samples disagree by one and three pixels respectively.
+        let mut vectors = [0, 0xbc, 0, 0].repeat(ROW);
+        vectors[6 * 4 + 1] = 0xb8;
+        vectors[7 * 4 + 1] = 0x38;
+        let surface = fill(DXGI_FORMAT_R16G16_FLOAT, vectors);
+        let mut nr = [0, 0, 0, 0, 0, 0x3c, 0, 0].repeat(ROW);
+        nr[7] = 0x3c; // First pixel is fully rough.
+        let normals = fill(FORMAT, nr);
+        let mut rays = [0, 0x42].repeat(ROW); // 3 m
+        rays[2..4].copy_from_slice(&0x7bffu16.to_le_bytes()); // Second pixel is sky.
+        let hit = fill(HIT_FORMAT, rays);
+        let mut guides = Guides {
+            check: Check { hit: Some(1), ..Check::default() },
+            albedo: normals.clone(), specular: normals.clone(), normals,
+            water: None, roughness: None, hit: Some(hit), reactive: None, color: None, specular_mv: None,
+            packed: true, converted: true, view: None, _held: Vec::new(),
+        };
+        let axes = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { 1. } else { 0. }));
+        let mut history = motion::History::default();
+        let mut frames = Vec::new();
+        let mask = fill(DXGI_FORMAT_R32_FLOAT, [0., 0., 0., 0.05, 0.2, 0., 0., 1.0f32].into_iter().flat_map(f32::to_le_bytes).collect());
+        for dispatch in 1..=4 {
+            if dispatch == 4 {
+                // Water at the last pixel overrides both a large surface
+                // discrepancy and an opaque value in the glass mask.
+                let mut texels = vec![0; 4 * ROW];
+                texels[28..].copy_from_slice(&[90, 91, 92, 20]);
+                guides.water = Some(Water {
+                    surface: fill(super::super::water::SURFACE, texels),
+                    depth: fill(DXGI_FORMAT_R32_FLOAT, 1f32.to_le_bytes().repeat(ROW)),
+                    turn: 0, scene_depth: (depth.clone(), DXGI_FORMAT_R32_FLOAT),
+                });
+                guides.check.water_hit = Some(4);
+            }
+            guides.view = Some(View {
+                view_to_world: axes, world_to_view: axes, position: [dispatch as f32, 0., 0.], scale: [1., 1.],
+            });
+            let mut proj = axes;
+            proj[2][2] = 0.;
+            proj[3][2] = 1.;
+            let inputs = motion::Inputs {
+                dispatch, reset: dispatch == 3, render: size, scale: [-2., 1.],
+                projection: Some(proj), depth: &depth, vectors: &surface,
+                glass: (dispatch == 4).then_some((&mask, DXGI_FORMAT_R32_FLOAT)),
+            };
+            let out = history.record(&list, &guides, inputs).unwrap();
+            frames.push(copied(&list, device, &out));
+        }
+        submit_and_wait(device, &list);
+        for i in [0, 2] {
+            assert_eq!(first_of(&frames[i], 4), [-1., -1., -1., -1., -1., -1., -0.5, 0.5]);
+        }
+        let mv = first_of(&frames[1], 4);
+        assert_eq!(mv[0], -1.);
+        let masked = first_of(&frames[3], 4);
+        assert_eq!(masked[3], mv[3]);
+        assert_eq!(masked[4], -1.);
+        let water_z = 1. + 3. / (1. + 0.875f32.powi(2)).sqrt();
+        assert!((masked[7] + 2. / water_z).abs() < 0.001);
+        // Sky counts even at the centre. The rough first pixel is excluded.
+        // At x=1 a three-column kernel would count 1/2 finite instead of 2/3.
+        for (x, &value) in mv.iter().enumerate().skip(1) {
+            let ndc = (x as f32 + 0.5) / 4. - 1.;
+            let z = 2. + 3. / (1. + ndc * ndc).sqrt();
+            let finite = match x {
+                1 => 2. / 3.,
+                2 => 3. / 4.,
+                3 => 4. / 5.,
+                _ => 1.,
+            };
+            let mirror = -finite * 2. / z;
+            let expected = match x {
+                6 => 0.5 * (mirror - 0.5),
+                7 => 0.5,
+                _ => mirror,
+            };
+            assert!((value - expected).abs() < 0.001, "pixel {x}: {value}");
+        }
+        list.release();
+    }
+
+    #[test]
+    #[ignore = "requires D3D12; the pass itself on a row of eight pixels, no title"]
+    fn kept_water_replaces_the_guides_where_it_is_in_front_and_only_in_its_turn() {
+        let host = crate::host::host().unwrap();
+        let device = &host.device;
+        let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
+        let made = ready(device, kinds);
+        let size = [ROW as u32, 1];
+        let list = host.new_list().unwrap();
+        let texture = |size, format, pixels: Vec<u8>| {
+            let t = create_texture(device, size, format).unwrap();
+            upload(&list, device, &t, &pixels);
+            t
+        };
+        let floats = |v: [f32; ROW]| v.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<u8>>();
+        // Half floats: 1.0 is 0x3c00, 7.0 is 0x4700.
+        let ones = || [0x00, 0x3c].repeat(4 * ROW);
+        let g_buffer: Vec<_> = (0..4).map(|_| texture(size, FORMAT, ones())).collect();
+        let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &g_buffer[i], view_format: 0 });
+        // In front, behind, level, just behind, no surface, no roughness, and two that are no depth.
+        let depths = [0.5, 0.1, 0.2, 0.1997, 0.5, 0.5, f32::NAN, f32::INFINITY];
+        let is_water = [true, false, true, false, false, false, false, false];
+        let texel = |x: usize| if x == 4 { [0, 0, 0, 20] } else { [90, 91, 92, if x == 5 { 0xc0 } else { 20 }] };
+        let title_surface = texture(size, super::super::water::SURFACE, (0..ROW).flat_map(texel).collect());
+        let title_depth = texture(size, super::super::water::DEPTH, floats(depths));
+        let scene_depth = texture(size, super::super::water::DEPTH, floats([0.2; ROW]));
+        // Negative miss, untraced hole, finite ray, NaN, empty region and a last ray.
+        let scene_hit = texture(size, DXGI_FORMAT_R32_FLOAT, floats([-1., 0., 7., f32::NAN, 0., 0., f32::INFINITY, 3.]));
+        let expected_hit = [65504., 65504., 7., 7., 0., 0., 3., 3.];
+        let surface = create_texture(device, size, super::super::water::SURFACE).unwrap();
+        let depth = create_texture(device, size, super::super::water::DEPTH).unwrap();
+
+        let mut seen = Vec::new();
+        for (turn, scene) in (0..TURNS).zip([false, true, false, true]) {
+            let from = [(&title_surface, super::super::water::SURFACE), (&title_depth, super::super::water::DEPTH)];
+            record_keep(&list, device, made, size, turn, from, [&surface, &depth]).unwrap();
+            let water = |turn| Water {
+                surface: surface.clone(),
+                depth: depth.clone(),
+                turn,
+                scene_depth: (scene_depth.clone(), DXGI_FORMAT_R32_FLOAT),
+            };
+            // The second time for the water of another frame than was kept last.
+            for wet in [true, false] {
+                let water = water(if wet { turn } else { (turn + 1) % TURNS });
+                let hits = Hits { scene: scene.then_some(&scene_hit), real: true, water: None };
+                let made = record(&list, size, kinds, &inputs, hits, None, None, Some(&water), false).unwrap();
+                assert_eq!(made.hit.is_some(), scene);
+                let hit = made.hit.as_ref().map(|hit| copied(&list, device, hit));
+                seen.push((scene, wet, copied(&list, device, &made.albedo), hit));
+            }
+        }
+        submit_and_wait(device, &list);
+        for (scene, wet, albedo, hit) in seen {
+            let case = format!("scene hit {scene}, wet {wet}");
+            let water: [bool; ROW] = first_of(&albedo, 8).map(|red| red == 0.0);
+            assert_eq!(water, if wet { is_water } else { [false; ROW] }, "{case}");
+            if let Some(hit) = hit {
+                let expected: [f32; ROW] = std::array::from_fn(|i| if water[i] { 0. } else { expected_hit[i] });
+                assert_eq!(first_of(&hit, 2), expected, "{case}");
+            }
+        }
+        list.release();
+        release_targets();
+    }
+
+    #[test]
+    fn water_replaces_the_guides_only_where_it_is_in_front() {
+        let water = block_after("void water(uint2 pixel) {");
+        let (before, after) = water.split_once("return;").unwrap();
+        assert!(before.contains("bits >> 6 == (flags >> 6 & 3u)"), "only the water kept for this frame");
+        assert!(!before.contains("_out["), "no guide is written before the test");
+        assert_eq!(after.matches("_out[pixel] =").count(), 4);
+        let main = block_after("void main(uint3 id : SV_DispatchThreadID) {");
+        let (_, enabled) = main.split_once("if ((flags & 16u) != 0u) {").unwrap();
+        assert!(enabled.trim_start().starts_with("water(id.xy);"));
+    }
+
+    #[test]
+    fn specular_decode_matches_material_masks() {
+        assert!(SOURCE.contains("float3 x2 = specular * specular;"));
+        assert!(SOURCE.contains("specular = x2 * (2.0 - x2);"));
+    }
+
+    #[test]
+    fn mask_combine_uses_luminance_only_without_a_title_mask() {
+        let title = block_after("if ((flags & 4u) != 0u) {");
+        assert_eq!(title.trim(), "bias = saturate(reactive_in[id.xy]);");
+        let fallback = block_after("bias = spark(int2(id.xy));\n        } else {");
+        assert!(fallback.contains("color_in[id.xy]"));
+        assert!(fallback.contains("bias = saturate((luma - 4.0) / 12.0) * 0.85;"));
+        let glass = block_after("if ((flags & 8u) != 0u) {");
+        assert_eq!(glass.trim(), "bias = max(bias, saturate(transparency_in[id.xy]));");
     }
 
     #[test]
@@ -651,18 +1438,18 @@ mod tests {
     }
 
     #[test]
-    fn ring_holds_eleven_views_a_slot() {
-        assert_eq!(VIEWS, 11);
-        assert_eq!(ring_descriptors(RING_SLOTS), 11 * RING_SLOTS as u32);
-        assert_eq!(ring_descriptors(2 * RING_SLOTS), 22 * RING_SLOTS as u32);
+    fn ring_holds_all_views_of_each_slot() {
+        assert_eq!(VIEWS, 20);
+        assert_eq!(ring_descriptors(RING_SLOTS), 20 * RING_SLOTS as u32);
+        assert_eq!(ring_descriptors(2 * RING_SLOTS), 40 * RING_SLOTS as u32);
     }
 
     #[test]
     fn a_slot_starts_a_whole_slot_of_views_after_the_one_before() {
         let step = 32;
         assert_eq!(slot_offset(0, step), 0);
-        assert_eq!(slot_offset(1, step), 11 * 32);
-        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 11 * 32);
+        assert_eq!(slot_offset(1, step), 20 * 32);
+        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 20 * 32);
     }
 
     #[test]
@@ -722,6 +1509,16 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires D3D12; real guide textures, no title, no DLSS"]
+    fn a_frame_reset_without_dlss_lets_the_guides_go() {
+        let host = crate::host::host().unwrap();
+        targets(&host.device, [64, 32], [true, true]).unwrap();
+        assert!(TARGETS.lock().unwrap().0.is_some());
+        crate::dlss::resetting();
+        assert!(TARGETS.lock().unwrap().0.is_none());
+    }
+
+    #[test]
     #[ignore = "requires D3D12; real guide textures and the ring's heap, no title"]
     fn conversions_on_one_list_share_the_ring_heap_until_the_list_is_released() {
         let host = crate::host::host().unwrap();
@@ -729,9 +1526,10 @@ mod tests {
         let textures: Vec<_> = (0..4).map(|_| create_texture(&host.device, size, FORMAT).unwrap()).collect();
         let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
         let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
+        ready(&host.device, kinds);
         let list = host.new_list().unwrap();
-        let first = record(&list, size, kinds, &inputs, None, None, None).unwrap();
-        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None).unwrap();
+        let first = record(&list, size, kinds, &inputs, Hits::default(), None, None, None, false).unwrap();
+        let second = record(&list, size, kinds, &inputs, Hits::default(), Some(&textures[0]), None, None, false).unwrap();
         assert!(first.hit.is_none() && first.reactive.is_none());
         assert!(second.reactive.is_some(), "a colour input makes the reactive mask");
         assert_eq!(first.albedo, second.albedo, "the guides are kept, not made again");

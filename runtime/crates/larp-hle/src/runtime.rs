@@ -105,13 +105,31 @@ impl Title {
                 .find(|(p, _)| p == path)
                 .map(|(_, text)| text.as_str())
         };
-        let id = get("Game/TitleId").and_then(|v| u32::from_str_radix(v, 16).ok());
+        // The manifest may spell the id with a `0x` prefix or with spaces
+        // inside it (`0x0000 1234`); both used to fail the parse and the
+        // title silently became id 0.
+        let id = get("Game/TitleId").and_then(|v| {
+            let digits: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+            let digits = digits
+                .strip_prefix("0x")
+                .or_else(|| digits.strip_prefix("0X"))
+                .unwrap_or(&digits);
+            // from_str_radix would also take a leading sign; a title id has none.
+            let plain = digits.bytes().all(|b| b.is_ascii_hexdigit());
+            plain.then(|| u32::from_str_radix(digits, 16).ok()).flatten()
+        });
         let storage_mb = get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse().ok());
         Title {
             id: id.unwrap_or(0),
             store_id: get("Game/StoreId").unwrap_or_default().to_owned(),
             storage: PathBuf::new(),
-            storage_bytes: storage_mb.unwrap_or(0) << 20,
+            // Saturating: `SizeMB * 1 MiB` wraps in u64 once SizeMB >= 2^44
+            // (for example 2^44 wraps to 0). Clamp overflowing manifests to
+            // the largest MiB-aligned value below u64::MAX.
+            storage_bytes: storage_mb
+                .unwrap_or(0_u64)
+                .checked_mul(1_u64 << 20)
+                .unwrap_or(u64::MAX & !((1_u64 << 20) - 1)),
         }
     }
 
@@ -125,6 +143,34 @@ impl Title {
     /// the saves.
     pub fn settings_file(&self) -> PathBuf {
         self.storage.with_file_name("settings.ini")
+    }
+}
+
+#[cfg(test)]
+mod title_id_tests {
+    use super::*;
+
+    /// A `TitleId` spelled with a `0x` prefix (or with spaces inside it) is
+    /// still the id it names, not 0.
+    #[test]
+    fn a_prefixed_or_spaced_title_id_is_the_id_it_names() {
+        let prefixed = Title::from_manifest("<Game><TitleId>0x00001234</TitleId></Game>");
+        assert_eq!(prefixed.id, 0x1234);
+        assert_eq!(format!("{:08X}", prefixed.id), "00001234");
+
+        let spaced = Title::from_manifest("<Game><TitleId>0x0000 1234</TitleId></Game>");
+        assert_eq!(spaced.id, 0x1234);
+
+        let upper = Title::from_manifest("<Game><TitleId>0X00001234</TitleId></Game>");
+        assert_eq!(upper.id, 0x1234);
+
+        // A well-formed manifest is unchanged.
+        let plain = Title::from_manifest("<Game><TitleId>00001234</TitleId></Game>");
+        assert_eq!(plain.id, 0x1234);
+
+        // A body that is not hex at all still leaves the id 0.
+        let junk = Title::from_manifest("<Game><TitleId>not hex</TitleId></Game>");
+        assert_eq!(junk.id, 0);
     }
 }
 
@@ -192,34 +238,60 @@ pub fn title() -> Title {
 }
 
 /// Titles pace themselves with short waits (about 4 ms per 5.3 ms mixer
-/// block, plus 1–2 ms render-thread polling sleeps). Keep sub-millisecond
-/// Windows timer resolution (`NtSetTimerResolution(5000)` = 0.5 ms with
-/// `timeBeginPeriod(1)` fallback) so `Sleep(1)` does not oversleep 2–4 ms.
+/// block). Keep millisecond timers even when the window is occluded.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 
     disable_ecoqos();
-    // SAFETY: process-wide timer resolution requests.
+    // SAFETY: process-wide timer resolution request.
     unsafe {
         timeBeginPeriod(1);
-        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-        if !ntdll.is_null() {
-            type NtSetTimerResolutionFn = unsafe extern "system" fn(u32, u8, *mut u32) -> i32;
-            let p = GetProcAddress(ntdll, c"NtSetTimerResolution".as_ptr().cast());
-            if let Some(f) = p {
-                let set_res: NtSetTimerResolutionFn = std::mem::transmute(f);
-                let mut current = 0u32;
-                let status = set_res(5000, 1, &mut current);
-                if status >= 0 {
-                    tracing::info!(
-                        requested_100ns = 5000,
-                        current_100ns = current,
-                        "Hybrid37 sub-ms timer resolution enabled (NtSetTimerResolution 0.5 ms)"
-                    );
-                }
-            }
-        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_manifest_storage_mb_sane_values_unchanged() {
+        let manifest = "<Game><PersistentLocalStorage><SizeMB>2048</SizeMB></PersistentLocalStorage></Game>";
+        let title = Title::from_manifest(manifest);
+        assert_eq!(title.storage_bytes, 2048 * (1_u64 << 20));
+
+        let empty = "<Game></Game>";
+        assert_eq!(Title::from_manifest(empty).storage_bytes, 0);
+    }
+
+    #[test]
+    fn from_manifest_storage_mb_overflow_saturates() {
+        const MAX_ALIGNED: u64 = 18_446_744_073_708_503_040; // 0xfffffffffff00000
+
+        // Highest non-overflowing value: (1 << 44) - 1.
+        let at_limit =
+            "<Game><PersistentLocalStorage><SizeMB>17592186044415</SizeMB></PersistentLocalStorage></Game>";
+        assert_eq!(Title::from_manifest(at_limit).storage_bytes, MAX_ALIGNED);
+
+        // First overflowing value: 1 << 44 (wrapping `<< 20` produced 0).
+        let first_overflow =
+            "<Game><PersistentLocalStorage><SizeMB>17592186044416</SizeMB></PersistentLocalStorage></Game>";
+        assert_eq!(
+            Title::from_manifest(first_overflow).storage_bytes,
+            MAX_ALIGNED
+        );
+
+        // Value above the boundary: (1 << 44) + 1 (wrapping `<< 20` produced 1 MiB).
+        let above_overflow =
+            "<Game><PersistentLocalStorage><SizeMB>17592186044417</SizeMB></PersistentLocalStorage></Game>";
+        assert_eq!(
+            Title::from_manifest(above_overflow).storage_bytes,
+            MAX_ALIGNED
+        );
+
+        // u64::MAX also saturates to the largest MiB-aligned value.
+        let max_u64 =
+            "<Game><PersistentLocalStorage><SizeMB>18446744073709551615</SizeMB></PersistentLocalStorage></Game>";
+        assert_eq!(Title::from_manifest(max_u64).storage_bytes, MAX_ALIGNED);
     }
 }
 
@@ -290,4 +362,22 @@ fn ecoqos_opt_out_preserves_timers_and_handles_older_windows() {
     assert_eq!(masks(Some("1"), false), [SPEED | TIMER, SPEED, TIMER]);
     assert_eq!(masks(Some(" 0 "), true), [TIMER]);
     assert_eq!(masks(Some("0"), false), [TIMER]);
+}
+
+#[cfg(test)]
+mod title_id_hex_tests {
+    use super::Title;
+
+    fn id(text: &str) -> u32 {
+        Title::from_manifest(&format!("<Game><TitleId>{text}</TitleId></Game>")).id
+    }
+
+    #[test]
+    fn title_id_is_plain_hex() {
+        assert_eq!(id("4D5307E6"), 0x4D5307E6);
+        assert_eq!(id("1f"), 0x1F);
+        // from_str_radix accepts a leading sign; a title id has none.
+        assert_eq!(id("+1F"), 0);
+        assert_eq!(id("+"), 0);
+    }
 }

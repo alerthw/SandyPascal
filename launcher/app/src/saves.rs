@@ -2,6 +2,10 @@
 #[allow(dead_code)]
 #[path = "../../../runtime/crates/larp-hle/src/modules/xgamesave/layout.rs"]
 mod layout;
+
+fn held_retry<T>(_op: &str, mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    f()
+}
 use serde_json::{Value, json};
 use std::{
     fs,

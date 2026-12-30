@@ -195,7 +195,17 @@ const APP_CACHE: &str = "pipeline_library_app_cache";
 /// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
 /// device is made, from this process's environment.
 pub(crate) fn prepare_host() {
-    if DIR.get().is_none() || !crate::host::on_wine() {
+    if !crate::host::on_wine() {
+        return;
+    }
+    if let Some(config) = crate::host::vkd3d_reports_faults() {
+        tracing::warn!(
+            config,
+            "vkd3d-proton: with fault or breadcrumbs in VKD3D_CONFIG it gives up on a wait for the card \
+             after 5 s and reports the device lost; keep it for a capture run, not for play"
+        );
+    }
+    if DIR.get().is_none() {
         return;
     }
     let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
@@ -216,10 +226,13 @@ pub(crate) fn prepare_host() {
 /// Host pipelines made, and created from their blobs, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
+/// The subset of successful loads that read a validated blob from disk.
+pub(super) static DISK_LOADED: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline creations running now: thread, what (load, make), the
 /// pipeline, and since when (`crate::host::now_us`).
-static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new());
+type DriverCall = (u32, &'static str, String, u64);
+static CALLS: Mutex<Vec<DriverCall>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
@@ -232,7 +245,7 @@ pub(crate) fn label(text: String) {
 }
 
 /// The pipeline this thread is making ([`label`]).
-fn label_now() -> String {
+pub(super) fn label_now() -> String {
     LABEL.with(|l| l.borrow().clone())
 }
 
@@ -266,10 +279,29 @@ impl Drop for Call {
 /// For the report when the host device is removed: the pipeline creations
 /// running at that moment.
 pub(crate) fn removal_note() -> String {
+    stall_snapshot(&CALLS)
+}
+
+/// The progress thread must not wait on a worker or format under its lock.
+pub(super) fn stall_note() -> String {
+    stall_snapshot(&CALLS)
+}
+
+fn stall_snapshot(registry: &Mutex<Vec<DriverCall>>) -> String {
+    let Ok(calls) = registry.try_lock() else {
+        return "pipeline calls unavailable".into();
+    };
+    let visible = calls.len().min(4);
+    let omitted = calls.len() - visible;
+    let snapshot = calls[..visible].to_vec();
+    drop(calls);
+    describe_calls(&snapshot, omitted)
+}
+
+fn describe_calls(calls: &[DriverCall], omitted: usize) -> String {
     use std::fmt::Write;
     let now = crate::host::now_us();
     let mut text = String::from("pipelines: ");
-    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
     if calls.is_empty() {
         text.push_str("no creation running");
     }
@@ -280,6 +312,9 @@ pub(crate) fn removal_note() -> String {
             if i == 0 { "" } else { ", " },
             now.saturating_sub(*since) as f64 / 1000.0
         );
+    }
+    if omitted > 0 {
+        let _ = write!(text, ", {omitted} more");
     }
     text
 }
@@ -503,17 +538,17 @@ pub(crate) fn on_disk(name: &str) -> bool {
     std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
 }
 
-enum Blob {
-    Queued(Arc<[u8]>),
-    /// The complete validated file, including its header.
-    Disk(Vec<u8>),
+#[derive(Clone, Copy)]
+enum BlobSource {
+    Queued,
+    Disk,
 }
 
-impl Blob {
-    fn payload(&self) -> &[u8] {
-        match self {
-            Self::Queued(bytes) => bytes,
-            Self::Disk(bytes) => &bytes[HEADER..],
+impl BlobSource {
+    fn accepted(self, loaded: &AtomicU64, disk_loaded: &AtomicU64) {
+        loaded.fetch_add(1, Relaxed);
+        if matches!(self, Self::Disk) {
+            disk_loaded.fetch_add(1, Relaxed);
         }
     }
 }
@@ -521,27 +556,17 @@ impl Blob {
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Blob),
+    Blob(Arc<[u8]>, BlobSource),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
     Damaged,
 }
 
-impl Found {
-    fn from_disk(bytes: Vec<u8>) -> Self {
-        if validated_payload(&bytes).is_some() {
-            Self::Blob(Blob::Disk(bytes))
-        } else {
-            Self::Damaged
-        }
-    }
-}
-
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(Blob::Queued(blob.clone()));
+        return Found::Blob(blob.clone(), BlobSource::Queued);
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -550,10 +575,30 @@ fn read(name: &str) -> Found {
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => Found::from_disk(bytes),
+        Ok(bytes) => validated_payload(&bytes)
+            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload), BlobSource::Disk)),
     };
     COUNTS.read.add(began.elapsed());
     found
+}
+
+/// The offline preparation hint needs a valid payload, not just a filename.
+/// Never use this as a substitute for driver validation when loading a PSO.
+pub(super) fn valid_payload(name: &str) -> bool {
+    // Check the file in place without building a second, resident PSO.
+    use std::io::Read;
+    let Some(dir) = entries() else { return false };
+    let Ok(mut file) = std::fs::File::open(path_of(dir, name)) else { return false };
+    let mut header = [0u8; HEADER];
+    if file.read_exact(&mut header).is_err() || &header[..8] != TAG {
+        return false;
+    }
+    let len = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    if len == 0 || file.metadata().ok().and_then(|m| m.len().checked_sub(HEADER as u64)) != Some(len) {
+        return false;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(file).is_ok() && hash.count() == len && header[16..] == hash.finalize().as_bytes()[..16]
 }
 
 /// A time measured many times: how many, the total and the longest, in
@@ -617,25 +662,62 @@ struct Counts {
     blob_bytes: [AtomicU64; 3],
 }
 
-static COUNTS: Counts = Counts {
-    absent: AtomicU64::new(0),
-    damaged: AtomicU64::new(0),
-    written: AtomicU64::new(0),
-    written_bytes: AtomicU64::new(0),
-    write_failed: AtomicU64::new(0),
-    blob_failed: AtomicU64::new(0),
-    queue: AtomicU64::new(0),
-    queue_peak: AtomicU64::new(0),
-    queue_bytes_peak: AtomicU64::new(0),
-    no_room: AtomicU64::new(0),
-    room_wait: Timed::new(),
-    write: Timed::new(),
-    get_blob: Timed::new(),
-    read: Timed::new(),
-    with_blob: [const { Timed::new() }; 3],
-    without: [const { Timed::new() }; 3],
-    blob_bytes: [const { AtomicU64::new(0) }; 3],
-};
+impl Counts {
+    const fn new() -> Self {
+        Self {
+            absent: AtomicU64::new(0),
+            damaged: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+            written_bytes: AtomicU64::new(0),
+            write_failed: AtomicU64::new(0),
+            blob_failed: AtomicU64::new(0),
+            queue: AtomicU64::new(0),
+            queue_peak: AtomicU64::new(0),
+            queue_bytes_peak: AtomicU64::new(0),
+            no_room: AtomicU64::new(0),
+            room_wait: Timed::new(),
+            write: Timed::new(),
+            get_blob: Timed::new(),
+            read: Timed::new(),
+            with_blob: [const { Timed::new() }; 3],
+            without: [const { Timed::new() }; 3],
+            blob_bytes: [const { AtomicU64::new(0) }; 3],
+        }
+    }
+
+    fn cache_summary(
+        &self,
+        shader: (u64, u64, u64),
+        loaded_with_blob: u64,
+        made_without: u64,
+        refused: &Mutex<BTreeMap<i32, u64>>,
+    ) -> CacheSummary {
+        let refused: u64 = refused.lock().unwrap_or_else(|e| e.into_inner()).values().sum();
+        CacheSummary {
+            shader_hits: shader.0,
+            shader_misses: shader.1,
+            shader_store_failures: shader.2,
+            loaded_with_blob,
+            made_without,
+            no_entry: self.absent.load(Relaxed),
+            damaged: self.damaged.load(Relaxed),
+            refused,
+            written: self.written.load(Relaxed),
+            pending_writes: self.queue.load(Relaxed),
+            write_failed: self.write_failed.load(Relaxed),
+            no_blob_from_host: self.blob_failed.load(Relaxed),
+            not_kept_no_room: self.no_room.load(Relaxed),
+        }
+    }
+}
+
+static COUNTS: Counts = Counts::new();
+
+/// Whether a creation's result says the device is lost: removed, hung,
+/// reset or failed inside its driver (`DXGI_ERROR_*`).
+fn device_lost(code: windows::core::HRESULT) -> bool {
+    matches!(code.0 as u32, 0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020)
+}
 
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
@@ -647,15 +729,35 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 
+/// Both a cached load and a fresh compilation can enter the driver compiler.
+/// Keep the guard inside the attempt so a refused load still takes the usual
+/// fresh path and only a successful creation can replace its blob.
+pub(super) struct Attempt<'a> {
+    name: &'a str,
+    pub(super) cached: Option<&'a [u8]>,
+}
+
+impl Attempt<'_> {
+    /// The descriptor and everything it references must outlive this call.
+    pub(super) unsafe fn create(
+        &self,
+        desc: larp_shader::emit::host::PipelineDesc<'_>,
+    ) -> windows::core::Result<ID3D12PipelineState> {
+        let mode = if self.cached.is_some() { "load" } else { "make" };
+        // SAFETY: the caller supplies a live descriptor for this attempt.
+        unsafe { super::host::compiler_guard::create(desc, self.name, mode) }
+    }
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
-/// if there is one, else (or if the host refuses it) by `create(None)`,
+/// if there is one, else (or if the host refuses it) by a fresh attempt,
 /// its blob then queued for the writer. Returned once made; queuing waits
 /// only on a pipeline worker while the writers' queue is full ([`queue`]),
 /// at most [`ROOM_PATIENCE`], and never on a title thread.
-pub(crate) fn pipeline(
+pub(super) fn pipeline(
     name: &str,
     kind: &str,
-    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+    create: impl Fn(Attempt<'_>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     if pass_over_if_on_disk(kind, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
@@ -663,18 +765,17 @@ pub(crate) fn pipeline(
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {
-        Found::Blob(source) => {
-            let blob = source.payload();
+        Found::Blob(blob, source) => {
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Some(blob))
+                create(Attempt { name, cached: Some(&blob) })
             };
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
-                    LOADED.fetch_add(1, Relaxed);
+                    source.accepted(&LOADED, &DISK_LOADED);
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -684,6 +785,10 @@ pub(crate) fn pipeline(
                     });
                     return Ok(pso);
                 }
+                // The device is gone: the blob is not at fault, and making
+                // the pipeline without it would fail too (or crash in the
+                // driver's compiler). The entry stays.
+                Err(e) if device_lost(e.code()) => return Err(e),
                 Err(e) => {
                     invalidate_indexed(name);
                     let first = {
@@ -720,10 +825,11 @@ pub(crate) fn pipeline(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        create(Attempt { name, cached: None })?
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
+    crate::drivercache::uncached_pipeline_created();
     crate::host::trail(|| {
         format!(
             "pipeline blobs: made {} in {:.1} ms ({found})",
@@ -1097,10 +1203,8 @@ fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) 
     }
 }
 
-/// Called once a second by the host's sweep: at most
-/// every 20 s, when the title created pipelines the list lacks or
-/// entries were written since the last time, the writer appends to the
-/// list and says the counts.
+/// The host's sweep checks once per second. Start a save at most every
+/// 20 s here, including a rebuilt manifest that only reused existing blobs.
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
@@ -1109,11 +1213,104 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if WRITTEN.load(Relaxed) == written && !metadata_pending() {
         return;
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
+    request_save();
+}
+
+fn metadata_pending() -> bool {
+    super::created::waiting() || super::manifest::waiting()
+}
+
+/// Cumulative shader-translation and pipeline-blob cache counts since start
+/// (`pending_writes` is the live writer queue depth). Non-destructive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CacheSummary {
+    pub(super) shader_hits: u64,
+    pub(super) shader_misses: u64,
+    pub(super) shader_store_failures: u64,
+    pub(super) loaded_with_blob: u64,
+    pub(super) made_without: u64,
+    pub(super) no_entry: u64,
+    pub(super) damaged: u64,
+    pub(super) refused: u64,
+    pub(super) written: u64,
+    pub(super) pending_writes: u64,
+    pub(super) write_failed: u64,
+    pub(super) no_blob_from_host: u64,
+    pub(super) not_kept_no_room: u64,
+}
+
+pub(super) fn write_failures() -> u64 {
+    COUNTS.write_failed.load(Relaxed)
+}
+
+pub(super) fn cache_summary() -> CacheSummary {
+    let (shader_hits, shader_misses) = crate::shader_cache::counts();
+    COUNTS.cache_summary(
+        (shader_hits, shader_misses, crate::shader_cache::store_failures()),
+        LOADED.load(Relaxed),
+        MADE.load(Relaxed),
+        &REFUSED,
+    )
+}
+
+/// The first drain may occur either before or after the render-phase fence.
+/// Report cumulative totals at both, without draining counters or flushing the writer.
+pub(super) fn report_cache_reuse(checkpoint: &'static str) {
+    let summary = cache_summary();
+    if let Some(session) = super::evidence::session() {
+        session.checkpoint(checkpoint);
+    }
+    // Normal launcher logs use info. Distinguish a manifest refresh
+    // from driver refusals or a cache that cannot be persisted.
+    tracing::info!(
+        checkpoint,
+        shader_hits = summary.shader_hits,
+        shader_misses = summary.shader_misses,
+        shader_store_failures = summary.shader_store_failures,
+        loaded_with_blob = summary.loaded_with_blob,
+        made_without = summary.made_without,
+        no_entry = summary.no_entry,
+        damaged = summary.damaged,
+        refused = summary.refused,
+        written = summary.written,
+        pending_writes = summary.pending_writes,
+        write_failed = summary.write_failed,
+        no_blob_from_host = summary.no_blob_from_host,
+        not_kept_no_room = summary.not_kept_no_room,
+        "pipelines: {checkpoint} cache reuse"
+    );
+}
+
+/// Checkpoint a short startup even if the next sweep or normal exit
+/// never happens. The progress thread never waits for disk I/O.
+pub(super) fn startup_drained() {
+    // Even an unchanged, fully warm manifest needs a post-drain checkpoint.
+    let checkpoint = super::manifest::mode() != super::manifest::Mode::Off
+        && crate::cache_gc::startup_drained();
+    if checkpoint || metadata_pending() {
+        request_save();
+    }
+    report_cache_reuse("startup");
+}
+
+pub(super) fn gc_idle() -> bool {
+    super::make::waiting() == 0 && super::make::making_now() == 0
+        && !super::make::bulk_building() && COUNTS.queue.load(Acquire) == 0
+        && write_failures() == 0 && !super::manifest::waiting()
+}
+
+pub(super) fn gc_removed(key: &[u8; 16]) {
+    if let Some(index) = DISK_INDEX.get() {
+        index.remove(key);
+    }
+}
+
+fn request_save() {
     // The flag has the next writer to take a job save first
     // ([`run_writer`]); the job wakes one if all are idle.
     CREATED_WANTED.store(true, Release);
@@ -1123,24 +1320,18 @@ pub(crate) fn save_soon() {
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
-    wait_for_writes(Duration::from_secs(2));
+    flush(Duration::from_secs(2));
     say("the end");
 }
 
-pub(super) fn wait_for_writes(timeout: Duration) -> bool {
+/// Waits up to `limit` for the writers' queue to be empty.
+fn flush(limit: Duration) {
     let (lock, done) = &FLUSH;
     let held = lock.lock().unwrap_or_else(|e| e.into_inner());
     drop(
-        done.wait_timeout_while(held, timeout, |_| {
-            COUNTS.queue.load(Acquire) > 0
-        })
-        .unwrap_or_else(|e| e.into_inner()),
+        done.wait_timeout_while(held, limit, |_| COUNTS.queue.load(Acquire) > 0)
+            .unwrap_or_else(|e| e.into_inner()),
     );
-    COUNTS.queue.load(Acquire) == 0
-}
-
-pub(super) fn written() -> u64 {
-    COUNTS.written.load(Relaxed)
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the
@@ -1202,6 +1393,109 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_lost_device_keeps_a_refused_blob() {
+        for code in [0x887A_0005u32, 0x887A_0006, 0x887A_0007, 0x887A_0020] {
+            assert!(device_lost(windows::core::HRESULT(code as i32)));
+        }
+        // A blob of another driver, a damaged one, or memory short: made
+        // again without it, as before.
+        for code in [0x8007_0057u32, 0x8000_4005, 0x8007_000E, 0x8000_4004, 0] {
+            assert!(!device_lost(windows::core::HRESULT(code as i32)));
+        }
+    }
+
+    #[test]
+    fn queued_loads_are_not_disk_loads() {
+        let loaded = AtomicU64::new(0);
+        let disk = AtomicU64::new(0);
+        BlobSource::Queued.accepted(&loaded, &disk);
+        assert_eq!((loaded.load(Relaxed), disk.load(Relaxed)), (1, 0));
+        BlobSource::Disk.accepted(&loaded, &disk);
+        assert_eq!((loaded.load(Relaxed), disk.load(Relaxed)), (2, 1));
+    }
+
+    #[test]
+    fn rejected_queued_blob_retries_without_counting_a_load() {
+        let name = "test-refused-queued-blob";
+        let code = windows::core::HRESULT(0x8004_7a01u32 as i32);
+        let before = (LOADED.load(Relaxed), DISK_LOADED.load(Relaxed));
+        let attempts = RefCell::new(Vec::new());
+        QUEUED.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.into(), Arc::from([7u8]));
+        let source = read(name);
+        let result = pipeline(name, "compute", |attempt| {
+            attempts.borrow_mut().push(attempt.cached.map(|bytes| bytes.to_vec()));
+            Err(windows::core::Error::from(code))
+        });
+        QUEUED.lock().unwrap().as_mut().unwrap().remove(name);
+        let refused = REFUSED.lock().unwrap().remove(&code.0);
+        assert!(matches!(source, Found::Blob(_, BlobSource::Queued)));
+        assert!(result.is_err());
+        assert_eq!(refused, Some(1));
+        assert_eq!(attempts.into_inner(), [Some(vec![7]), None]);
+        assert_eq!((LOADED.load(Relaxed), DISK_LOADED.load(Relaxed)), before);
+    }
+
+    #[test]
+    fn cache_summary_reads_cumulative_counters_without_resetting() {
+        let counts = Counts::new();
+        counts.absent.store(2, Relaxed);
+        counts.damaged.store(1, Relaxed);
+        counts.written.store(3, Relaxed);
+        counts.queue.store(1, Relaxed);
+        counts.write_failed.store(1, Relaxed);
+        counts.blob_failed.store(2, Relaxed);
+        counts.no_room.store(1, Relaxed);
+        let refused = Mutex::new(BTreeMap::from([(0x8007_0057_u32 as i32, 1), (0x887A_0021_u32 as i32, 2)]));
+
+        let first = counts.cache_summary((1200, 3, 1), 3806, 4, &refused);
+        let again = counts.cache_summary((1200, 3, 1), 3806, 4, &refused);
+        assert_eq!(first, again);
+        assert_eq!(
+            first,
+            CacheSummary {
+                shader_hits: 1200,
+                shader_misses: 3,
+                shader_store_failures: 1,
+                loaded_with_blob: 3806,
+                made_without: 4,
+                no_entry: 2,
+                damaged: 1,
+                refused: 3,
+                written: 3,
+                pending_writes: 1,
+                write_failed: 1,
+                no_blob_from_host: 2,
+                not_kept_no_room: 1,
+            }
+        );
+        assert_eq!(refused.lock().unwrap().len(), 2);
+
+        counts.written.store(4, Relaxed);
+        counts.queue.store(0, Relaxed);
+        *refused.lock().unwrap().entry(0x887A_0020_u32 as i32).or_default() += 1;
+        let after_second_batch = counts.cache_summary((1850, 5, 2), 6035, 6, &refused);
+        assert_eq!(after_second_batch.loaded_with_blob, 6035);
+        assert_eq!(after_second_batch.made_without, 6);
+        assert_eq!(after_second_batch.shader_hits, 1850);
+        assert_eq!(after_second_batch.shader_misses, 5);
+        assert_eq!(after_second_batch.shader_store_failures, 2);
+        assert_eq!(after_second_batch.refused, 4);
+        assert_eq!(after_second_batch.written, 4);
+        assert_eq!(after_second_batch.pending_writes, 0);
+        assert_eq!(refused.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn stalled_driver_snapshot_is_bounded_and_never_waits_for_the_registry() {
+        let calls = Mutex::new((0..6).map(|i| (i, "make", format!("key-{i}"), 0)).collect());
+        let held = calls.lock().unwrap();
+        assert_eq!(stall_snapshot(&calls), "pipeline calls unavailable");
+        drop(held);
+        let note = stall_snapshot(&calls);
+        assert!(note.contains("key-3") && !note.contains("key-4") && note.ends_with("2 more"));
+    }
 
     #[test]
     fn only_graphics_and_mesh_record_warm_manifest_names() {
@@ -1268,7 +1562,11 @@ mod tests {
         }
         let last = &keys[0];
         queue(last, Arc::from(b"replacement".as_slice()), true);
-        end();
+        // The writers run below normal priority outside bulk builds, so a
+        // busy machine can keep them off the CPU for longer than `end`'s 2 s.
+        // Wait as `end` does, with room for that: an empty queue still
+        // needs every shard's writes.
+        flush(Duration::from_secs(60));
 
         assert_eq!(COUNTS.queue.load(Acquire), 0);
         for name in &keys {
@@ -1281,7 +1579,16 @@ mod tests {
             };
             assert_eq!(validated_payload(&bytes), Some(expected));
             assert!(on_disk(name));
+            assert!(valid_payload(name));
+            if name == last {
+                // A stale index entry or a file with the right length is not enough.
+                let mut damaged = bytes;
+                damaged[HEADER] ^= 1;
+                std::fs::write(&path, damaged)?;
+                assert!(!valid_payload(name));
+            }
             std::fs::remove_file(path)?;
+            assert!(!valid_payload(name));
         }
         std::fs::remove_dir(dir.join("00"))?;
         std::fs::remove_dir(dir)?;
@@ -1433,20 +1740,5 @@ mod tests {
         assert!(stopped, "the writer stops once its senders are gone");
         assert_eq!(gate.queued(), 0);
         assert!(peak.load(Relaxed) <= 8 * 1024, "never more queued than the cap");
-    }
-
-    #[test]
-    fn disk_load_borrows_the_validated_payload_in_place() {
-        let payload = b"cached state";
-        let bytes = [header(payload).as_slice(), payload].concat();
-        let start = bytes[HEADER..].as_ptr();
-        let Found::Blob(blob) = Found::from_disk(bytes) else { panic!("valid blob rejected") };
-        assert_eq!(blob.payload(), payload);
-        assert_eq!(blob.payload().as_ptr(), start);
-
-        let mut damaged = [header(payload).as_slice(), payload].concat();
-        damaged[HEADER] ^= 1;
-        assert!(matches!(Found::from_disk(damaged), Found::Damaged));
-        assert!(matches!(Found::from_disk(vec![0; HEADER]), Found::Damaged));
     }
 }

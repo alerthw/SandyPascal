@@ -1,0 +1,1 @@
+# While this file is here, meshemu-conv takes wave reads of per-thread values as uniform (MESHEMU_WAVE_READS=all).

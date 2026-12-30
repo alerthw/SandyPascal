@@ -29,6 +29,25 @@
     (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
     (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
 
+    // Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1).
+    // CS_ShadowRenderTiledCascadesAlphaCB and CS_ShadowRenderTiledCascadesCB, two of the six
+    // #432 routes, moved to paired lanes like the ten above: the sun's tiled shadows. The
+    // stripped form meets at 144 group barriers a pass (128 threads); paired lanes at 1
+    // (64 threads, two console lanes each). Reversed via LARP_PAIRED_SHADOWS=0.
+    (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
+    (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
+    // Compute 64x1x1 shaders that failed exact Wave32 with "a lane mask exchanged where not
+    // every lane runs" and fell back to local_waves_any; verified offline to emit exact Wave32
+    // via LanePairs (no extra group barriers).
+    (0x2e92491c2ae5472b, Rule::LanePairs),
+    (0xda903250b26c2b55, Rule::LanePairs),
+    // Four additional 64-thread (64x1x1 / 8x8x1) compute shaders that fell back to
+    // local_waves_approx; verified offline to emit exact Wave32 via LanePairs.
+    (0x77095215a4b360e5, Rule::LanePairs),
+    (0xc9da71da40af2e28, Rule::LanePairs),
+    (0x89ed0b981f99573c, Rule::LanePairs),
+    (0xc06aa62112ffba4c, Rule::LanePairs),
+
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
     // - 0x7128-0x7364: six reductions over all 64 lanes (`s_or_saveexec_b64 s16, -1`, DPP
@@ -244,4 +263,26 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+
+    // megafist-dragon, VODKA #468, via recompdev/tequila 94e3ef88; paired-lane route
+    // adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1), reversible via LARP_PAIRED_SHADOWS=0.
+    // CS_RTConstantCostShadowsTileClassificationNormalCones (8 x 8 threads, one console wave): the
+    // classifier of the constant-cost RT local shadows (`rt_local_shadows` medium and above), one
+    // thread per 2 x 2 tiles (16 x 16 render pixels). Without a rule it comes out in the per-half-wave
+    // form on 32-lane hosts (its waterfall reads at 0x2510-0x252c fail the allocation-idiom check).
+    (0x2620_6188_6907_2a85, Rule::LanePairs),
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (8 x 8 threads: one 8 x 8-pixel tile per console
+    // wave), same path. 0x1308-0x1330: `s_bcnt1_i32_b64` of VCC choose the whole tile's path ("some
+    // pixel needs a ray", "every pixel is below the cut-off"); a half-wave would choose for its four
+    // rows alone.
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
+
+    // VGLALALA/vodka-rdna #39 (c72843e4).
+    // CS_RayPrePass_Opaque_SSR and CS_RayPrePass_Alpha, the screen-space reflections' ray
+    // pre-passes (car paint, glass). Run stripped on a host of 32-lane waves, their masks came
+    // out in 4x4 stair-steps: small square blocks in reflections. Run as the console runs them,
+    // every skip kept and the two host waves exchanging, the squares were gone (frontier
+    // 96e6ddc, larp PR #4059; via SousaTrashBin/larp 959b4f0).
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
 ]

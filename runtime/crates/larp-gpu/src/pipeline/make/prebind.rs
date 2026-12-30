@@ -1,7 +1,5 @@
-//! Optional CPU-side startup experiment (`LARP_PSO_PREBIND=1`). Records a
-//! lightweight `SetPipelineState` on a private direct command list on worker
-//! threads during startup so the NVIDIA driver finishes lazy PSO setup before
-//! gameplay begins. Nothing here is submitted or shared with gameplay.
+//! Optional CPU-side startup experiment. Record just SetPipelineState on a
+//! private direct list. Nothing here is submitted or shared with gameplay.
 
 use std::sync::atomic::Ordering;
 use std::sync::{LazyLock, Mutex, OnceLock};
@@ -66,7 +64,9 @@ fn exercise(
     };
     // A request may have arrived during setup. Close even an empty list.
     if eligible(pending) {
-        *elapsed = Some(p.first_bind.run(p.pso.as_raw() as usize, &p.name, || {
+        // This is the PSO's first bind, so it takes the same turn as a title
+        // list's (`FirstBind`). The time is the call's own, without the wait.
+        *elapsed = Some(p.first_bind.run(p.pso.as_raw() as usize, || {
             let start = Instant::now();
             // SAFETY: an open direct list and a live PSO of its device.
             unsafe { scratch.list.SetPipelineState(&p.pso) };
@@ -131,7 +131,7 @@ struct Pool {
 
 static POOL: LazyLock<Mutex<Pool>> = LazyLock::new(Mutex::default);
 
-pub(super) fn record(pending: &Pending, p: &HostPipeline) {
+pub(super) fn record(pending: &Pending, p: &mut HostPipeline) {
     if !eligible(pending) {
         return;
     }
@@ -168,18 +168,22 @@ pub(super) fn record(pending: &Pending, p: &HostPipeline) {
     if let Some(error) = error {
         tracing::warn!(error = ?error, key = %pending.key(), "PSO prebind: disabling after failure");
     }
-    if let Some(time) = elapsed
-        && time >= SLOW
-    {
-        tracing::info!(
-            elapsed_us = time.as_micros() as u64,
-            success,
-            kind = if p.compute { "compute" } else { "graphics" },
-            pso = format_args!("{:p}", p.pso.as_raw()),
-            key = %pending.key(),
-            shaders = %p.name,
-            "PSO prebind: slow SetPipelineState"
-        );
+    if let Some(time) = elapsed {
+        if success && let Some(trace) = p.bind_trace.as_deref_mut() {
+            trace.prewarmed = true;
+        }
+        if time >= SLOW {
+            tracing::info!(
+                elapsed_us = time.as_micros() as u64,
+                success,
+                kind = if p.compute { "compute" } else { "graphics" },
+                pso = format_args!("{:p}", p.pso.as_raw()),
+                key = %pending.key(),
+                blob = p.bind_trace.as_deref().map(|trace| trace.blob.as_str()),
+                shaders = %p.name,
+                "PSO prebind: slow SetPipelineState"
+            );
+        }
     }
     if let Some(totals) = summary {
         totals.log();

@@ -69,7 +69,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use larp_game::hooks::Function;
+use larp_hle::mips::updates::Part;
 use larp_hle::mips::{self as layer, Kind, Range};
+
+mod pace;
 
 /// The table of the build and where the image is.
 struct At {
@@ -225,7 +228,9 @@ impl At {
     #[allow(clippy::too_many_arguments)]
     fn read_for(&self, handle: u64, wants: bool, texinfo: usize, entry: u32, extra: u32, offset: u32, size: u32) {
         if wants {
-            self.read(texinfo, entry, extra, layer::read_into(handle, u64::from(offset), u64::from(size)), size);
+            let destination = layer::read_into(handle, u64::from(offset), u64::from(size));
+            larp_hle::modules::dstorage::score::buffer(texinfo, destination as usize, size);
+            self.read(texinfo, entry, extra, destination, size);
         } else {
             layer::not_read(u64::from(size));
         }
@@ -478,9 +483,12 @@ enum Warn {
     /// The colour ramp's texture is no loaded handle's, or has no plain
     /// image (a resource object).
     RampTexture,
+    /// `tex_release` of a texture with description flag 0x40 that still
+    /// names memory: the title's assert at 0x144FB0508.
+    ReleaseFlag40,
 }
 
-static WARNED: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
+static WARNED: [AtomicBool; 12] = [const { AtomicBool::new(false) }; 12];
 
 fn warn(kind: Warn, what: impl FnOnce() -> String) {
     if !WARNED[kind as usize].swap(true, Ordering::Relaxed) {
@@ -571,6 +579,12 @@ fn release_whole(handle: u64, size: u32) -> Option<u32> {
     let counted = SMALL.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
     CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
     layer::release(handle);
+    counted_back(size, counted)
+}
+
+/// What [`release_whole`] gives for a handle given back at `size` bytes that
+/// was counted at `counted`, if it was.
+fn counted_back(size: u32, counted: Option<u32>) -> Option<u32> {
     match counted {
         Some(bytes) if bytes != size => {
             warn(Warn::SmallCount, || format!("a small handle given back at {size:#x} bytes was counted at {bytes:#x}"));
@@ -595,6 +609,71 @@ fn release_in_place(handle: u64) {
     layer::release(handle);
 }
 
+/// The entries of a job whose handles are given back at once
+/// ([`release_ahead`]): few enough that no thread waits long for the layer.
+const AT_ONCE: usize = 32;
+
+/// A handle [`release_ahead`] gave back: the size it was counted at if it
+/// was small.
+#[derive(Clone, Copy)]
+struct Given {
+    counted: Option<u32>,
+}
+
+/// The first step of the drops to no level among the job's entries from `i`
+/// on, [`AT_ONCE`] of them at most: the handles of their slots' textures are
+/// given back together, and the textures name none any more. What was given
+/// back for each entry, for the rest of its drop ([`drop_levels`]).
+///
+/// The rest of a drop is the title's own functions, in the job's order as
+/// before: what they find of the layer is a handle released a few drops
+/// earlier. Until its drop writes the texture's view again, the view's slot
+/// goes on showing the texture, as the slots of any released one do
+/// (`larp_gpu` `texevents::linger`).
+///
+/// # Safety
+/// `entries` holds `capacity` entries of the title's job, and `i` is not
+/// `write_at`; under the title's lock.
+unsafe fn release_ahead(t: &At, entries: usize, capacity: u32, mut i: u32, write_at: u32) -> Vec<Option<Given>> {
+    let mut given = Vec::with_capacity(AT_ONCE);
+    let mut handles = Vec::with_capacity(AT_ONCE);
+    loop {
+        let entry = Entry(entries + 16 * i as usize);
+        let dropped = entry.cur() != 0 && entry.wanted() == 0;
+        let texture = if dropped { t.slot(entry.texinfo()).texture() } else { 0 };
+        if texture != 0 && layer::is_handle(memory(texture)) {
+            handles.push(memory(texture));
+            set_memory(texture, 0);
+            given.push(Some(Given { counted: None }));
+        } else {
+            given.push(None);
+        }
+        i += 1;
+        if i == capacity {
+            i = 0;
+        }
+        if i == write_at || given.len() == AT_ONCE {
+            break;
+        }
+    }
+    {
+        let mut small = SMALL.lock().unwrap_or_else(|e| e.into_inner());
+        for (one, handle) in given.iter_mut().flatten().zip(&handles) {
+            one.counted = small.remove(handle);
+        }
+    }
+    {
+        let mut cpu_read = CPU_READ.lock().unwrap_or_else(|e| e.into_inner());
+        for handle in &handles {
+            cpu_read.remove(handle);
+        }
+    }
+    if !handles.is_empty() {
+        layer::release_all(&handles);
+    }
+    given
+}
+
 /// The in-place handle `handle` holds the levels from entry `first` on.
 fn set_levels(handle: u64, first: u32) {
     if layer::is_handle(handle) {
@@ -608,8 +687,29 @@ fn set_levels(handle: u64, first: u32) {
 /// with `tex_mip_drop_levels_q`, `tex_mip_commit_levels_q` and
 /// `tex_mip_create_texture_fresh_range_q`, which only it calls: the job's
 /// drops, then its loads, then the count and the job moved to the reading
-/// list, stamped with the reader's issued sequence.
+/// list, stamped with the reader's issued sequence. The next pending job may
+/// have to wait for the title's next frame then ([`pace`]).
 extern "system" fn residency_update(job: u64) -> u64 {
+    let _here = larp_gpu::chain::Place::Levels.here();
+    let began = std::time::Instant::now();
+    let seq = update(job, larp_gpu::live::on(larp_gpu::live::Live::MipUpdates));
+    // SAFETY: the title's pump calls this, for a job it still has, under its
+    // lock.
+    unsafe {
+        pace::job_ran(at(), job as usize, began.elapsed());
+        crate::hooks::texture_jobs::ran(job as usize);
+    }
+    seq
+}
+
+/// [`residency_update`], its drops' handles given back `together`
+/// ([`release_ahead`]) or each in its turn. Neither way leaves anything to
+/// the next update.
+fn update(job: u64, together: bool) -> u64 {
+    let began = std::time::Instant::now();
+    let mut timed = layer::updates::Timed::begin();
+    let mut asked = 0;
+    let mut released = 0;
     let t = at();
     let job = job as usize;
     let mut counter: i32 = 0;
@@ -621,16 +721,25 @@ extern "system" fn residency_update(job: u64) -> u64 {
             let ring = get::<usize>(job + 0x60);
             let (capacity, entries) = (get::<u32>(ring + 0x10), get::<usize>(ring));
             let mut i = read_at;
+            let mut ahead = Vec::new().into_iter();
             loop {
+                if together && ahead.len() == 0 {
+                    timed.part(Part::Drops);
+                    ahead = release_ahead(t, entries, capacity, i, write_at).into_iter();
+                    timed.part(Part::Release);
+                }
+                let given = ahead.next().flatten();
+                released += u64::from(given.is_some());
                 let entry = Entry(entries + 16 * i as usize);
                 let levels = entry.levels();
                 // 0x140122D5C: drops (cur > w) to none, or of an in-place set.
                 if (levels & 7) as u8 > (levels >> 61) as u8 {
                     let texinfo = entry.texinfo();
                     if levels < 1 << 61 || u64::from(t.class(texinfo).n()) < levels >> 61 {
-                        drop_levels(t, texinfo, entry, &mut counter);
+                        drop_levels(t, texinfo, entry, given, &mut counter);
                     }
                 }
+                asked += 1;
                 i += 1;
                 if i == capacity {
                     i = 0;
@@ -645,6 +754,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
             // 0x140122DBB
             t.pool_release(out.wrapping_mul(-65536) as i64 as u64);
         }
+        timed.part(Part::Drops);
         let mut i = get::<u32>(job + 0x68);
         let write_at = get::<u32>(job + 0x6C);
         if write_at != i {
@@ -671,6 +781,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
                         t.slot(texinfo).set_requested(entry.wanted());
                     }
                 } else {
+                    larp_hle::modules::dstorage::score::request(texinfo, w - cur);
                     if cur == 0 {
                         let texture = if n >= w {
                             // 0x140123043: the first residency, whole.
@@ -727,6 +838,9 @@ extern "system" fn residency_update(job: u64) -> u64 {
         put::<usize>(tail, job);
         let seq = t.call0(t.m.calls.issued_seq);
         put::<u64>(job + 0x58, seq);
+        layer::residency_updated(began.elapsed(), asked);
+        timed.part(Part::Loads);
+        timed.end(together, released);
         seq
     }
 }
@@ -858,8 +972,9 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
 /// `tex_mip_drop_levels_q(texinfo, entry, &counter)` 0x1443C4D90: a drop
 /// to no level gives the slot texture's handle back and releases or empties
 /// the texture; a drop in place shrinks the handle's level set (the title
-/// unmapped the dropped levels' pages, pager op 5 per slice).
-fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
+/// unmapped the dropped levels' pages, pager op 5 per slice). `given`: the
+/// handle, where it was given back already ([`release_ahead`]).
+fn drop_levels(t: &At, texinfo: usize, entry: Entry, given: Option<Given>, counter: &mut i32) {
     let slot = t.slot(texinfo);
     let (cur, w) = (entry.cur(), entry.wanted());
     if cur == 0 && w == 0 {
@@ -882,13 +997,18 @@ fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
         let size = t.round_size(u32::from(class.pages(class.first(cur))) << 12);
         // 0x1443C4F49: `tex_mip_free_fresh_range_q`.
         let texture = slot.texture();
-        if let Some(bytes) = release_whole(self::memory(texture), size) {
+        let bytes = match given {
+            Some(Given { counted }) => counted_back(size, counted),
+            None => release_whole(self::memory(texture), size),
+        };
+        if let Some(bytes) = bytes {
             *counter = counter.wrapping_sub(bytes as i32);
         }
         set_memory(texture, 0);
         entry.memory() != 0 || slot.dword8() != 0
     } else if w == 0 {
-        // 0x1443C4EC9: in place, to none.
+        // 0x1443C4EC9: in place, to none. (A handle given back already is
+        // in the texture no more.)
         let (dword8, memory) = (slot.dword8(), entry.memory());
         free_texture_va(slot.texture());
         memory != 0 || dword8 != 0
@@ -1041,6 +1161,8 @@ extern "system" fn swap_in(texinfo: u64, entry: u64) -> u64 {
     #[cfg(feature = "diagnostics")]
     let w = entry.wanted();
     swap_levels(at(), texinfo, entry);
+    larp_hle::modules::dstorage::score::swapped(texinfo);
+    crate::hooks::texture_jobs::usable(texinfo);
     #[cfg(feature = "diagnostics")]
     if texinfo != 0 {
         larp_hle::texevents::mips::swapped(texinfo, w as u8);
@@ -1384,6 +1506,7 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
 /// other kind, where the title shifted the description to start at the
 /// level (a range laid out coarsest first, cut at its address).
 extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
+    let _here = larp_gpu::chain::Place::Views.here();
     let t = at();
     let view = view as usize;
     // SAFETY: the title's view and its texture.
@@ -1635,6 +1758,7 @@ fn finish_readback(t: &At, item: usize) {
 /// once it has returned the layer is told whether the memory field names
 /// the handle (a handle nothing names is released there by the layer).
 extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
+    let _here = larp_gpu::chain::Place::Textures.here();
     let t = at();
     let c = &t.m.calls;
     let tex = texture as usize;
@@ -1749,8 +1873,21 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
 /// the layer told that the memory field no longer names a loaded handle
 /// (+0x18 is left as the title leaves it).
 extern "system" fn release(texture: u64) -> u64 {
+    let _here = larp_gpu::chain::Place::Textures.here();
     let t = at();
-    let c = &t.m.calls;
+    // SAFETY: the title passes a live texture and consumes the parts synchronously.
+    unsafe {
+        release_with(texture, |parts| {
+            t.call1(t.m.calls.release_parts, parts.at() as u64);
+        });
+    }
+    0
+}
+
+/// # Safety
+/// The texture and any depth attributes must be live and writable for
+/// the duration of the title's release. The callback must consume the parts.
+unsafe fn release_with(texture: u64, release_parts: impl FnOnce(&Block<32>)) {
     let tex = texture as usize;
     // SAFETY: the title's texture, its attribute list and functions; the
     // parts block lives through the call.
@@ -1758,7 +1895,16 @@ extern "system" fn release(texture: u64) -> u64 {
         let memory = get::<u64>(tex + 0x18);
         // 0x144FB0465
         if get::<u8>(tex + 0x44) & 0x40 != 0 && memory != 0 {
-            unreached(0x1_44FB_0508, "tex_release of a texture with description flag 0x40 and memory");
+            // 0x144FB0508: an assert, `int3` then `jmp 0x144FB0479`: the
+            // title goes on with the release below and leaves the memory
+            // to its owner. The title's own textures do not reach it; a
+            // script picture given back (a mod's `picture_release`) does.
+            warn(Warn::ReleaseFlag40, || {
+                format!(
+                    "tex_release of a texture with description flag 0x40 and memory {memory:#x} (the title's assert \
+                     at 0x144fb0508); released as the title goes on after it, the memory left to its owner"
+                )
+            });
         }
         // 0x144FB0479: the parts {+0 the object, +8 the owned memory's
         // address, +0x10 dword +0x14, +0x14 mem & 3, +0x15 mem & 0x40}.
@@ -1798,14 +1944,15 @@ extern "system" fn release(texture: u64) -> u64 {
             if private && get::<u8>(tex + 0x45) & 4 != 0 {
                 // 0x144FB04F0, 0x144FB0500: VirtualFree(address, 0,
                 // MEM_RELEASE) through the title's import.
-                let at = t.call2(c.cpu_address_of, memory, get::<u64>(tex + 0x20));
+                let t = at();
+                let at = t.call2(t.m.calls.cpu_address_of, memory, get::<u64>(tex + 0x20));
                 let free: extern "system" fn(u64, u64, u32) -> i32 =
                     std::mem::transmute(get::<usize>(t.g(t.m.globals.virtual_free)));
                 free(at, 0, 0x8000);
             }
         }
         // 0x144FB04BC
-        t.call1(c.release_parts, parts.at() as u64);
+        release_parts(&parts);
         put::<u64>(tex + 0x20, 0);
         if layer::is_loaded(memory) {
             layer::field_names(memory, false);
@@ -1813,7 +1960,6 @@ extern "system" fn release(texture: u64) -> u64 {
             ROWS_MISSING.lock().unwrap_or_else(|e| e.into_inner()).remove(&memory);
         }
     }
-    0
 }
 
 /// The texture's loaded handle: its address ([`texture_address`]) when
@@ -2702,6 +2848,222 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// The residency update's drops, on a title of a few arrays and functions
+/// that write down their calls.
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::atomic::AtomicUsize;
+
+    /// A title function's name and two of its arguments.
+    type Call = (&'static str, u64, u64);
+
+    thread_local! {
+        static CALLS: RefCell<Vec<Call>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn called(call: Call) -> u64 {
+        CALLS.with_borrow_mut(|calls| calls.push(call));
+        0
+    }
+    extern "system" fn pool_release(bytes: u64) -> u64 {
+        called(("pool", bytes, 0))
+    }
+    extern "system" fn round_size(bytes: u64) -> u64 {
+        if bytes < 0x1_0000 { bytes } else { bytes.next_multiple_of(0x1_0000) }
+    }
+    extern "system" fn take_storage(texture: u64, from: u64) -> u64 {
+        called(("storage", texture, from))
+    }
+    extern "system" fn release_ref(texture: u64) -> u64 {
+        called(("release", texture, 0))
+    }
+    extern "system" fn set_min_mip(texture: u64, mode: u64, first: u64) -> u64 {
+        assert_eq!(mode, 2);
+        called(("view", texture, first))
+    }
+    extern "system" fn issued_seq() -> u64 {
+        77
+    }
+
+    // The title's globals: where its slots are, and its lists of jobs.
+    static SLOTS: AtomicUsize = AtomicUsize::new(0);
+    static PENDING: AtomicUsize = AtomicUsize::new(0);
+    static READING: AtomicUsize = AtomicUsize::new(0);
+    static TAIL: AtomicUsize = AtomicUsize::new(0);
+
+    /// A job's entry: the levels held and wanted, the texture's class and
+    /// memory, and whether its slot keeps it.
+    struct Asked {
+        cur: u32,
+        w: u32,
+        class: u64,
+        memory: u64,
+        keep: bool,
+    }
+
+    /// A handle with no texture of a host's: its description has no layout.
+    /// A read that never lands tells whether it still stands
+    /// (`layer::reads_pending`).
+    fn hand_out(kind: Kind) -> u64 {
+        let handle = layer::hand_out(&Range {
+            kind,
+            texinfo: 0,
+            class: 0,
+            desc: [0; 14],
+            first: 0,
+            size: 0x8000,
+            cpu_read: false,
+            shifted: false,
+            content: None,
+        });
+        layer::read_into(handle, 0, 16);
+        handle
+    }
+
+    /// Runs the job of `asked`, whose ring wraps. What the title sees of it:
+    /// the calls, and per entry the slot's texture, its levels and the
+    /// texture's memory. Textures are given by their number from 1 on.
+    fn run(asked: &[Asked], together: bool) -> (Vec<Call>, Vec<(u64, u8, u64)>) {
+        let mut textures: Vec<[u64; 8]> = asked.iter().map(|a| [0, 0, 0, a.memory, 0, 0, 0, 0]).collect();
+        let base = textures.as_mut_ptr() as u64;
+        let number = |texture: u64| if texture == 0 { 0 } else { 1 + (texture - base) / 64 };
+        // A texture is kept for its slot's dword or for the entry's memory.
+        let mut slots: Vec<[u64; 2]> = (0..)
+            .zip(asked)
+            .map(|(i, a)| [base + 64 * i, u64::from(a.keep && i % 2 == 0) | u64::from(a.cur) << 48])
+            .collect();
+        SLOTS.store(slots.as_mut_ptr() as usize, Ordering::Relaxed);
+        let texinfos: Vec<u64> = (0..).zip(asked).map(|(i, a)| a.class | i << 48).collect();
+        let capacity = asked.len() + 3;
+        let start = capacity - 5;
+        let mut entries = vec![[0u64; 2]; capacity];
+        for (i, a) in asked.iter().enumerate() {
+            let levels = u64::from(a.cur) | &raw const texinfos[i] as u64 | u64::from(a.w) << 61;
+            entries[(start + i) % capacity] = [levels, u64::from(a.keep && i % 2 == 1)];
+        }
+        let ring = [entries.as_mut_ptr() as u64, 0, capacity as u64];
+        let mut job = Block::<0x80>::new();
+        job.u64(0x60, ring.as_ptr() as u64);
+        job.u32(0x68, start as u32);
+        job.u32(0x6C, ((start + asked.len()) % capacity) as u32);
+        job.u32(0x78, 5);
+        job.u32(0x7C, -3i32 as u32);
+        let at = job.at_mut();
+        PENDING.store(at, Ordering::Relaxed);
+        READING.store(0, Ordering::Relaxed);
+        assert_eq!(update(at as u64, together), 77);
+        assert_eq!([&PENDING, &READING, &TAIL].map(|list| list.load(Ordering::Relaxed)), [0, at, at]);
+        let calls = CALLS.take().into_iter().map(|(f, a, b)| (f, if f == "pool" { a } else { number(a) }, b)).collect();
+        let ends = slots.iter().zip(&textures).map(|(slot, texture)| (number(slot[0]), (slot[1] >> 48) as u8, texture[3]));
+        (calls, ends.collect())
+    }
+
+    /// The title sees the same of a job whichever way its drops' handles are
+    /// given back: its calls in the job's order, the pool's counts, its slots
+    /// and textures. No handle given back stands.
+    #[test]
+    fn handles_given_back_together_leave_the_title_as_one_by_one() {
+        // Classes of 6 levels, 3 of them reloaded whole, of 1, 2, 4... pages
+        // from the coarsest on, and one of 16 times that.
+        let class = |times: u16| {
+            let mut class = [0u16; 28];
+            (class[2], class[3]) = (6, 3 << 8);
+            (0..6).for_each(|entry| class[16 + entry] = times << (5 - entry));
+            class
+        };
+        let classes: &'static [[u16; 28]; 2] = Box::leak(Box::new([class(1), class(16)]));
+        let m = larp_game::mips::mips("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").unwrap();
+        let m: &'static larp_game::mips::Mips = Box::leak(Box::new(larp_game::mips::Mips {
+            calls: larp_game::mips::Calls {
+                pool_release: pool_release as *const () as usize,
+                round_size: round_size as *const () as usize,
+                take_storage: take_storage as *const () as usize,
+                release_ref: release_ref as *const () as usize,
+                set_min_mip: set_min_mip as *const () as usize,
+                issued_seq: issued_seq as *const () as usize,
+                ..m.calls
+            },
+            globals: larp_game::mips::Globals {
+                classes: classes.as_ptr() as usize,
+                slots: SLOTS.as_ptr() as usize,
+                jobs_pending: PENDING.as_ptr() as usize,
+                jobs_reading: READING.as_ptr() as usize,
+                jobs_reading_tail: TAIL.as_ptr() as usize,
+                ..m.globals
+            },
+            ..*m
+        }));
+        assert!(AT.set(At { m, base: 0 }).is_ok());
+
+        // More entries than are given back at once, twice over.
+        const MANY: u64 = 75;
+        let keep = |i: u64| i % 3 != 0;
+        let asked = |i: u64| {
+            let whole = |cur: u32, counted: Option<u32>| {
+                let memory = hand_out(Kind::Whole);
+                if let Some(bytes) = counted {
+                    SMALL.lock().unwrap().insert(memory, bytes);
+                }
+                Asked { cur, w: 0, class: 0, memory, keep: keep(i) }
+            };
+            let place = |cur: u32, w: u32, memory: u64| Asked { cur, w, class: 0, memory, keep: keep(i) };
+            match i % 10 {
+                0 => whole(1, Some(0x1000)),
+                1 => whole(3, Some(0x4000)),
+                // Large: not counted.
+                2 => Asked { class: 1, ..whole(2, None) },
+                3 => place(4, 0, hand_out(Kind::InPlace)),
+                // Small and never counted, and counted at another size.
+                4 => whole(2, None),
+                9 => whole(1, Some(0x3000)),
+                // To fewer levels, to none from none, with no memory, and
+                // with memory that is no handle.
+                5 => place(5, 4, hand_out(Kind::InPlace)),
+                6 => place(0, 0, 0),
+                7 => place(6, 0, 0),
+                _ => place(2, 0, 0x1234_5000),
+            }
+        };
+        let mut calls = Vec::new();
+        let mut ends = Vec::new();
+        for i in 0..MANY {
+            match i % 10 {
+                5 => ends.push((1 + i, 4, true)),
+                6 => ends.push((1 + i, 0, false)),
+                _ if keep(i) => {
+                    calls.extend([("storage", 1 + i, 0), ("view", 1 + i, 0)]);
+                    ends.push((1 + i, 0, false));
+                }
+                _ => {
+                    calls.push(("release", 1 + i, 0));
+                    ends.push((0, 0, false));
+                }
+            }
+        }
+        // The pages the job gives up, then those it takes less the bytes the
+        // small sets were counted at.
+        let small = 8 * 0x1000 + 8 * 0x4000 + 8 * 0x2000 + 7 * 0x3000;
+        calls.extend([("pool", 3 << 16, 0), ("pool", (5 << 16) + small, 0)]);
+
+        for together in [false, true] {
+            let asked: Vec<Asked> = (0..MANY).map(asked).collect();
+            let handles = || asked.iter().filter(|a| layer::is_handle(a.memory));
+            CPU_READ.lock().unwrap().insert(asked[3].memory);
+            assert!(handles().all(|a| layer::reads_pending(a.memory)));
+            let (did, left) = run(&asked, together);
+            assert_eq!(did, calls, "together: {together}");
+            let left: Vec<_> = left.into_iter().map(|(texture, levels, at)| (texture, levels, layer::is_handle(at))).collect();
+            assert_eq!(left, ends, "together: {together}");
+            // Only a drop to fewer levels keeps its handle.
+            assert!(handles().all(|a| layer::reads_pending(a.memory) == (a.w != 0)));
+            assert!(handles().all(|a| !SMALL.lock().unwrap().contains_key(&a.memory)));
+            assert!(!CPU_READ.lock().unwrap().contains(&asked[3].memory));
+        }
+    }
+}
+
 #[cfg(test)]
 mod row_tests {
     use super::*;
@@ -2717,6 +3079,41 @@ mod row_tests {
         });
         layer::field_names(handle, true);
         handle
+    }
+
+    #[test]
+    fn release_flag40_keeps_borrowed_memory_and_releases_the_object() {
+        for (flags, memory, object) in [(0, 123, 9), (0x40, 0, 7), (0x40, 123, 0), (0x40, 456, 9)] {
+            let mut tex = Block::<0x50>::new();
+            tex.0[0x44] = flags;
+            tex.u64(0x18, memory);
+            tex.u64(0x20, object);
+            let mut released = None;
+            // SAFETY: a complete non-depth fixture without an owned GPU address.
+            unsafe {
+                release_with(tex.at_mut() as u64, |parts| {
+                    released = Some((parts.get64(0), parts.get64(8)));
+                });
+            }
+            assert_eq!(released, Some((object, 0)));
+            assert_eq!(tex.get64(0x18), memory);
+            assert_eq!(tex.get64(0x20), 0);
+        }
+        assert!(WARNED[Warn::ReleaseFlag40 as usize].load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn release_flag40_drops_the_loaded_field_reference_after_parts() {
+        let handle = loaded(&[1; 32], 32);
+        let mut tex = Block::<0x50>::new();
+        tex.0[0x44] = 0x40;
+        tex.u64(0x18, handle);
+        // SAFETY: non-depth fixture with a live loaded handle and no owned address.
+        unsafe {
+            release_with(tex.at_mut() as u64, |_| assert!(layer::is_loaded(handle)));
+        }
+        assert!(!layer::is_loaded(handle));
+        assert_eq!(tex.get64(0x18), handle);
     }
 
     #[test]

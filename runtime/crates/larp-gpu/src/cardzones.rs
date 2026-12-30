@@ -102,52 +102,41 @@ use windows::core::Interface;
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
 
+/// `LARP_CARD_TIMES`, or the same as `LARP_CARD_WORK`: benchmark tools take a
+/// name that ends in `_TIMES` for a file's and do not pass it on.
+fn asked() -> Option<String> {
+    ["LARP_CARD_TIMES", "LARP_CARD_WORK"].iter().find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+}
+
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
 #[inline(always)]
 pub(crate) fn times() -> bool {
-    configured() && CAPTURE_DONE.load(Ordering::Relaxed) == 0
-}
-
-#[inline(always)]
-fn configured() -> bool {
+    static CARDZONES_STATE: AtomicU8 = AtomicU8::new(0);
     static ON: OnceLock<bool> = OnceLock::new();
-    if let Some(&on) = ON.get() {
-        return on;
+    match CARDZONES_STATE.load(Ordering::Relaxed) {
+        0 => times_init(&CARDZONES_STATE, &ON),
+        state => state == 2,
     }
-    times_init(&ON)
 }
 
 #[cold]
 #[inline(never)]
-fn times_init(on: &OnceLock<bool>) -> bool {
+fn times_init(state: &AtomicU8, on: &OnceLock<bool>) -> bool {
     *on.get_or_init(|| {
-        std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0")
-            || std::env::var("LARP_GPU_PASS_PROFILE")
-                .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+        let enabled = asked().is_some_and(|value| value != "0");
+        // No dependent data: this byte is the entire answer.
+        if crate::pipeline::hot_flags_cache() {
+            state.store(1 + u8::from(enabled), Ordering::Relaxed);
+        }
+        enabled
     })
-}
-
-fn card_windows_limit() -> Option<u64> {
-    if let Ok(raw) = std::env::var("LARP_CARD_WINDOWS")
-        && let Ok(limit) = raw.parse::<u64>()
-        && limit > 0
-    {
-        return Some(limit);
-    }
-    if std::env::var("LARP_GPU_PASS_PROFILE")
-        .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-    {
-        // Bounded 2-window capture (~10 s of open-world gameplay) with zero permanent overhead.
-        return Some(2);
-    }
-    None
 }
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || configured()
+    larp_tracy::ON || times()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -158,8 +147,8 @@ pub(crate) fn draws_by_pipeline() -> bool {
 
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
-fn limit() -> usize {
-    if configured() { 4095 } else { 255 }
+fn limit(timed: bool) -> usize {
+    if timed { 4095 } else { 255 }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -168,10 +157,6 @@ static FULL: AtomicU64 = AtomicU64::new(0);
 /// Frames presented since the last report: what the sums are divided by.
 /// (The frame line's own count is of its last second only, and the line
 /// and the report come every five.)
-// Stop issuing new timestamp queries after a bounded capture. Keep the
-// run-wide heap layout and completion handling stable for in-flight lists.
-static CAPTURE_DONE: AtomicU8 = AtomicU8::new(0);
-static SAMPLES: AtomicU64 = AtomicU64::new(0);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
 /// At each frame presented.
@@ -236,10 +221,6 @@ unsafe impl Send for Marks {}
 /// A host list's marks.
 #[derive(Default)]
 pub(crate) struct OnList {
-    // Per recording, counted only once the corresponding GPU flight lands.
-    mesh_jobs: AtomicU64,
-    mesh_tables: AtomicU64,
-    mesh_large: AtomicU64,
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
     marks: Mutex<Marks>,
@@ -250,20 +231,8 @@ impl OnList {
         self.marks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn mesh_job(&self, index: u32) {
-        self.mesh_jobs.fetch_add(1, Ordering::Relaxed);
-        if index == 0 {
-            self.mesh_tables.fetch_add(1, Ordering::Relaxed);
-        } else if index == 8 {
-            self.mesh_large.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
-        self.mesh_jobs.store(0, Ordering::Relaxed);
-        self.mesh_tables.store(0, Ordering::Relaxed);
-        self.mesh_large.store(0, Ordering::Relaxed);
         if !on() {
             return;
         }
@@ -315,13 +284,15 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    if !(larp_tracy::ON || times()) {
+    let timed = times();
+    if !larp_tracy::ON && !timed {
         return;
     }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+        list.flush_pending_barriers();
+        marked(&list.list, &list.zones, key, scope, name(), timed);
     }
 }
 
@@ -338,20 +309,22 @@ fn marked(
     key: u64,
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    timed: bool,
 ) {
+    let limit = limit(timed);
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        m.on = timed || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
-            m.stamps = stamps(limit() as u32 + 2);
+            m.stamps = stamps(limit as u32 + 2);
             m.on = m.stamps.is_some();
         }
     }
     if !m.on {
         return;
     }
-    if m.marks.len() == limit() {
+    if m.marks.len() == limit {
         FULL.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -450,7 +423,8 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || larp_tracy::connected()) {
+    let timed = times();
+    if !timed && !(larp_tracy::ON && larp_tracy::connected()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -470,7 +444,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     (layer.list, layer.queue, layer.ahead, layer.prepended, layer.at) =
         (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, false, None);
     layer.sent = Sending::default();
-    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
+    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name), timed);
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
@@ -493,6 +467,47 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
             }
         }
     });
+}
+
+/// The time of a list of the layer's own that belongs to no submission
+/// (frame generation's, `crate::dlssfg`). Without it that work passes for
+/// time the graphics queue stood still ahead of the title's next
+/// submission ([`between`]): 2.2 ms a frame with MVFG on a GTX 1060.
+#[derive(Default)]
+pub(crate) struct Apart {
+    zones: OnList,
+    /// How the recording was sent; none if it was not, or was landed.
+    sent: Option<Sending>,
+}
+
+impl Apart {
+    /// The list is open again, its last run over: that run's time is taken,
+    /// and this recording's begins, under `name`.
+    pub(crate) fn begin(&mut self, list: &ID3D12GraphicsCommandList, name: &'static str) {
+        if !times() {
+            return;
+        }
+        if let Some(sent) = self.sent.take() {
+            landed_on(crate::queues::GRAPHICS, &self.zones, sent);
+        }
+        self.zones.reset();
+        marked(list, &self.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name), true);
+    }
+
+    /// Before the list is closed.
+    pub(crate) fn end(&self, list: &ID3D12GraphicsCommandList) {
+        if times() {
+            close_on(list, &self.zones);
+        }
+    }
+
+    /// The closed list goes to the graphics queue now. The waits put on the
+    /// queue are left to the title's submission they were made for.
+    pub(crate) fn sent(&mut self, host: &crate::host::Host) {
+        if times() {
+            self.sent = Some(Sending::numbered(host, crate::queues::GRAPHICS, 0));
+        }
+    }
 }
 
 /// A wait a host queue was told to make before it runs what is sent to it
@@ -541,11 +556,16 @@ pub(crate) struct Sending {
 impl Sending {
     /// A submission about to go to host queue `queue`.
     fn now(host: &crate::host::Host, queue: usize) -> Self {
+        Self::numbered(host, queue, WAITS[queue].swap(0, Ordering::Relaxed))
+    }
+
+    /// The same, with the waits it stands `behind`.
+    fn numbered(host: &crate::host::Host, queue: usize, behind: u8) -> Self {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
             clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
-            behind: WAITS[queue].swap(0, Ordering::Relaxed),
+            behind,
         }
     }
 }
@@ -604,6 +624,45 @@ pub(crate) fn layer_prepend(list: &ID3D12GraphicsCommandList, queue: usize) {
             (layer.at, layer.queue, layer.prepended) = (Some(0), queue, true);
         }
     });
+}
+
+/// The marks of `list`, a list of the layer's own that this thread recorded
+/// and closed ([`layer`], not ahead) for another one to send: that one takes
+/// them with it ([`layers_go`]), or gives them back ([`layer_unsent`]).
+pub(crate) fn layer_out(list: &ID3D12GraphicsCommandList) -> Option<Layer> {
+    if !on() {
+        return None;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        let mut layers = layers.borrow_mut();
+        let place = layers.iter().rposition(|x| x.list == at)?;
+        Some(layers.remove(place))
+    })
+}
+
+/// The lists of `layers`, taken out by the threads that recorded them, go to
+/// the graphics queue with the submission this thread prepares: right now in
+/// one call (`ahead`), or on the front of its batch ([`layer_prepend`]).
+pub(crate) fn layers_go(layers: impl Iterator<Item = Layer>, ahead: bool) {
+    if !on() {
+        return;
+    }
+    let mut layers: Vec<Layer> = layers.collect();
+    let sent = match crate::host::host() {
+        Some(host) if ahead && times() && !layers.is_empty() => Sending::now(host, crate::queues::GRAPHICS),
+        _ => Sending::default(),
+    };
+    for layer in &mut layers {
+        (layer.ahead, layer.prepended, layer.sent) = (ahead, !ahead, sent);
+        (layer.at, layer.queue) = ((!ahead).then_some(0), crate::queues::GRAPHICS);
+    }
+    LAYERS.with(|l| l.borrow_mut().append(&mut layers));
+}
+
+/// The list of `layer` is not sent after all.
+pub(crate) fn layer_unsent(layer: Option<Layer>) {
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(layer);
 }
 
 /// Upgrades any currently prepended layers to an immediate ahead-of-submission
@@ -701,11 +760,6 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
 /// ran them: the list's zones, to the profiler. `sent`: how the list's
 /// submission was sent ([`sent_at`]).
 pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
-    let z = &list.zones;
-    let jobs = z.mesh_jobs.load(Ordering::Relaxed);
-    if jobs > 0 {
-        crate::mesh_batch::completed(jobs, z.mesh_tables.load(Ordering::Relaxed), z.mesh_large.load(Ordering::Relaxed));
-    }
     if !on() {
         return;
     }
@@ -919,7 +973,7 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// was the queue's and not begun followed); then the draws
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
-pub(crate) fn report(draws_per_frame: f64) {
+pub(crate) fn report() {
     if !times() {
         return;
     }
@@ -944,6 +998,10 @@ pub(crate) fn report(draws_per_frame: f64) {
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
         for (name, s) in &sums {
+            #[cfg(feature = "replay")]
+            if matches!(name.as_str(), "aa-A" | "aa-B" | "ab-A" | "ab-B") {
+                tracing::info!(arm = name.as_str(), queue, hz, ticks = s.ticks, samples = s.stretches, "live RCAS dispatch timing");
+            }
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
@@ -995,28 +1053,42 @@ pub(crate) fn report(draws_per_frame: f64) {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let full = FULL.swap(0, Ordering::Relaxed);
-    {
-        let compute: Vec<_> = all.iter()
-            .filter(|(_, _, _, name)| name.starts_with("compute ") || name.contains("[compute "))
-            .map(|(ms, n, longest, name)| format!("{name} {ms:.6} ({n:.3}, {longest:.6})"))
-            .collect();
-        if !compute.is_empty() {
-            tracing::info!(
-                "compute census frames={frames:.0} draws={draws_per_frame:.2} missed={full} zones={}: {}",
-                compute.len(), compute.join("; ")
-            );
-            if full == 0 && draws_per_frame >= 3000.0 && !larp_tracy::ON
-                && let Some(limit) = card_windows_limit()
-                && SAMPLES.fetch_add(1, Ordering::Relaxed) + 1 >= limit
-            {
-                CAPTURE_DONE.store(1, Ordering::Relaxed);
-                tracing::info!("GPU timestamp capture complete after {limit} gameplay windows");
-            }
+    // How many kinds the line names: `LARP_CARD_TIMES=<n>` with n above 40 (test builds), else forty.
+    static SHOWN: OnceLock<usize> = OnceLock::new();
+    let shown = *SHOWN.get_or_init(|| {
+        asked().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 40).unwrap_or(40)
+    });
+    // The card's time by kind of work, over every kind (not only the heaviest).
+    let mut kinds = [0.0f64; 6];
+    for (ms, _, _, name) in &all {
+        if name.starts_with(BETWEEN) {
+            continue;
         }
+        let i = if let Some(rest) = name.strip_prefix(DRAWS) {
+            if runs_in(rest, "mesh") { 0 } else { 1 }
+        } else if runs_in(name, "compute") || name.starts_with("dispatches") {
+            2
+        } else if name.starts_with("layer") {
+            3
+        } else if name.starts_with(START) {
+            4
+        } else {
+            5
+        };
+        kinds[i] += ms;
     }
+    tracing::info!(
+        "the card's time by kind of work (LARP_CARD_TIMES), ms a frame: mesh-shader draws {:.2}, other draws {:.2}, \
+         dispatches {:.2}, the layer's own lists {:.2}, list starts {:.2}, the rest {:.2}",
+        kinds[0],
+        kinds[1],
+        kinds[2],
+        kinds[3],
+        kinds[4],
+        kinds[5]
+    );
     let heaviest: Vec<String> =
-        all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+        all.iter().take(shown).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
@@ -1029,11 +1101,12 @@ pub(crate) fn report(draws_per_frame: f64) {
         queues[0].1,
         queues[1].0,
         queues[1].1,
-        full as f64 / frames,
+        FULL.swap(0, Ordering::Relaxed) as f64 / frames,
         heaviest.join("; "),
         last_stage.len(),
         draws.join("; ")
     );
+    crate::mvfg::line(frames);
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -1050,28 +1123,35 @@ pub(crate) fn report(draws_per_frame: f64) {
 /// [`report`] finds the draws by it).
 const DRAWS: &str = "draws: ";
 
-/// What a pipeline's work goes under: its programs, each by [`program`]
-/// and joined by " + ". Made once per pipeline and kept.
+/// Build a single permanent label per pipeline. Look up borrowed hashes
+/// and append directly, without a temporary vector or per-stage strings.
 pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, str> {
     Cow::Borrowed(p.card_name.get_or_init(|| {
-        let programs: Vec<Cow<'static, str>> = p.stages.iter().map(|s| program(s.shader.stage, &s.shader.hash)).collect();
-        let text = match (p.compute, programs.is_empty()) {
-            (true, true) => "dispatches".to_owned(),
-            (true, false) => programs.join(" + "),
-            (false, true) => "draws".to_owned(),
-            (false, false) => format!("{DRAWS}{}", programs.join(" + ")),
-        };
+        if p.stages.is_empty() {
+            return if p.compute { "dispatches" } else { "draws" };
+        }
+        let names = program_names();
+        let timed = times();
+        let mut text = String::with_capacity(DRAWS.len() + 32 * p.stages.len());
+        if !p.compute {
+            text.push_str(DRAWS);
+        }
+        for (i, s) in p.stages.iter().enumerate() {
+            if i != 0 {
+                text.push_str(" + ");
+            }
+            append_program(&mut text, names, s.shader.stage, &s.shader.hash, timed);
+        }
         Box::leak(text.into_boxed_str())
     }))
 }
 
-/// A program's name in a mark: the name the names file gives its hash
-/// (`LARP_SHADER_NAMES`: a file of lines `hash<TAB>name`, read once),
-/// else its stage and hash. With the sums on, the stage and hash follow a
-/// name: the sums are read to find a program by.
-pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
-    static NAMES: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
-    let names = NAMES.get_or_init(|| {
+type ProgramNames = std::collections::HashMap<String, String>;
+
+/// Read hash<TAB>name pairs once, keeping the last nonempty name for each hash.
+fn program_names() -> &'static ProgramNames {
+    static NAMES: OnceLock<ProgramNames> = OnceLock::new();
+    NAMES.get_or_init(|| {
         let text = std::env::var_os("LARP_SHADER_NAMES").and_then(|path| std::fs::read_to_string(path).ok());
         text.iter()
             .flat_map(|t| t.lines())
@@ -1081,221 +1161,71 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
                 (!name.is_empty()).then(|| (hash.to_owned(), name.to_owned()))
             })
             .collect()
-    });
-    match names.get(hash) {
-        Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
-        Some(name) => Cow::Owned(name.clone()),
-        None => Cow::Owned(format!("{stage} {hash}")),
-    }
-}
-
-// MVFG lists are owned by the presenter. Reuse one mapped pair only after its
-// normal graphics fence passes. A busy slot simply skips the next sample.
-pub(crate) struct PresentTimes {
-    pair: Stamps,
-    hz: u64,
-    pub(crate) pending: Option<u64>,
-}
-impl PresentTimes {
-    pub(crate) fn new(host: &crate::host::Host) -> Option<Self> {
-        Some(Self { pair: stamps(2)?, hz: host.graphics_timestamp_frequency()?, pending: None })
-    }
-    pub(crate) fn mark(&self, list: &ID3D12GraphicsCommandList, end: bool) {
-        // SAFETY: the presenting lock owns this slot and list throughout recording.
-        unsafe {
-            list.EndQuery(&self.pair.heap, D3D12_QUERY_TYPE_TIMESTAMP, u32::from(end));
-            if end {
-                list.ResolveQueryData(&self.pair.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &self.pair.back, 0);
-            }
-        }
-    }
-    pub(crate) fn poll(&mut self, finished: u64) -> Option<u64> {
-        if finished == u64::MAX || !self.pending.is_some_and(|n| n <= finished) { return None; }
-        self.pending = None;
-        // SAFETY: the timestamp resolve has completed; buffer mapped until drop.
-        let (a,b) = unsafe { (self.pair.at.read_volatile(), self.pair.at.add(1).read_volatile()) };
-        if b > a && b - a < self.hz {
-            let us = ((b - a) as f64 * 1e6 / self.hz as f64) as u64;
-            crate::hybrid18::FG_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
-            crate::hybrid18::FG_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Some(us);
-        }
-        None
-    }
-}
-
-/// Hybrid 28 (`LARP_GPU_FRAME_MS`, default ON): zero-stall 4-slot async GPU
-/// timestamp ring measuring true GTX 1070 Ti `render` and inter-frame `gap` ms
-/// without forcing synchronous GPU waits.
-pub(crate) fn gpu_frame_ms_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !cfg!(feature = "diagnostics")
-            && !std::env::var("LARP_GPU_FRAME_MS")
-                .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
     })
 }
 
-const GPU_FRAME_RING: usize = 4;
-
-struct FrameGpuSlot {
-    fence: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Fence, u64)>,
-}
-
-struct FrameGpuTimer {
-    stamps: Stamps,
-    hz: u64,
-    slots: [FrameGpuSlot; GPU_FRAME_RING],
-    next: usize,
-    active: Option<usize>,
-    last_end_ts: Option<u64>,
-}
-
-// SAFETY: D3D12 query heap, readback buffer, and fences are free-threaded;
-// all mutations are serialized by `FRAME_GPU_TIMER`.
-unsafe impl Send for FrameGpuTimer {}
-
-static FRAME_GPU_TIMER: Mutex<Option<Option<FrameGpuTimer>>> = Mutex::new(None);
-static FRAME_GPU_NEED_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-impl FrameGpuTimer {
-    fn new(host: &crate::host::Host) -> Option<Self> {
-        Some(Self {
-            stamps: stamps((GPU_FRAME_RING * 2) as u32)?,
-            hz: host.graphics_timestamp_frequency()?,
-            slots: std::array::from_fn(|_| FrameGpuSlot { fence: None }),
-            next: 0,
-            active: None,
-            last_end_ts: None,
-        })
+/// With timing enabled the sums need the stage and hash even for a named program.
+fn append_program(text: &mut String, names: &ProgramNames, stage: &str, hash: &str, timed: bool) {
+    use std::fmt::Write;
+    match names.get(hash) {
+        Some(name) if timed => write!(text, "{name} [{stage} {hash}]").unwrap(),
+        Some(name) => text.push_str(name),
+        None => write!(text, "{stage} {hash}").unwrap(),
     }
+}
 
-    fn poll(&mut self) {
-        // Poll oldest-first in ring order so `last_end_ts` advances monotonically.
-        for step in 0..GPU_FRAME_RING {
-            let i = (self.next + step) % GPU_FRAME_RING;
-            let ready = self.slots[i].fence.as_ref().is_some_and(|(f, val)| {
-                // SAFETY: live D3D12 fence.
-                let done = unsafe { f.GetCompletedValue() };
-                done != u64::MAX && done >= *val
-            });
-            if !ready {
-                continue;
-            }
-            self.slots[i].fence = None;
-            // SAFETY: resolved and fence-complete; readback buffer stays mapped for process life.
-            let (start_ts, end_ts) = unsafe {
-                (
-                    self.stamps.at.add(i * 2).read_volatile(),
-                    self.stamps.at.add(i * 2 + 1).read_volatile(),
-                )
-            };
-            if end_ts > start_ts && end_ts - start_ts < self.hz {
-                let render_us = ((end_ts - start_ts) as f64 * 1e6 / self.hz as f64) as u64;
-                let gap_us = self
-                    .last_end_ts
-                    .and_then(|prev| start_ts.checked_sub(prev))
-                    .filter(|&d| d < self.hz)
-                    .map_or(0, |d| (d as f64 * 1e6 / self.hz as f64) as u64);
-                crate::submitzones::note_gpu_frame(render_us, gap_us);
-                self.last_end_ts = Some(end_ts);
-            }
+/// Whether one of the programs a kind of work is named by is of `stage`
+/// ([`append_program`], with a name for it or without).
+fn runs_in(name: &str, stage: &str) -> bool {
+    let of = |text: &str| text.strip_prefix(stage).is_some_and(|rest| rest.starts_with(' '));
+    name.split(" + ").any(|program| of(program) || program.rsplit_once('[').is_some_and(|(_, last)| of(last)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_is_told_apart_by_its_programs_named_or_not() {
+        for (name, mesh, compute) in [
+            ("mesh 0123456789abcdef + pixel fedcba9876543210", true, false),
+            ("ground [mesh 0123456789abcdef] + pixel fedcba9876543210", true, false),
+            ("vertex 0123456789abcdef + a mesh of wires [pixel fedcba9876543210]", false, false),
+            ("compute 0123456789abcdef", false, true),
+            ("culling [compute 0123456789abcdef]", false, true),
+            ("dispatches", false, false),
+        ] {
+            assert_eq!((runs_in(name, "mesh"), runs_in(name, "compute")), (mesh, compute), "{name}");
         }
     }
-}
 
-/// Fast lock-free check used on every graphics submission so only the first
-/// graphics submission of a frame touches `FRAME_GPU_TIMER`.
-#[inline]
-pub(crate) fn frame_gpu_needs_start() -> bool {
-    gpu_frame_ms_on() && FRAME_GPU_NEED_START.load(std::sync::atomic::Ordering::Relaxed)
-}
+    #[test]
+    fn times_matches_the_once_lock_with_or_without_the_cache() {
+        let expected = std::env::var("LARP_CARD_TIMES").is_ok_and(|s| !s.is_empty() && s != "0");
+        let state = AtomicU8::new(0);
+        let on = OnceLock::new();
+        assert_eq!(times_init(&state, &on), expected);
+        let byte = if crate::pipeline::hot_flags_cache() { 1 + u8::from(expected) } else { 0 };
+        assert_eq!(state.load(Ordering::Relaxed), byte);
+        assert_eq!(times(), expected);
+        assert_eq!(draws_by_pipeline(), expected);
+    }
 
-/// Stamps start-of-frame GPU timestamp on the first graphics command list of a frame.
-pub(crate) fn frame_gpu_mark_start(host: &crate::host::Host, list: &ID3D12GraphicsCommandList) {
-    if !frame_gpu_needs_start() {
-        return;
+    #[test]
+    fn program_lookup_preserves_names_and_reuses_the_output_buffer() {
+        let names = ProgramNames::from([("abcd".into(), "sky".into())]);
+        let mut text = String::with_capacity(64);
+        let buffer = text.as_ptr();
+        for (hash, timed, expected) in [
+            ("abcd", false, "sky"),
+            ("abcd", true, "sky [pixel abcd]"),
+            ("ef01", false, "pixel ef01"),
+            ("ef01", true, "pixel ef01"),
+        ] {
+            text.clear();
+            append_program(&mut text, &names, "pixel", hash, timed);
+            assert_eq!(text, expected);
+            assert_eq!(text.as_ptr(), buffer);
+        }
     }
-    let Ok(mut guard) = FRAME_GPU_TIMER.try_lock() else { return };
-    let timer = guard.get_or_insert_with(|| FrameGpuTimer::new(host));
-    let Some(t) = timer.as_mut() else {
-        FRAME_GPU_NEED_START.store(false, std::sync::atomic::Ordering::Relaxed);
-        return;
-    };
-    t.poll();
-    if t.active.is_some() {
-        FRAME_GPU_NEED_START.store(false, std::sync::atomic::Ordering::Relaxed);
-        return;
-    }
-    let slot = t.next;
-    if t.slots[slot].fence.is_some() {
-        // All 4 ring slots still in flight: skip timing this frame with 0 stall.
-        FRAME_GPU_NEED_START.store(false, std::sync::atomic::Ordering::Relaxed);
-        return;
-    }
-    t.next = (slot + 1) % GPU_FRAME_RING;
-    t.active = Some(slot);
-    FRAME_GPU_NEED_START.store(false, std::sync::atomic::Ordering::Relaxed);
-    // SAFETY: live query heap and open graphics command list.
-    unsafe {
-        list.EndQuery(&t.stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, (slot * 2) as u32);
-    }
-}
-
-/// Stamps end-of-frame GPU timestamp and resolves the 2-query pair into the
-/// ring readback buffer. Returns the slot index to commit once the list submits.
-pub(crate) fn frame_gpu_mark_end(list: &ID3D12GraphicsCommandList) -> Option<usize> {
-    if !gpu_frame_ms_on() {
-        return None;
-    }
-    let mut guard = FRAME_GPU_TIMER.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(t) = guard.as_mut().and_then(Option::as_mut) else {
-        FRAME_GPU_NEED_START.store(true, std::sync::atomic::Ordering::Relaxed);
-        return None;
-    };
-    t.poll();
-    FRAME_GPU_NEED_START.store(true, std::sync::atomic::Ordering::Relaxed);
-    let slot = t.active.take()?;
-    // SAFETY: live query heap, readback buffer, and open graphics command list.
-    unsafe {
-        let base = (slot * 2) as u32;
-        list.EndQuery(&t.stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, base + 1);
-        list.ResolveQueryData(
-            &t.stamps.heap,
-            D3D12_QUERY_TYPE_TIMESTAMP,
-            base,
-            2,
-            &t.stamps.back,
-            (slot * 16) as u64,
-        );
-    }
-    Some(slot)
-}
-
-/// Associates a resolved timestamp ring slot with the graphics fence signalled behind it.
-pub(crate) fn frame_gpu_commit_end(
-    slot: usize,
-    fence: windows::Win32::Graphics::Direct3D12::ID3D12Fence,
-    value: u64,
-) {
-    let mut guard = FRAME_GPU_TIMER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(t) = guard.as_mut().and_then(Option::as_mut)
-        && slot < GPU_FRAME_RING
-    {
-        t.slots[slot].fence = Some((fence, value));
-    }
-}
-
-/// Resets `FRAME_GPU_NEED_START` when a frame finishes without stamping an end
-/// (e.g. Streamline/XeFG path or failed submit).
-pub(crate) fn frame_gpu_abandon_active() {
-    if !gpu_frame_ms_on() {
-        return;
-    }
-    let mut guard = FRAME_GPU_TIMER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(t) = guard.as_mut().and_then(Option::as_mut) {
-        t.active = None;
-        t.poll();
-    }
-    FRAME_GPU_NEED_START.store(true, std::sync::atomic::Ordering::Relaxed);
 }

@@ -87,6 +87,11 @@ pub fn data_directory_offset(data: &[u8], index: usize) -> Option<usize> {
         .checked_add(index.checked_mul(DATA_DIRECTORY_SIZE)?)
 }
 
+pub fn read_u16(data: &[u8], at: usize) -> Option<u16> {
+    let end = at.checked_add(2)?;
+    Some(u16::from_le_bytes(data.get(at..end)?.try_into().ok()?))
+}
+
 pub fn read_u32(data: &[u8], at: usize) -> Option<u32> {
     let end = at.checked_add(4)?;
     Some(u32::from_le_bytes(data.get(at..end)?.try_into().ok()?))

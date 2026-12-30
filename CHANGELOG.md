@@ -1,3 +1,23 @@
+# SandyPascal 2.0.0 Beta — PascalVice 0.9.22 Base (VODKA 0.9.1 + meshemu v1.5.1) + Full SandyPascal Stack + Offline Shader Precompilation
+
+Windows x64 portable update (`SandyPascal-v2.0.0-win64.zip`). Free and open-source (**GPL-3.0-or-later**, see [LICENSE](LICENSE) & [ATTRIBUTION.md](ATTRIBUTION.md)). No game files or copyrighted assets included. Built with full whole-program **Fat LTO** (`lto = "fat"`, `codegen-units = 1`, `CARGO_INCREMENTAL=0`) and Sandy Bridge AVX1 compatibility (`-C target-cpu=sandybridge -C target-feature=-pclmulqdq`).
+
+## What's new in v2.0.0 Beta
+
+- **Major Runtime Rebase onto PascalVice v0.9.22 (`VODKA 0.9.1` + `BudgetVice 1.0.0` + `meshemu v1.5.1`):**
+  - **Indexed Corner Mesh-Shader Emulation (`meshemu v1.5.1`, built without `/arch:AVX2`):** Upgraded mesh proxy with indexed corner draws (+10–12% FPS on Pascal / GTX 10xx), 64 MB scratch heap, 160 ns hook overhead, and universal `LARP_MESHEMU=0/1/auto` routing (RTX / RDNA2+ / Arc bypass the proxy automatically via System32 `d3d12.dll`).
+  - **Tiled VRAM Aliasing & Smooth Pacing:** Native `LARP_ALIAS_TILED_KINDS`, `LARP_SMOOTH_PRESENTS`, `LARP_SMOOTH_COPY`, `LARP_SMOOTH_SYNC`, `LARP_COMPUTE_CONST_TABLES`, `LARP_MESH_INDEXED`, `deVIant-2` particle TDR & moonlight fixes, startup frame-heap race fix (`0x80000003`), `VGLALALA/vodka-rdna` native SEH AMD compiler guard & RDNA2/3/4 translation fixes, and 199 freshly compiled promoted replacement shaders (`cbvs`/`srvs`/`tsrvs`/`tuavs`, including Blackwell `nvidia-od` variant).
+  - **Live F10 Lighting Presets (`ambient-live.txt`):** Switch between `Day / Indoor` and `Night / Contrast` live from F10 without restarting.
+- **Full SandyPascal Stack Preserved & Layered Cleanly:**
+  - **Native On-the-Fly Sandy Bridge / Ivy Bridge AVX1 AOT (`larp-loader/cpu_compat.rs`):** Zero offline Python `make-ivb-images.cmd` required; automatically translates main exe, title DLLs, and detour trampolines in memory on CPUs without AVX2/FMA/BMI.
+  - **Native PC Audio Engine (`tequila-sound`):** Standalone Rust XMA2 / Opus / convolution reverb with runtime **AVX2+FMA / Sandy Bridge AVX1 / SSE2** dispatch, COM endpoint proxy, and Pro Audio MMCSS (completely replacing legacy console HLE audio).
+  - **Surgical Rust CPU Recompilation (`larp-recomp`):** 8 pure-CPU subsystems with Sandy Bridge AVX1/SSE4.2 SIMD + `Hybrid38 rage_worker_cap` (`+0x4da4240`) + cursor-accurate pause map markers (`mapmark.rs`) + `3840x1200` ultrawide preset.
+  - **Interior White Fireflies & GI Ripple Protection (`ambient.rs`, `34fb51b8a0312e82.compute.hlsl`):** Depth-aware 3×3 white firefly despiker in `ambient.rs` `raise` plus low-history bilateral GI smoothing and diffuse/specular firefly guards ported directly onto `PascalVice`'s promoted GI compute shader.
+- **Built-In Offline Shader Precompilation in Launcher (`SandyPascal.exe`):**
+  - Added **Tools → Offline Shader Precompilation** (RU/EN) with `Balanced (Recommended)`, `Fast`, and `Full` modes, live streaming progress output, one-click Stop/Cancel, and CLI mode (`SandyPascal.exe --prepare-shaders [balanced|fast|full]`), invoking `vodka.exe prepare-shaders --console series-s` with exact gameplay cache/device environment parity.
+
+---
+
 # SandyPascal 1.1.4 Beta — SysDependency LIFO Futex, Tight-VRAM Guard, Anti-Hitch PSO Bound, Exit Game, Map Markers & Dusk GI Fix
 
 Windows x64 portable update (`SandyPascal-v1.1.4-win64.zip`). Free and open-source (**GPL-3.0-or-later**, see [LICENSE](LICENSE) & [ATTRIBUTION.md](ATTRIBUTION.md)). No game files or copyrighted assets included. Built with full whole-program **Fat LTO** (`lto = "fat"`, `codegen-units = 1`, `CARGO_INCREMENTAL=0`) and Sandy Bridge AVX1 compatibility (`-C target-cpu=sandybridge -C target-feature=-pclmulqdq`). **Zero changes in `larp-shader` or `shader_cache.rs`:** existing compiled GPU pipeline caches stay intact across NVIDIA, AMD, and Intel (only 1 updated GI replacement compute shader compiles in ~0.1 s).

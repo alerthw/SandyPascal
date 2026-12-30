@@ -36,26 +36,26 @@
 //!   the tail.
 //! - **A large buffer's memory** is where its pieces lie. The buffer is a
 //!   reserved one (`crate::sparse`, class `Geometry`), its memory mapped in
-//!   chunks of [`CHUNK`]: a piece holds the chunks it lies on from its
+//!   chunks of [`chunk_size`]: a piece holds the chunks it lies on from its
 //!   making until its space is free again, and a chunk no piece holds is
 //!   unmapped after the reserved buffers' idle time. So the card holds the
-//!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer: a drive as a
-//!   Series S had 611 MB of pieces in four large buffers, 1,024 MB. Pieces
-//!   are placed first fit, which keeps them low and the chunks few. Where
+//!   pieces' bytes rounded to chunks. Prefer holes in the fullest occupied
+//!   chunks so that lightly used ones can drain and unmap. Where
 //!   the host cannot do it (`crate::sparse` has from which tier and why)
 //!   the buffer is committed whole.
 //! - **A piece** is a range of one: on 256 bytes (a constant view's
 //!   alignment), its length the buffer's count times stride rounded up to
-//!   256. Free space per large buffer: a first-fit list in 256-byte units.
+//!   256. Free space per large buffer: runs in 256-byte units.
 //! - **Bytes up.** At the making the system copy's bytes are read into
 //!   upload memory on the making thread (a placed buffer's are final then);
 //!   a vertex copy's go up again at each fill ([`filled`]). The copies go
 //!   to the copy queue ahead of the next host submission, which runs behind
-//!   them (`Host::pieces_send`, [`take`]). Upload bytes waiting are bounded
+//!   them (`Host::pieces_send`, [`take_into`]). Upload bytes waiting are bounded
 //!   ([`MOST`]): a making past the bound waits for a submission to take
 //!   them, at most a second. The table's lock protects the table: upload
 //!   memory is made with no lock held and installed under the lock
-//!   afterwards ([`upload`]).
+//!   afterwards ([`upload`]). The ready queue has its own lock. A queued
+//!   copy pins its sparse mapping through submission completion.
 //! - **A piece lives as long as its buffer object.** It is made where the
 //!   title makes the object's resource (`gbuf_create_resource`) and
 //!   released where the title ends it: `gbuf_release`, which every buffer
@@ -112,7 +112,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -128,12 +128,11 @@ const UNIT: u64 = 256;
 const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 /// A piece over this many bytes gets a buffer of its own.
 const OWN: u64 = LARGE / 2;
-/// The bytes of a large buffer that get their memory together: large enough
-/// that the pieces made and released each frame map and unmap few of them
-/// (a mapping is an operation on the graphics queue, which the copy queue
-/// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
-const CHUNK: u64 = 4 << 20;
+/// Sparse geometry chunks, in bytes. Both divide LARGE into whole tiles.
+pub(crate) const CHUNK_NORMAL: u64 = 4 << 20;
+pub(crate) const CHUNK_TIGHT: u64 = 2 << 20;
+/// Shorter than the 500 ms sparse idle window under pressure.
+const RECENT_EMPTY_MS: u64 = 450;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -142,6 +141,60 @@ const OWN_UPLOAD: u64 = 8 << 20;
 const MOST: u64 = 256 << 20;
 /// The arena's bytes one entry of the index by system copy stands for.
 const REACH: usize = 1 << 16;
+
+fn parse_chunk_override(raw: &str) -> Option<u64> {
+    match raw.trim() {
+        "1" => Some(1 << 20),
+        "2" => Some(2 << 20),
+        "4" => Some(4 << 20),
+        _ => None,
+    }
+}
+
+fn chunk_size_for(tight: bool, override_bytes: Option<u64>) -> u64 {
+    override_bytes.unwrap_or(if tight { CHUNK_TIGHT } else { CHUNK_NORMAL })
+}
+
+/// Latch the chunk size and heap policy together. A size override does not
+/// change how many chunks a heap holds. Do not keep a pre-host default.
+pub(crate) fn geometry_sizing() -> (u64, bool) {
+    static SIZING: OnceLock<(u64, bool)> = OnceLock::new();
+    if let Some(&sizing) = SIZING.get() {
+        return sizing;
+    }
+    let override_bytes = std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().and_then(|raw| {
+        let parsed = parse_chunk_override(&raw);
+        if parsed.is_none() {
+            tracing::warn!("LARP_GEOMETRY_CHUNK_MB expects 1, 2 or 4, using automatic sizing");
+        }
+        parsed
+    });
+    if crate::host::host().is_none() {
+        return (chunk_size_for(false, override_bytes), false);
+    }
+    *SIZING.get_or_init(|| {
+        let tight = crate::heaps::geometry_tight();
+        let size = chunk_size_for(tight, override_bytes);
+        tracing::info!(chunk_mb = size >> 20, tight, overridden = override_bytes.is_some(), "pieces: geometry sparse chunk size");
+        (size, tight)
+    })
+}
+
+pub(crate) fn chunk_size() -> u64 {
+    geometry_sizing().0
+}
+
+fn fullest_first() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    // Opt-in pending further 8 GB fast-drive testing: default-on regressed
+    // Geometry pool peak by +164 to +318 MB on 1080q-60 vodka-gate while
+    // 2 MiB tight chunks and 8 MiB heaps alone reduced Geometry below v0.7.7.
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_GEOMETRY_FULLEST_FIRST").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
 
 /// The reserved range: start and length (0 before [`open`]).
 static RANGE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -212,8 +265,11 @@ fn kind_of(vtable: usize) -> Kind {
 }
 
 struct Piece {
-    /// Which making this is (a copy queued for an older one is dropped).
+    /// Which making this is (an older upload still preparing cannot publish).
     id: u64,
+    /// A compute alias may name this piece only after its first upload
+    /// is queued. The object index is needed earlier for retirement.
+    ready: bool,
     /// The slot of its buffer, its offset there and its bytes (on 256).
     slot: u32,
     offset: u64,
@@ -231,13 +287,20 @@ struct Piece {
     written: bool,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
-    span: Option<crate::sparse::Span>,
+    span: Option<Arc<crate::sparse::Span>>,
     /// A bind was answered from it (diagnostics).
     #[cfg(feature = "diagnostics")]
     bound: bool,
 }
 
 impl Piece {
+    fn queued(&mut self, refill: Option<u64>) {
+        // A refill can start at zero while the first upload is still in flight.
+        if refill.is_none() {
+            self.ready = true;
+        }
+    }
+
     fn meets(&self, a: usize, b: usize) -> bool {
         self.system < b && a < self.system + self.used.max(1)
     }
@@ -248,18 +311,80 @@ struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
-    /// A large buffer's free units: first unit → units, apart, with upper-bound cache.
-    free: Option<FreeUnits>,
+    /// Only large buffers are suballocated.
+    space: Option<Space>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
+}
+
+/// Free runs and occupancy change together under STATE. Resting pieces still
+/// occupy their units until settlement. Placement never needs the sparse lock.
+struct Space {
+    free: BTreeMap<u32, u32>,
+    chunk_units: u32,
+    chunk_used: Vec<u32>,
+    chunk_emptied_ms: Vec<u64>,
+}
+
+impl Space {
+    fn new(chunk: u64) -> Self {
+        let count = (LARGE / chunk) as usize;
+        Self {
+            free: BTreeMap::from([(0, UNITS)]),
+            chunk_units: (chunk / UNIT) as u32,
+            chunk_used: vec![0; count],
+            chunk_emptied_ms: vec![0; count],
+        }
+    }
+
+    fn chunk_range(&self, c: usize) -> (u32, u32) {
+        let start = c as u32 * self.chunk_units;
+        (start, (start + self.chunk_units).min(UNITS))
+    }
+
+    fn chunk_cap(&self, c: usize) -> u32 {
+        let (start, end) = self.chunk_range(c);
+        end.saturating_sub(start)
+    }
+
+    fn take(&mut self, first: u32, n: u32) {
+        take_range(&mut self.free, first, n);
+        self.adjust_chunks(first, n, true, 0);
+    }
+
+    /// A rollback passes zero so it cannot advertise a failed mapping as recent.
+    fn release(&mut self, first: u32, n: u32, now_ms: u64) {
+        give(&mut self.free, first, n);
+        self.adjust_chunks(first, n, false, now_ms);
+    }
+
+    fn adjust_chunks(&mut self, first: u32, n: u32, add: bool, now_ms: u64) {
+        let end = first + n;
+        let mut at = first;
+        while at < end {
+            let c = (at / self.chunk_units) as usize;
+            let next = ((c as u32 + 1) * self.chunk_units).min(end);
+            let delta = next - at;
+            if add {
+                self.chunk_used[c] += delta;
+                self.chunk_emptied_ms[c] = 0;
+            } else {
+                self.chunk_used[c] -= delta;
+                if self.chunk_used[c] == 0 {
+                    self.chunk_emptied_ms[c] = now_ms;
+                }
+            }
+            at = next;
+        }
+    }
 }
 
 /// What waits for the submissions started at a release to finish.
 enum Rest {
     /// Units of a large buffer, with the chunks the piece held: a list
     /// started before the release may still read them.
-    Units(u32, u32, u32, Option<crate::sparse::Span>),
+    Units(u32, u32, u32, Option<Arc<crate::sparse::Span>>),
     /// An own buffer's slots.
     Own(u32),
 }
@@ -284,9 +409,6 @@ struct State {
     /// A buffer object's piece.
     by_object: HashMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
-    copies: Vec<crate::host::CopyUp>,
-    bytes: u64,
     upload: Option<Upload>,
     next_id: u64,
     large_made: u64,
@@ -297,7 +419,10 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// Signalled when a submission took what waited.
+/// Only publication nests locks, always STATE then PENDING. In particular
+/// a host drain never waits for the piece table to become available.
+static PENDING: Mutex<PendingUploads> = Mutex::new(PendingUploads::new());
+/// Signalled when a submission or cancellation made room in PENDING.
 static DRAINED: Condvar = Condvar::new();
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -322,6 +447,16 @@ impl State {
         self.pieces.range(..=address).next_back().filter(|(a, p)| address < **a + p.len.max(UNIT))
     }
 
+    fn current(&self, address: u64, id: u64) -> Option<&Piece> {
+        self.pieces.get(&address).filter(|p| p.id == id)
+    }
+
+    fn alias(&self, object: usize) -> Option<(u64, &Piece)> {
+        let &address = self.by_object.get(&object)?;
+        let piece = self.pieces.get(&address)?;
+        piece.ready.then_some((address, piece))
+    }
+
     /// Live pieces whose system range meets `[a, b)`, by address.
     fn meeting(&self, a: usize, b: usize) -> Vec<u64> {
         let mut found = Vec::new();
@@ -329,6 +464,25 @@ impl State {
             let Some(there) = self.by_system.get(&part) else { continue };
             found.extend(there.iter().copied().filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))));
         }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    /// The caller releases every returned address under the same lock.
+    /// Every piece indexed in a fully returned page overlaps the release.
+    /// Take its list once instead of filtering it again for each piece.
+    /// `release` still removes crossing pieces from neighbouring pages.
+    fn take_for_release(&mut self, a: usize, b: usize) -> Vec<u64> {
+        if !a.is_multiple_of(REACH) || !b.is_multiple_of(REACH) {
+            return self.meeting(a, b);
+        }
+        let mut pages = (a / REACH..b / REACH).filter_map(|part| self.by_system.remove(&part));
+        let mut found = pages.next().unwrap_or_default();
+        for page in pages {
+            found.extend(page);
+        }
+        // Match meeting's order and release a piece spanning pages only once.
         found.sort_unstable();
         found.dedup();
         found
@@ -342,8 +496,8 @@ impl State {
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
-                    if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-                        free.give(first, n);
+                    if let Some(space) = self.buffers.get_mut(&slot).and_then(|b| b.space.as_mut()) {
+                        space.release(first, n, crate::host::now_ms().max(1));
                     }
                     drop(span);
                 }
@@ -394,10 +548,11 @@ impl State {
         let host = crate::host::host()?;
         // A large buffer is a reserved one where the host can (module
         // comment): in the common state, as a committed one is.
+        let chunk = chunk_size();
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                chunk,
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
@@ -435,8 +590,8 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(FreeUnits::new);
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
+        let space = large.then(|| Space::new(chunk));
+        self.buffers.insert(slot, Buffer { resource, slots, space, sparse });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -457,31 +612,28 @@ impl State {
             return Some((slot, 0, None));
         }
         let n = (len / UNIT) as u32;
-        let mut found = None;
-        for (&slot, b) in &mut self.buffers {
-            let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = free.take(n) {
-                found = Some((slot, first));
-                break;
-            }
-        }
+        let mut spaces = self.buffers.iter().filter_map(|(&slot, b)| Some((slot, b.space.as_ref()?)));
+        let found = if fullest_first() {
+            pick_place(spaces, n, crate::host::now_ms())
+        } else {
+            spaces.find_map(|(slot, s)| {
+                let (&first, _) = s.free.iter().find(|&(_, &len)| len >= n)?;
+                Some((slot, first))
+            })
+        };
         let (slot, first) = match found {
             Some(found) => found,
-            None => {
-                let slot = self.new_buffer(1, LARGE, true)?;
-                let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, free.take(n)?)
-            }
+            None => (self.new_buffer(1, LARGE, true)?, 0),
         };
         let offset = u64::from(first) * UNIT;
         let b = self.buffers.get_mut(&slot)?;
+        let space = b.space.as_mut()?;
+        space.take(first, n);
         let span = match &b.sparse {
             Some(sparse) => match sparse.span(offset, len) {
                 Some(span) => Some(span),
                 None => {
-                    if let Some(free) = b.free.as_mut() {
-                        free.give(first, n);
-                    }
+                    space.release(first, n, 0);
                     add(NO_BUFFER, 1);
                     return None;
                 }
@@ -510,7 +662,7 @@ impl State {
             self.by_object.remove(&p.object);
         }
         let started = crate::host::submissions().0;
-        let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
+        let own = self.buffers.get(&p.slot).is_some_and(|b| b.space.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         self.resting.push_back((started, rest));
     }
@@ -582,7 +734,7 @@ fn make_upload(want: Want) -> Option<Made> {
 /// `len` bytes of upload memory: the buffer, the offset in it, where the
 /// CPU writes them. `STATE` protects the table only: memory to be made (a
 /// new upload buffer, or a buffer of its own over [`OWN_UPLOAD`]) is made
-/// with the lock let go ([`make_upload`]), so that a submission's [`take`]
+/// with the lock let go ([`make_upload`]), so that a submission's [`take_into`]
 /// is not held up by a creation; then the lock is taken again and the cut
 /// made with the new memory, which replaces the current buffer only if that
 /// still lacks room (another cut may have made one meanwhile; the spare is
@@ -603,74 +755,146 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
-/// Tracks free unit runs with an upper bound on the longest remaining run
-/// so fragmented buffers are skipped in O(1) (adapted from `recompdev/tequila` `e90cf957`).
-struct FreeUnits {
-    runs: BTreeMap<u32, u32>,
-    upper: u32,
+/// Remove a possibly interior range, retaining both free remainders.
+fn take_range(free: &mut BTreeMap<u32, u32>, at: u32, n: u32) {
+    // First-fit takes the head of a run. Only an interior placement
+    // needs a predecessor search and leaves a prefix behind.
+    let end = if let Some(len) = free.remove(&at) {
+        at + len
+    } else {
+        let (&start, len) = free.range_mut(..at).next_back().expect("placement in a free run");
+        let end = start + *len;
+        *len = at - start;
+        end
+    };
+    debug_assert!(at + n <= end);
+    if at + n < end {
+        free.insert(at + n, end - (at + n));
+    }
 }
 
-impl FreeUnits {
-    fn new() -> Self {
-        Self {
-            runs: BTreeMap::from([(0, UNITS)]),
-            upper: UNITS,
-        }
+fn first_fit_in_chunk(free: &BTreeMap<u32, u32>, (start, end): (u32, u32), n: u32) -> Option<u32> {
+    if end.saturating_sub(start) < n {
+        return None;
     }
+    if let Some((&a, &len)) = free.range(..start).next_back()
+        && a + len >= start + n
+    {
+        return Some(start);
+    }
+    free.range(start..=end - n).find_map(|(&a, &len)| (len >= n).then_some(a))
+}
 
-    fn take(&mut self, n: u32) -> Option<u32> {
-        if n > self.upper {
-            return None;
+/// Search across all slots before falling back to the next tier. Keep the
+/// lowest slot and address on ties. Only take the winning range in room().
+fn pick_place<'a>(
+    spaces: impl Iterator<Item = (u32, &'a Space)> + Clone,
+    n: u32,
+    now_ms: u64,
+) -> Option<(u32, u32)> {
+    // 1. Pack the fullest occupied chunk with a contiguous fit.
+    let mut best: Option<(u32, u32, u32)> = None;
+    for (slot, s) in spaces.clone() {
+        if n > s.chunk_units {
+            continue;
         }
-        let mut longest = 0;
-        for (&first, &len) in &self.runs {
-            if len >= n {
-                self.runs.remove(&first);
-                if len > n {
-                    self.runs.insert(first + n, len - n);
-                }
-                if self.runs.is_empty() {
-                    self.upper = 0;
-                }
-                return Some(first);
+        for (c, &used) in s.chunk_used.iter().enumerate() {
+            if used == 0 || best.is_some_and(|(score, ..)| used <= score) || s.chunk_cap(c) - used < n {
+                continue;
             }
-            longest = longest.max(len);
+            if let Some(first) = first_fit_in_chunk(&s.free, s.chunk_range(c), n) {
+                best = Some((used, slot, first));
+            }
         }
-        self.upper = longest;
-        None
+    }
+    if let Some((_, slot, first)) = best {
+        return Some((slot, first));
     }
 
-    fn give(&mut self, mut first: u32, mut n: u32) {
-        if let Some((&a, &len)) = self.runs.range(..first).next_back()
-            && a + len == first
-        {
-            self.runs.remove(&a);
-            first = a;
-            n += len;
+    // 2. Straddle two occupied chunks, maximizing the less occupied side.
+    // A free run spanning more than one boundary has an empty middle
+    // chunk. With no intra-chunk fit, a qualifying run must straddle.
+    for (slot, s) in spaces.clone() {
+        if n > s.chunk_units {
+            continue;
         }
-        if let Some(len) = self.runs.remove(&(first + n)) {
-            n += len;
+        for (&first, &len) in &s.free {
+            if len < n {
+                continue;
+            }
+            let c = (first / s.chunk_units) as usize;
+            if (first + len - 1) / s.chunk_units != c as u32 + 1 {
+                continue;
+            }
+            let score = s.chunk_used[c].min(s.chunk_used[c + 1]);
+            if score > 0 && best.is_none_or(|(prev, ..)| score > prev) {
+                best = Some((score, slot, first));
+            }
         }
-        self.upper = self.upper.max(n);
-        self.runs.insert(first, n);
     }
+    if let Some((_, slot, first)) = best {
+        return Some((slot, first));
+    }
+
+    // 3. A wholly free chunk is one contiguous fit. Prefer the most
+    // recently emptied chunk while it is likely to still be mapped.
+    let mut empty: Option<(u64, u32, u32)> = None;
+    for (slot, s) in spaces.clone() {
+        if n > s.chunk_units {
+            continue;
+        }
+        for (c, &used) in s.chunk_used.iter().enumerate() {
+            if used != 0 || s.chunk_cap(c) < n {
+                continue;
+            }
+            let at = s.chunk_emptied_ms[c];
+            let score = if now_ms.saturating_sub(at) <= RECENT_EMPTY_MS { at } else { 0 };
+            if empty.is_none_or(|(prev, ..)| score > prev) {
+                empty = Some((score, slot, s.chunk_range(c).0));
+            }
+        }
+    }
+    if let Some((_, slot, first)) = empty {
+        return Some((slot, first));
+    }
+
+    // 4. For a large or fragmented request minimize new chunks, then total
+    // chunks touched. Check the run start and the first aligned alternative.
+    let mut multi: Option<((usize, usize), u32, u32)> = None;
+    for (slot, s) in spaces {
+        for (&start, &len) in &s.free {
+            if len < n {
+                continue;
+            }
+            let aligned = start.next_multiple_of(s.chunk_units);
+            let extra = (aligned > start && aligned + n <= start + len).then_some(aligned);
+            for first in std::iter::once(start).chain(extra) {
+                let a = (first / s.chunk_units) as usize;
+                let b = ((first + n - 1) / s.chunk_units) as usize;
+                let new = s.chunk_used[a..=b].iter().filter(|&&used| used == 0).count();
+                let score = (new, b - a + 1);
+                if multi.is_none_or(|(prev, ..)| score < prev) {
+                    multi = Some((score, slot, first));
+                }
+            }
+        }
+    }
+    multi.map(|(_, slot, first)| (slot, first))
 }
 
-#[cfg(test)]
-#[test]
-fn fragmented_units_keep_first_fit_after_misses_and_joins() {
-    let mut free = FreeUnits::new();
-    assert_eq!(free.take(UNITS), Some(0));
-    free.give(9, 3);
-    free.give(1, 2);
-    free.give(5, 2);
-    assert_eq!(free.take(3), Some(9));
-    assert_eq!(free.take(3), None);
-    assert_eq!(free.upper, 2);
-    free.give(3, 2);
-    assert_eq!(free.take(5), Some(1));
-    assert_eq!(free.take(1), Some(6));
-    assert_eq!(free.take(1), None);
+/// Units `[first, first + n)` free again, joined with their neighbours.
+fn give(free: &mut BTreeMap<u32, u32>, first: u32, mut n: u32) {
+    // Remove the right neighbour once, then extend the left one in place.
+    if let Some(right) = free.remove(&(first + n)) {
+        n += right;
+    }
+    if let Some((&left, width)) = free.range_mut(..first).next_back()
+        && left + *width == first
+    {
+        *width += n;
+    } else {
+        free.insert(first, n);
+    }
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -686,8 +910,8 @@ fn said_once(once: &'static std::sync::Once, text: &'static str) {
 /// replaced by the front end). Memory in the arena gets a piece: its
 /// address, which the object's +0x38 holds from now on, its bytes as they
 /// are now on their way up. None for memory outside the arena, and
-/// (counted) when the card or the range has no room: the buffer is then
-/// served from title memory as any other.
+/// (counted) when the card or the range has no room or the first upload
+/// fails: the buffer is then served from title memory as any other.
 pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) -> Option<u64> {
     if RANGE[1].load(Relaxed) == 0 {
         return None;
@@ -718,21 +942,22 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             s.release(old);
             add(REMADE, 1);
         }
-        let meeting = s.meeting(system, system + len.max(1));
-        let over = !meeting.is_empty();
-        if over {
-            add(OVER_LIVE, 1);
-            let twice: usize = meeting
-                .iter()
-                .filter_map(|a| s.pieces.get(a))
-                .map(|p| (system + len).min(p.system + p.used).saturating_sub(system.max(p.system)))
-                .max()
-                .unwrap_or(0);
-            add(OVER_BYTES, twice as u64);
-            #[cfg(feature = "diagnostics")]
-            for old in &meeting {
-                if let Some(p) = s.pieces.get(old) {
-                    made_over(*old, p, s.next_id, object, vtable, system, len, bind);
+        #[cfg(feature = "diagnostics")]
+        {
+            let meeting = s.meeting(system, system + len.max(1));
+            if !meeting.is_empty() {
+                add(OVER_LIVE, 1);
+                let twice: usize = meeting
+                    .iter()
+                    .filter_map(|a| s.pieces.get(a))
+                    .map(|p| (system + len).min(p.system + p.used).saturating_sub(system.max(p.system)))
+                    .max()
+                    .unwrap_or(0);
+                add(OVER_BYTES, twice as u64);
+                for old in &meeting {
+                    if let Some(p) = s.pieces.get(old) {
+                        made_over(*old, p, s.next_id, object, vtable, system, len, bind);
+                    }
                 }
             }
         }
@@ -747,6 +972,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             address,
             Piece {
                 id,
+                ready: len == 0,
                 slot,
                 offset,
                 len: plen,
@@ -756,7 +982,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bind,
                 kind,
                 written: false,
-                span,
+                span: span.map(Arc::new),
                 #[cfg(feature = "diagnostics")]
                 bound: false,
             },
@@ -767,14 +993,31 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         s.by_object.insert(object, address);
         (address, id)
     };
+    let uploaded = go_up(address, id, system, len, None);
+    #[cfg(feature = "diagnostics")]
+    add(MADE_US, began.elapsed().as_micros() as u64);
+    let address = initial_address(&STATE, address, id, uploaded)?;
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0);
     add(MADE_BYTES, len as u64);
-    #[cfg(feature = "diagnostics")]
-    add(MADE_US, began.elapsed().as_micros() as u64);
     Some(address)
+}
+
+/// A failed first upload must not expose old buffer contents. Preparation
+/// ran without the table lock, so the address may already have a new owner.
+fn initial_address(table: &Mutex<Option<State>>, address: u64, id: u64, uploaded: bool) -> Option<u64> {
+    if uploaded {
+        return Some(address);
+    }
+    add(REFUSED, 1);
+    let mut g = table.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = g.as_mut()
+        && s.current(address, id).is_some()
+    {
+        s.release(address);
+    }
+    None
 }
 
 /// The piece made at `address` was not used after all (the title's
@@ -806,20 +1049,20 @@ pub fn ended(object: usize, system: usize) {
     }
 }
 
-/// `len` bytes of the system copy at `system` go up to `at` bytes into the
-/// piece `id` at `address`, queued for the next submission; dropped if the
-/// piece is gone by then.
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+/// Send `len` bytes at `system` to piece `id` at `address`. Only a refill
+/// has an offset (possibly zero). Publish only if the piece is still live
+/// after preparing the upload. Returns false when nothing was queued for
+/// a nonempty range. A refill keeps its existing piece in that case.
+fn go_up(address: u64, id: u64, system: usize, len: usize, refill: Option<u64>) -> bool {
     if len == 0 {
-        return;
+        return true;
     }
-    wait_for_room(len as u64);
+    let mut reservation = reserve(&PENDING, &DRAINED, len as u64, || add(WAITS, 1));
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
-        return;
+        return false;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
@@ -833,35 +1076,31 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         add(UNREADABLE, 1);
     }
     let mut g = state();
-    let s = g.get_or_insert_with(State::default);
-    let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
-    else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
-        return;
-    };
-    let (to, offset_in) = to;
-    s.copies.push(crate::host::CopyUp {
+    let Some(s) = g.as_mut() else { return false };
+    let Some(piece) = s.pieces.get_mut(&address).filter(|p| p.id == id) else { return false };
+    let Some(destination) = s.buffers.get(&piece.slot) else { return false };
+    let copy = crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
-        to,
+        to: destination.resource.clone(),
         from: buffer,
         offset,
-        at: offset_in + at,
+        at: piece.offset + refill.unwrap_or(0),
         len: len as u64,
-    });
+    };
+    // Do not let release or reuse intervene between validation and publication.
+    reservation.publish(copy, piece.span.clone());
+    piece.queued(refill);
+    true
 }
 
-/// `LARP_PIECES_READ_IN_PLACE` (on unless `0`, `off`, `false` or `no`): a
+/// `LARP_PIECES_READ_IN_PLACE` (on unless `0`, `off` or `false`): a
 /// piece's system copy in the streaming allocator's arena is read where it
 /// is ([`read_system`]). Off, through the guarded reader alone, as before.
 /// Read once.
 fn read_in_place() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_PIECES_READ_IN_PLACE").ok().is_some_and(|v| {
-            ["0", "off", "false", "no"]
-                .iter()
-                .any(|s| v.trim().eq_ignore_ascii_case(s))
-        });
+        let on = crate::draw::opt_flag("LARP_PIECES_READ_IN_PLACE");
         if !on {
             tracing::info!("pieces: system copies are read through the kernel (LARP_PIECES_READ_IN_PLACE=0)");
         }
@@ -883,6 +1122,29 @@ enum SystemRead {
 /// The `into.len()` bytes of a piece's system copy at `system` into `into`
 /// (upload memory of ours: written, never read). Whether every byte was
 /// read, and how.
+///
+/// The system copy is memory of the streaming allocator's arena
+/// (`crate::pager`): no heap committed at its reservation and no view the
+/// runtime shows, so the guarded reader's copy in place refuses it and
+/// every piece made went through the kernel (`ReadProcessMemory`: 0.36
+/// CPU-ms a frame on the title's resource thread while a city streams in).
+/// The arena is the pager's own reservation: its pages are committed
+/// readable and writable or not committed at all, never a guard page. At a
+/// piece's making and at a vertex copy's fill the title's thread is inside
+/// the call that owns the chunk, so the pages are there, and the bytes are
+/// copied where they are (`crate::safecopy::copy_known`). The pager may
+/// still take a block back on another thread; the copy then faults, the
+/// vectored handler returns it as failed, and the guarded reader is asked
+/// as before: it reads through the kernel and writes every byte of `into`
+/// again, or says the copy is not readable, which is the pager's contract
+/// for an address gone stale. Outside the arena, and with
+/// [`read_in_place`] off, the guarded reader alone.
+///
+/// A copy not all readable goes up as zeros, every byte of `into`: either
+/// reader may have written part of it before it stopped, and the rest is
+/// whatever the upload memory held before. The piece may still be live
+/// (the read can fail for a page not there yet), and its upload is sent
+/// all the same.
 fn read_system(system: usize, into: &mut [u8]) -> (bool, SystemRead) {
     let in_arena = read_in_place() && crate::pager::in_arena(system, into.len());
     read_system_with(
@@ -898,6 +1160,10 @@ fn read_system(system: usize, into: &mut [u8]) -> (bool, SystemRead) {
     )
 }
 
+/// [`read_system`] with whether the copy lies in the arena and in place
+/// reads are on (`in_arena`), the copy in place (`in_place`: source,
+/// destination, bytes; false if it faulted, part of the destination
+/// written) and the guarded reader (`guarded`).
 fn read_system_with(
     system: usize,
     into: &mut [u8],
@@ -905,55 +1171,326 @@ fn read_system_with(
     in_place: impl FnOnce(*const u8, *mut u8, usize) -> bool,
     guarded: impl FnOnce(*const u8, &mut [u8]) -> bool,
 ) -> (bool, SystemRead) {
-    if !in_arena {
-        return (guarded(system as *const u8, into), SystemRead::Guarded);
-    }
-    if in_place(system as *const u8, into.as_mut_ptr(), into.len()) {
+    let how = if !in_arena {
+        SystemRead::Guarded
+    } else if in_place(system as *const u8, into.as_mut_ptr(), into.len()) {
         return (true, SystemRead::InPlace);
+    } else {
+        SystemRead::Faulted
+    };
+    let read = guarded(system as *const u8, into);
+    if !read {
+        // Never part of a copy beside what the upload memory held before.
+        into.fill(0);
     }
-    (guarded(system as *const u8, into), SystemRead::Faulted)
+    (read, how)
 }
 
-/// Waits, if upload bytes over the bound wait for a submission, until one
-/// took them (at most a second, counted); then counts `len` with them.
-fn wait_for_room(len: u64) {
-    let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
-    if busy(&g) {
-        add(WAITS, 1);
+/// Only queued bytes leave with a drain. Other producers may still be
+/// preparing uploads outside both locks (#3009).
+struct PendingUploads<R = ID3D12Resource, S = crate::sparse::Span> {
+    copies: Vec<crate::host::CopyUp<R>>,
+    // A resource reference alone cannot prevent an unsent mapping from
+    // disappearing when a piece is released before the first drain.
+    holds: Vec<Arc<S>>,
+    preparing: u64,
+    queued: u64,
+}
+
+impl<R, S> PendingUploads<R, S> {
+    const fn new() -> Self {
+        Self { copies: Vec::new(), holds: Vec::new(), preparing: 0, queued: 0 }
+    }
+
+    fn outstanding(&self) -> u64 {
+        self.preparing.saturating_add(self.queued)
+    }
+
+    fn busy(&self, len: u64) -> bool {
+        let pending = self.outstanding();
+        pending != 0 && pending.saturating_add(len) > MOST
+    }
+}
+
+/// Declared before the final table guard in go_up. A stale piece, failed
+/// upload or unwind cancels the charge after releasing both locks.
+struct PreparingGuard<'a, R, S> {
+    pending: &'a Mutex<PendingUploads<R, S>>,
+    drained: &'a Condvar,
+    len: u64,
+}
+
+impl<R, S> PreparingGuard<'_, R, S> {
+    fn publish(&mut self, copy: crate::host::CopyUp<R>, hold: Option<Arc<S>>) {
+        debug_assert_eq!(self.len, copy.len);
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        // Reserve both before appending either, so unwind cannot leave an
+        // uncharged copy or a copy without its sparse mapping.
+        p.copies.reserve(1);
+        if let Some(span) = hold {
+            p.holds.reserve(1);
+            p.holds.push(span);
+        }
+        p.copies.push(copy);
+        p.preparing -= self.len;
+        p.queued += self.len;
+        self.len = 0;
+    }
+}
+
+impl<R, S> Drop for PreparingGuard<'_, R, S> {
+    fn drop(&mut self) {
+        if self.len != 0 {
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).preparing -= self.len;
+            self.drained.notify_all();
+        }
+    }
+}
+
+fn reserve<'a, R, S>(
+    pending: &'a Mutex<PendingUploads<R, S>>,
+    drained: &'a Condvar,
+    len: u64,
+    on_wait: impl FnOnce(),
+) -> PreparingGuard<'a, R, S> {
+    let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+    if p.busy(len) {
+        on_wait();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while busy(&g) {
+        while p.busy(len) {
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 add(WAIT_TIMEOUTS, 1);
                 break;
             }
-            g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+            p = drained.wait_timeout(p, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    g.get_or_insert_with(State::default).bytes += len;
+    p.preparing += len;
+    PreparingGuard { pending, drained, len }
 }
 
-fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
+fn try_settle(table: &Mutex<Option<State>>) {
+    let mut g = match table.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::WouldBlock) => return,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    };
+    if let Some(s) = g.as_mut() {
+        s.settle();
     }
 }
 
-/// The copies waiting for the submission about to start (`Host::pieces_send`,
-/// ahead of its lists).
-pub(crate) fn take() -> Vec<crate::host::CopyUp> {
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
-    s.settle();
-    let copies = std::mem::take(&mut s.copies);
-    let had = s.bytes;
-    s.bytes = 0;
-    drop(g);
-    if had != 0 {
-        DRAINED.notify_all();
+/// Take every copy published before the swap, even if maintenance had
+/// to skip a busy piece table. The caller returns empty scratch vectors.
+pub(crate) fn take_into(copies: &mut Vec<crate::host::CopyUp>, holds: &mut Vec<Arc<crate::sparse::Span>>) {
+    drain_into(&STATE, &PENDING, &DRAINED, copies, holds);
+}
+
+fn drain_into<R, S>(
+    table: &Mutex<Option<State>>,
+    pending: &Mutex<PendingUploads<R, S>>,
+    drained: &Condvar,
+    copies: &mut Vec<crate::host::CopyUp<R>>,
+    holds: &mut Vec<Arc<S>>,
+) {
+    debug_assert!(copies.is_empty() && holds.is_empty());
+    try_settle(table);
+    let bytes = {
+        let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::swap(copies, &mut p.copies);
+        std::mem::swap(holds, &mut p.holds);
+        std::mem::take(&mut p.queued)
+    };
+    if bytes != 0 {
+        drained.notify_all();
     }
-    copies
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    type Queue = PendingUploads<u64, ()>;
+
+    fn copy(from: u64, len: u64) -> crate::host::CopyUp<u64> {
+        crate::host::CopyUp { class: crate::host::CopyClass::Pieces, to: 42, from, offset: 0, at: 0, len }
+    }
+
+    #[test]
+    fn submission_only_releases_queued_bytes_while_producer_prepares() {
+        let pending = Mutex::new(Queue::new());
+        let drained = Condvar::new();
+        let slow = reserve(&pending, &drained, 192 << 20, || unreachable!());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut fast = reserve(&pending, &drained, 64 << 20, || unreachable!());
+                fast.publish(copy(1, 64 << 20), None);
+                {
+                    let p = pending.lock().unwrap();
+                    assert_eq!(p.outstanding(), MOST);
+                    assert!(p.busy(1));
+                }
+                let mut copies = Vec::new();
+                for bytes in [64 << 20, 0] {
+                    drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut Vec::new());
+                    assert_eq!(copies.drain(..).map(|c| c.len).sum::<u64>(), bytes);
+                }
+                let p = pending.lock().unwrap();
+                assert_eq!(p.outstanding(), 192 << 20);
+                assert!(!p.busy(64 << 20));
+                assert!(p.busy((64 << 20) + 1));
+                assert!(p.busy(u64::MAX));
+            });
+        });
+        drop(slow);
+        assert_eq!(pending.lock().unwrap().outstanding(), 0);
+    }
+
+    #[test]
+    fn cancellation_wakes_blocked_producer_on_oom_stale_piece_and_unwind() {
+        for reason in ["oom", "stale", "panic"] {
+            let pending = Mutex::new(Queue::new());
+            let drained = Condvar::new();
+            let (waiting, ready) = mpsc::channel();
+            let (done, woke) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let guard = reserve(&pending, &drained, MOST, || unreachable!());
+                scope.spawn(|| {
+                    let _next = reserve(&pending, &drained, 1, || waiting.send(()).unwrap());
+                    done.send(()).unwrap();
+                });
+                ready.recv_timeout(Duration::from_secs(2)).unwrap();
+                let result = std::panic::catch_unwind(move || {
+                    let _guard = guard;
+                    if reason == "oom" {
+                        return;
+                    }
+                    let table = Mutex::new(State::default());
+                    let mut s = table.lock().unwrap();
+                    tests::insert(&mut s, UNIT, 0, 1);
+                    s.release(UNIT);
+                    tests::insert(&mut s, UNIT, 0, 1);
+                    s.pieces.get_mut(&UNIT).unwrap().id = UNIT + 1;
+                    assert!(s.current(UNIT, UNIT).is_none());
+                    assert!(s.current(UNIT, UNIT + 1).is_some());
+                    if reason == "panic" {
+                        panic!("cancel during preparation");
+                    }
+                });
+                assert_eq!(result.is_err(), reason == "panic");
+                woke.recv_timeout(Duration::from_millis(750)).unwrap();
+            });
+            let p = pending.lock().unwrap();
+            assert_eq!((p.preparing, p.queued), (0, 0));
+            assert!(p.copies.is_empty() && p.holds.is_empty());
+        }
+    }
+
+    #[test]
+    fn lone_oversize_and_soft_timeout_keep_later_batch_charged() {
+        let pending = Mutex::new(Queue::new());
+        let drained = Condvar::new();
+        let slow = reserve(&pending, &drained, MOST + 1, || unreachable!());
+        let mut copies = Vec::new();
+        drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut Vec::new());
+        assert!(copies.is_empty());
+        let start = Instant::now();
+        let mut later = reserve(&pending, &drained, 1, || {});
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        later.publish(copy(1, 1), None);
+        drop(slow);
+        assert_eq!(pending.lock().unwrap().outstanding(), 1);
+        assert!(pending.lock().unwrap().busy(MOST));
+        drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut Vec::new());
+        assert_eq!(copies[0].len, 1);
+        assert_eq!(pending.lock().unwrap().outstanding(), 0);
+    }
+
+    #[test]
+    fn paused_table_owner_cannot_block_ready_drain_and_late_publication() {
+        let mut s = State::default();
+        s.resting.push_back((0, Rest::Units(0, 0, 1, None)));
+        s.resting.push_back((u64::MAX, Rest::Units(0, 1, 1, None)));
+        let table = Mutex::new(Some(s));
+        let pending = Mutex::new(Queue::new());
+        let drained = Condvar::new();
+        reserve(&pending, &drained, 7, || unreachable!()).publish(copy(1, 7), None);
+        let (sent, received) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let mut late = reserve(&pending, &drained, 9, || unreachable!());
+            let g = table.lock().unwrap();
+            scope.spawn(|| {
+                let mut copies = Vec::with_capacity(16);
+                drain_into(&table, &pending, &drained, &mut copies, &mut Vec::new());
+                sent.send(copies).unwrap();
+            });
+            // A blocking maintenance lock would time out here. Unwinding
+            // releases the table before the scope joins its worker.
+            let first = received.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(first.len(), 1);
+            assert_eq!((first[0].from, first[0].len), (1, 7));
+            assert_eq!(g.as_ref().unwrap().resting.len(), 2);
+            assert_eq!(pending.lock().unwrap().outstanding(), 9);
+            late.publish(copy(2, 9), None);
+            drop(g);
+        });
+        let mut copies = Vec::new();
+        drain_into(&table, &pending, &drained, &mut copies, &mut Vec::new());
+        assert_eq!(copies.len(), 1);
+        assert_eq!((copies[0].from, copies[0].len), (2, 9));
+        assert!(copies.capacity() >= 16);
+        assert_eq!(pending.lock().unwrap().outstanding(), 0);
+        let g = table.lock().unwrap();
+        let resting = &g.as_ref().unwrap().resting;
+        assert_eq!(resting.len(), 1);
+        assert_eq!(resting[0].0, u64::MAX);
+    }
+
+    #[test]
+    fn empty_drain_reclaims_finished_releases_without_another_make() {
+        let mut s = State::default();
+        for first in 0..2048 {
+            s.resting.push_back((0, Rest::Units(0, first, 1, None)));
+        }
+        let table = Mutex::new(Some(s));
+        let pending = Mutex::new(Queue::new());
+        let mut copies = Vec::new();
+        drain_into(&table, &pending, &Condvar::new(), &mut copies, &mut Vec::new());
+        assert!(copies.is_empty());
+        assert!(table.lock().unwrap().as_ref().unwrap().resting.is_empty());
+    }
+
+    #[test]
+    fn released_sparse_mapping_survives_reuse_and_fifo_drain_until_retirement() {
+        let pending = Mutex::new(Queue::new());
+        let drained = Condvar::new();
+        let old = Arc::new(());
+        let mapping = Arc::downgrade(&old);
+        let new = Arc::new(());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                reserve(&pending, &drained, 8, || unreachable!()).publish(copy(1, 8), Some(old.clone()));
+            });
+        });
+        drop(old); // Last logical piece released and settled before the first drain.
+        assert_eq!(mapping.strong_count(), 1);
+        reserve(&pending, &drained, 4, || unreachable!()).publish(copy(2, 4), Some(new.clone()));
+        assert_eq!(pending.lock().unwrap().queued, 12);
+        let (mut copies, mut holds) = (Vec::new(), Vec::new());
+        drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut holds);
+        assert_eq!(copies.iter().map(|c| (c.to, c.from, c.len)).collect::<Vec<_>>(), [(42, 1, 8), (42, 2, 4)]);
+        assert_eq!(pending.lock().unwrap().outstanding(), 0);
+        assert_eq!(holds.len(), 2);
+        assert!(Arc::ptr_eq(&holds[1], &new));
+        drop(copies);
+        assert_eq!(mapping.strong_count(), 1);
+        drop(holds); // Completion releases the retired batch.
+        assert!(mapping.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&new), 1);
+    }
 }
 
 /// The title finished writing a vertex copy whose vertex buffer uses `len`
@@ -987,7 +1524,7 @@ pub(crate) fn filled(system: usize, len: usize) {
         add(FILLS_NO_PIECE, 1);
     }
     for (address, id, from, n, at) in found {
-        go_up(address, id, from, n, at);
+        go_up(address, id, from, n, Some(at));
         add(FILLS, 1);
         add(FILL_BYTES, n as u64);
     }
@@ -1001,9 +1538,469 @@ pub(crate) fn released(system: usize, len: usize) {
     }
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    for address in s.meeting(system, system + len.max(1)) {
+    for address in s.take_for_release(system, system + len.max(1)) {
         s.release(address);
         add(RELEASED, 1);
+    }
+}
+
+#[cfg(test)]
+mod system_read_tests {
+    use super::*;
+
+    fn source(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i ^ (i >> 8) ^ 0x5a) as u8).collect()
+    }
+
+    #[test]
+    fn a_system_copy_in_the_arena_is_copied_where_it_is_and_the_kernel_is_not_asked() {
+        let src = source(5000);
+        let mut into = vec![0xccu8; src.len()];
+        let how = read_system_with(
+            src.as_ptr() as usize,
+            &mut into,
+            true,
+            |from, to, len| {
+                assert_eq!((from, len), (src.as_ptr(), src.len()));
+                // SAFETY: the test's buffers, `len` bytes each.
+                unsafe { std::ptr::copy_nonoverlapping(from, to, len) };
+                true
+            },
+            |_, _| panic!("the guarded reader was asked for a copy read in place"),
+        );
+        assert_eq!(how, (true, SystemRead::InPlace));
+        assert_eq!(into, src);
+    }
+
+    #[test]
+    fn a_fault_in_place_asks_the_guarded_reader_which_writes_every_byte_again() {
+        let src = source(5000);
+        let mut into = vec![0xccu8; src.len()];
+        let how = read_system_with(
+            src.as_ptr() as usize,
+            &mut into,
+            true,
+            |_, to, len| {
+                // Part of the destination is written before the fault.
+                // SAFETY: the test's destination, `len` bytes.
+                unsafe { std::ptr::write_bytes(to, 0xee, len / 2) };
+                false
+            },
+            |from, into| {
+                // SAFETY: the test's source, as long as `into`.
+                into.copy_from_slice(unsafe { std::slice::from_raw_parts(from, into.len()) });
+                true
+            },
+        );
+        assert_eq!(how, (true, SystemRead::Faulted));
+        assert_eq!(into, src, "bytes written before the fault are left in the upload");
+    }
+
+    /// A copy that faults in place after part of it is written, with the
+    /// guarded reader failing too after part of it: nothing of either part
+    /// and nothing the upload memory held before is left, and the upload
+    /// of the piece, still live, is published with zeros.
+    #[test]
+    fn a_copy_neither_reader_can_read_goes_up_as_zeros_for_a_piece_still_live() {
+        let src = source(5000);
+        // Upload memory used before.
+        let mut into = vec![0xddu8; src.len()];
+        let pending = Mutex::new(PendingUploads::<u64, ()>::new());
+        let drained = Condvar::new();
+        let mut reservation = reserve(&pending, &drained, src.len() as u64, || unreachable!());
+        let how = read_system_with(
+            src.as_ptr() as usize,
+            &mut into,
+            true,
+            |from, to, len| {
+                // SAFETY: the test's buffers, `len` bytes each.
+                unsafe { std::ptr::copy_nonoverlapping(from, to, len / 2) };
+                false
+            },
+            |_, into| {
+                let part = into.len() / 4;
+                into[..part].fill(0xee);
+                false
+            },
+        );
+        assert_eq!(how, (false, SystemRead::Faulted));
+        assert_eq!(into, vec![0u8; src.len()], "part of a copy, or bytes of an earlier upload, would go up");
+        // The piece is still live: its upload is published, as `go_up` does.
+        let copy = crate::host::CopyUp { class: crate::host::CopyClass::Pieces, to: 42, from: 7, offset: 0, at: 0, len: src.len() as u64 };
+        reservation.publish(copy, None);
+        drop(reservation);
+        let (mut copies, mut holds) = (Vec::new(), Vec::new());
+        drain_into(&Mutex::new(None), &pending, &drained, &mut copies, &mut holds);
+        assert_eq!(copies.iter().map(|c| (c.to, c.from, c.len)).collect::<Vec<_>>(), [(42, 7, src.len() as u64)]);
+        assert_eq!(into, vec![0u8; src.len()]);
+        // The guarded reader alone, failing after part of it: zeros too.
+        into.fill(0xdd);
+        let how = read_system_with(
+            src.as_ptr() as usize,
+            &mut into,
+            false,
+            |_, _, _| panic!("read in place outside the arena"),
+            |_, into| {
+                into[..100].fill(0xee);
+                false
+            },
+        );
+        assert_eq!(how, (false, SystemRead::Guarded));
+        assert_eq!(into, vec![0u8; src.len()]);
+    }
+
+    #[test]
+    fn outside_the_arena_or_switched_off_only_the_guarded_reader_reads() {
+        let src = source(300);
+        let mut into = vec![0u8; src.len()];
+        for readable in [true, false] {
+            let how = read_system_with(
+                src.as_ptr() as usize,
+                &mut into,
+                false,
+                |_, _, _| panic!("read in place outside the arena"),
+                |from, into| {
+                    assert_eq!(from, src.as_ptr());
+                    into.copy_from_slice(&src);
+                    readable
+                },
+            );
+            assert_eq!(how, (readable, SystemRead::Guarded));
+            // Readable: the bytes. Not: zeros, whatever the reader left.
+            assert_eq!(into, if readable { src.clone() } else { vec![0u8; src.len()] });
+        }
+        // (No arena is open in a test process: the real reader goes the
+        // same way.)
+        into.fill(0);
+        assert_eq!(read_system(src.as_ptr() as usize, &mut into), (true, SystemRead::Guarded));
+        assert_eq!(into, src);
+    }
+
+    /// With the real copies on real pages, as the pager leaves them: read
+    /// in place while committed; a page decommitted under the copy faults
+    /// into the kernel's read, which fails without a crash; committed
+    /// again, the next read is in place again.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn decommitted_pages_fault_into_the_kernels_read_and_the_next_copy_is_in_place_again() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        let real = |system: usize, into: &mut [u8]| {
+            read_system_with(system, into, true, crate::safecopy::copy_known, crate::host::read_title)
+        };
+        // SAFETY: three pages of our own, reserved and committed.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!base.is_null());
+        let src = source(3 * PAGE);
+        // SAFETY: the pages just committed.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), base, src.len()) };
+        let mut into = vec![0xccu8; 3 * PAGE];
+        assert_eq!(real(base as usize, &mut into), (true, SystemRead::InPlace));
+        assert_eq!(into, src);
+        // An unaligned part that ends inside the last page.
+        let mut part = vec![0u8; PAGE + 123];
+        assert_eq!(real(base as usize + 1000, &mut part), (true, SystemRead::InPlace));
+        assert_eq!(part, src[1000..1000 + PAGE + 123]);
+
+        // The pager takes the middle page back.
+        // SAFETY: a page of our allocation.
+        assert_ne!(unsafe { VirtualFree(base.add(PAGE).cast(), PAGE, MEM_DECOMMIT) }, 0);
+        assert_eq!(real(base as usize, &mut into), (false, SystemRead::Faulted));
+        assert_eq!(into, vec![0u8; 3 * PAGE], "the page read before the fault is left in the upload");
+        // What lies before the page is still read in place.
+        let mut first = vec![0u8; PAGE];
+        assert_eq!(real(base as usize, &mut first), (true, SystemRead::InPlace));
+        assert_eq!(first, src[..PAGE]);
+
+        // Committed again (zeros): readable in place.
+        // SAFETY: the page decommitted above, inside our reservation.
+        assert!(!unsafe { VirtualAlloc(base.add(PAGE).cast(), PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        assert_eq!(real(base as usize, &mut into), (true, SystemRead::InPlace));
+        assert_eq!(into[..PAGE], src[..PAGE]);
+        assert_eq!(into[PAGE..2 * PAGE], [0u8; PAGE]);
+        assert_eq!(into[2 * PAGE..], src[2 * PAGE..]);
+        // SAFETY: our whole allocation, released once.
+        assert_ne!(unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) }, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_size_for_selects_2mib_on_tight_and_honors_valid_overrides() {
+        for (tight, default) in [(true, 2 << 20), (false, 4 << 20)] {
+            assert_eq!(chunk_size_for(tight, None), default);
+            for (raw, mib) in [("1", 1), ("2", 2), ("4", 4), (" 2 ", 2)] {
+                let chunk = chunk_size_for(tight, parse_chunk_override(raw));
+                assert_eq!(chunk, mib << 20);
+                assert!(chunk.is_multiple_of(64 << 10) && LARGE.is_multiple_of(chunk));
+                let space = Space::new(chunk);
+                let last = space.chunk_used.len() - 1;
+                assert_eq!(space.chunk_cap(last), ((chunk - TAIL) / UNIT) as u32);
+                assert_eq!(space.chunk_range(last).1, UNITS);
+            }
+            for invalid in ["", "0", "3", "8", "16", "-1", "2MB"] {
+                assert_eq!(parse_chunk_override(invalid), None);
+                assert_eq!(chunk_size_for(tight, parse_chunk_override(invalid)), default);
+            }
+        }
+    }
+
+    fn pick(s: &Space, n: u32, now_ms: u64) -> Option<u32> {
+        pick_place(std::iter::once((0, s)), n, now_ms).map(|(_, first)| first)
+    }
+
+    #[test]
+    fn fullest_chunk_first_packs_occupied_before_unmapped_and_drains_sparse_chunks() {
+        let mut s = Space::new(CHUNK_TIGHT);
+        let u = s.chunk_units;
+        let piece = u / 10;
+        s.take(0, piece);
+        s.take(2 * u, u - 2 * piece);
+        for expected in [3 * u - 2 * piece, 3 * u - piece] {
+            let first = pick(&s, piece, 100).unwrap();
+            assert_eq!(first, expected);
+            s.take(first, piece);
+        }
+        assert_eq!(pick(&s, piece, 100), Some(piece));
+        assert_eq!(&s.chunk_used[..3], &[piece, 0, u]);
+
+        // The last old piece can settle without a new piece pinning chunk 0.
+        s.release(0, piece, 100);
+        assert_eq!(s.chunk_used[0], 0);
+        s.release(3 * u - piece, piece, 200);
+        assert_eq!(pick(&s, piece, 1000), Some(3 * u - piece));
+    }
+
+    #[test]
+    fn fullest_fit_across_slots_can_start_inside_a_run_but_never_crosses_a_boundary() {
+        let mut low = Space::new(CHUNK_TIGHT);
+        let mut high = Space::new(CHUNK_TIGHT);
+        let u = low.chunk_units;
+        low.take(0, 1);
+        high.take(u + 32, u - 32);
+        assert_eq!(pick_place([(1, &low), (5, &high)].into_iter(), 32, 100), Some((5, u)));
+        assert_eq!(pick(&high, 33, 100), Some(0));
+        // Two separate holes are not one contiguous fit.
+        high.release(u + 64, 16, 100);
+        assert_eq!(pick(&high, 40, 100), Some(0));
+    }
+
+    #[test]
+    fn straddle_only_when_no_intra_chunk_fit_and_prefer_the_fuller_pair() {
+        let mut s = Space::new(CHUNK_TIGHT);
+        let u = s.chunk_units;
+        s.take(0, u - 4);
+        s.take(u + 4, u - 4);
+        s.take(2 * u, u - 4);
+        s.take(3 * u + 4, u - 4);
+        s.release(8, 6, 10);
+        assert_eq!(pick(&s, 8, 100), Some(3 * u - 4));
+        s.release(32, 8, 10);
+        assert_eq!(pick(&s, 8, 100), Some(32));
+        assert_eq!(pick(&s, 9, 100), Some(4 * u));
+    }
+
+    #[test]
+    fn empty_chunk_prefers_recently_emptied_within_idle_window() {
+        let mut s = Space::new(CHUNK_TIGHT);
+        let u = s.chunk_units;
+        for (c, at) in [(1, 900), (2, 1000)] {
+            s.take(c * u, 1);
+            s.release(c * u, 1, at);
+        }
+        assert_eq!(pick(&s, u, 1100), Some(2 * u));
+        assert_eq!(pick(&s, u, 1450), Some(2 * u));
+        assert_eq!(pick(&s, u, 1451), Some(0));
+        s.take(2 * u, 1);
+        assert_eq!(s.chunk_emptied_ms[2], 0);
+    }
+
+    #[test]
+    fn multi_chunk_piece_aligns_to_chunk_boundary_to_avoid_extra_chunk() {
+        let mut s = Space::new(CHUNK_TIGHT);
+        let u = s.chunk_units;
+        let start = 3 * u / 4;
+        let n = 5 * u / 4;
+        s.take(0, start);
+        s.take(start + 3 * u, UNITS - (start + 3 * u));
+        // 1.5 + 2.5 MiB ends exactly at 4 MiB and needs just one new chunk.
+        assert_eq!(pick(&s, n, 100), Some(start));
+        // One unit later would touch three chunks with the same two new maps.
+        s.take(start, 1);
+        assert_eq!(pick(&s, n, 100), Some(u));
+    }
+
+    #[test]
+    fn run_edges_and_bridges_preserve_free_units() {
+        let mut free = BTreeMap::from([(2, 8), (14, 4)]);
+        take_range(&mut free, 2, 3);
+        assert_eq!(free, BTreeMap::from([(5, 5), (14, 4)]));
+        take_range(&mut free, 14, 4);
+        take_range(&mut free, 8, 2);
+        assert_eq!(free, BTreeMap::from([(5, 3)]));
+        give(&mut free, 2, 3);
+        give(&mut free, 14, 4);
+        give(&mut free, 8, 6);
+        assert_eq!(free, BTreeMap::from([(2, 16)]));
+    }
+
+    #[test]
+    fn take_range_splits_middle_of_free_run_and_rollback_restores_chunk_used() {
+        let mut s = Space::new(CHUNK_TIGHT);
+        s.take(32768, UNITS - 32768);
+        s.take(8192, 4096);
+        assert_eq!(s.free, BTreeMap::from([(0, 8192), (12288, 20480)]));
+        assert_eq!(s.chunk_used[1], 4096);
+        s.release(8192, 4096, 0);
+        assert_eq!(s.free, BTreeMap::from([(0, 32768)]));
+        assert_eq!(s.chunk_used[1], 0);
+        assert_eq!(s.chunk_emptied_ms[1], 0);
+
+        s.take(8191, 8194);
+        assert_eq!(&s.chunk_used[..3], &[1, 8192, 1]);
+        s.release(8191, 8194, 0);
+        assert_eq!(&s.chunk_used[..3], &[0; 3]);
+        assert_eq!(&s.chunk_emptied_ms[..3], &[0; 3]);
+        assert_eq!(s.free, BTreeMap::from([(0, 32768)]));
+    }
+
+    pub(super) fn insert(s: &mut State, address: u64, system: usize, used: usize) {
+        s.pieces.insert(
+            address,
+            Piece {
+                id: address,
+                ready: true,
+                slot: 0,
+                offset: address,
+                len: (used as u64).max(1).next_multiple_of(UNIT),
+                system,
+                used,
+                object: address as usize,
+                bind: 0,
+                kind: Kind::Placed,
+                written: false,
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            },
+        );
+        s.by_object.insert(address as usize, address);
+        for part in system / REACH..=(system + used.max(1) - 1) / REACH {
+            s.by_system.entry(part).or_default().push(address);
+        }
+    }
+
+    #[test]
+    fn pending_piece_can_be_retired_but_not_aliased() {
+        let mut s = State::default();
+        insert(&mut s, UNIT, REACH, 32);
+        s.pieces.get_mut(&UNIT).unwrap().ready = false;
+        assert!(s.alias(UNIT as usize).is_none());
+        assert_eq!(s.by_object.get(&(UNIT as usize)), Some(&UNIT));
+        s.pieces.get_mut(&UNIT).unwrap().queued(Some(0));
+        assert!(s.alias(UNIT as usize).is_none());
+        s.pieces.get_mut(&UNIT).unwrap().queued(None);
+        assert_eq!(s.alias(UNIT as usize).unwrap().0, UNIT);
+        s.pieces.get_mut(&UNIT).unwrap().queued(Some(16));
+        assert_eq!(s.alias(UNIT as usize).unwrap().0, UNIT);
+    }
+
+    #[test]
+    fn failed_initial_upload_retires_only_the_piece_that_failed() {
+        let mut s = State::default();
+        insert(&mut s, UNIT, REACH - 1, 2);
+        let p = s.pieces.get_mut(&UNIT).unwrap();
+        p.ready = false;
+        p.queued(Some(0)); // A refill was published before the initial allocation failed.
+        assert!(s.alias(UNIT as usize).is_none());
+        let started = crate::host::submissions().0;
+        let table = Mutex::new(Some(s));
+        assert_eq!(initial_address(&table, UNIT, UNIT, false), None);
+        {
+            let mut g = table.lock().unwrap();
+            let s = g.as_mut().unwrap();
+            assert!(s.pieces.is_empty() && s.by_object.is_empty() && s.by_system.is_empty());
+            assert_eq!(s.resting.len(), 1);
+            let (until, rest) = s.resting.front().unwrap();
+            assert!(*until >= started);
+            assert!(matches!(rest, Rest::Units(0, 1, 1, None)));
+            insert(s, UNIT, REACH, 32);
+            s.pieces.get_mut(&UNIT).unwrap().id = UNIT + 1;
+        }
+        // An older completion must not release a replacement at the same address.
+        assert_eq!(initial_address(&table, UNIT, UNIT, false), None);
+        assert_eq!(initial_address(&table, UNIT, UNIT + 1, true), Some(UNIT));
+        let g = table.lock().unwrap();
+        let s = g.as_ref().unwrap();
+        assert!(s.current(UNIT, UNIT + 1).is_some());
+        assert_eq!(s.by_object.get(&(UNIT as usize)), Some(&UNIT));
+        assert_eq!(s.meeting(REACH, REACH + 32), [UNIT]);
+        assert_eq!(s.resting.len(), 1);
+    }
+
+    #[test]
+    fn whole_pages_are_taken_once_in_address_order() {
+        let mut s = State::default();
+        insert(&mut s, 3 * UNIT, REACH - 1, 2);
+        insert(&mut s, UNIT, 2 * REACH - 1, 2);
+        insert(&mut s, 2 * UNIT, 2 * REACH, 0);
+        insert(&mut s, 4 * UNIT, 3 * REACH, 1);
+        let expected = s.meeting(REACH, 3 * REACH);
+        assert_eq!(expected, [UNIT, 2 * UNIT, 3 * UNIT]);
+        let taken = s.take_for_release(REACH, 3 * REACH);
+        assert_eq!(taken, expected);
+        assert!(!s.by_system.contains_key(&1));
+        assert!(!s.by_system.contains_key(&2));
+        assert_eq!(s.by_system[&0], [3 * UNIT]);
+        for address in taken {
+            s.release(address);
+        }
+        assert!(!s.by_system.contains_key(&0));
+        assert_eq!(s.by_system[&3], [4 * UNIT]);
+        assert_eq!(s.by_object.len(), 1);
+        let units: Vec<_> = s
+            .resting
+            .iter()
+            .map(|(_, rest)| match rest {
+                Rest::Units(_, first, _, _) => *first,
+                Rest::Own(_) => panic!("expected a piece of the shared buffer"),
+            })
+            .collect();
+        assert_eq!(units, [1, 2, 3]);
+    }
+
+    #[test]
+    fn partial_page_release_preserves_unrelated_pieces() {
+        let mut s = State::default();
+        insert(&mut s, UNIT, 0, 4096);
+        insert(&mut s, 32 * UNIT, 4096, 4096);
+        insert(&mut s, 64 * UNIT, 8192, 4096);
+        assert_eq!(s.take_for_release(0, 4096), [UNIT]);
+        assert_eq!(s.take_for_release(8192, REACH), [64 * UNIT]);
+        assert_eq!(s.take_for_release(4096, 8192), [32 * UNIT]);
+        assert_eq!(s.by_system[&0], [UNIT, 32 * UNIT, 64 * UNIT]);
+    }
+
+    #[test]
+    fn dense_and_empty_pages_select_the_same_pieces_as_meeting() {
+        let mut s = State::default();
+        for i in (0..2048).rev() {
+            insert(&mut s, (i as u64 + 1) * UNIT, REACH + 32 * i, 32);
+        }
+        let expected = s.meeting(0, 3 * REACH);
+        assert_eq!(expected.len(), 2048);
+        assert_eq!(s.take_for_release(0, 3 * REACH), expected);
+        assert!(s.by_system.is_empty());
+        for address in expected {
+            s.release(address);
+        }
+        assert_eq!(s.resting.len(), 2048);
+        assert!(s.take_for_release(0, 3 * REACH).is_empty());
     }
 }
 
@@ -1202,11 +2199,11 @@ pub fn alias_source(object: usize, size: u64) -> Option<u64> {
     }
     let g = state();
     let s = g.as_ref()?;
-    let Some(&address) = s.by_object.get(&object) else {
+    let Some((address, piece)) = s.alias(object) else {
         add(ALIAS_NO_PIECE, 1);
         return None;
     };
-    if s.at(address).is_some_and(|(a, p)| address - a + size > p.len) {
+    if size > piece.len {
         add(ALIAS_PAST_END, 1);
     }
     Some(address)
@@ -1238,6 +2235,7 @@ mod at {
     pub(super) const MADE_BYTES: usize = 3;
     #[cfg(feature = "diagnostics")]
     pub(super) const MADE_US: usize = 4;
+    #[cfg(feature = "diagnostics")]
     pub(super) const OVER_LIVE: usize = 5;
     pub(super) const REFUSED: usize = 6;
     pub(super) const NO_SLOT: usize = 7;
@@ -1274,6 +2272,7 @@ mod at {
     pub(super) const UPLOADED: usize = 48;
     pub(super) const UPLOADED_BYTES: usize = 49;
     pub(super) const REMADE: usize = 50;
+    #[cfg(feature = "diagnostics")]
     pub(super) const OVER_BYTES: usize = 51;
     pub(super) const ENDED: usize = 52;
     pub(super) const ENDED_NO_PIECE: usize = 53;
@@ -1467,16 +2466,16 @@ pub(crate) fn report(frames: f64) {
     let c: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
     let per = |i: usize| c[i] as f64 / frames;
     let mb = |i: usize| c[i] as f64 / 1e6 / frames;
-    let (live, live_bytes, large, own, resting, waiting) = state().as_ref().map_or((0, 0, 0, 0, 0, 0), |s| {
+    let (live, live_bytes, large, own, resting) = state().as_ref().map_or((0, 0, 0, 0, 0), |s| {
         (
             s.pieces.len(),
             s.pieces.values().map(|p| p.len).sum::<u64>(),
-            s.buffers.values().filter(|b| b.free.is_some()).count(),
-            s.buffers.values().filter(|b| b.free.is_none()).count(),
+            s.buffers.values().filter(|b| b.space.is_some()).count(),
+            s.buffers.values().filter(|b| b.space.is_none()).count(),
             s.resting.len(),
-            s.bytes,
         )
     });
+    let waiting = PENDING.lock().unwrap_or_else(|e| e.into_inner()).outstanding();
     tracing::debug!(
         "  pieces per frame: made {:.2} placed, {:.2} vertex copies, {:.2} other ({:.2} MB, {:.2} ms on the making \
          threads); vertex copies' fills {:.2} ({:.3} MB), fills with no piece {:.2}; copies sent up {:.2} ({:.2} MB); \
@@ -1523,10 +2522,10 @@ pub(crate) fn report(frames: f64) {
     let mib = |b: u64| b as f64 / (1 << 20) as f64;
     // What the live pieces would hold with memory in steps of each size:
     // the steps any piece lies on (the pieces are in address order).
-    const STEPS: [u64; 4] = [64 << 10, 256 << 10, 1 << 20, 4 << 20];
-    let on_steps: [u64; 4] = state().as_ref().map_or([0; 4], |s| {
-        let mut held = [0u64; 4];
-        let mut next = [0u64; 4];
+    const STEPS: [u64; 5] = [64 << 10, 256 << 10, 1 << 20, CHUNK_TIGHT, CHUNK_NORMAL];
+    let on_steps = state().as_ref().map_or([0; STEPS.len()], |s| {
+        let mut held = [0u64; STEPS.len()];
+        let mut next = [0u64; STEPS.len()];
         for (&address, p) in &s.pieces {
             for (i, step) in STEPS.iter().enumerate() {
                 let first = (address / step).max(next[i]);
@@ -1541,15 +2540,16 @@ pub(crate) fn report(frames: f64) {
     });
     tracing::debug!(
         "  pieces, the large buffers as reserved buffers with memory where pieces lie (tiled resources tier {}; from \
-         tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks mapped); per frame: chunks mapped \
+         tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks of {} MiB mapped); per frame: chunks mapped \
          {:.2}, unmapped {:.2}, the copy queue told to wait for mappings {:.2}; since the start: pieces refused for \
          want of a chunk's memory {} (expected 0), large buffers made whole instead {}; the live pieces lie on {:.0} \
-         MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 4 MiB (own buffers with them)",
+         MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 2 MiB, {:.0} of 4 MiB (own buffers with them)",
         n.tier,
         n.buffers,
         mib(n.reserved),
         mib(n.held),
         n.mapped,
+        chunk_size() >> 20,
         n.maps as f64 / frames,
         n.unmaps as f64 / frames,
         per(COPY_WAITS),
@@ -1559,6 +2559,7 @@ pub(crate) fn report(frames: f64) {
         mib(on_steps[1]),
         mib(on_steps[2]),
         mib(on_steps[3]),
+        mib(on_steps[4]),
     );
     let (answered, answerers) = ANSWERED.take(frames);
     let (arena, arena_askers) = ARENA_ASKERS.take(frames);
@@ -1632,123 +2633,5 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
-    }
-}
-
-#[cfg(test)]
-mod system_read_tests {
-    use super::*;
-
-    fn source(len: usize) -> Vec<u8> {
-        (0..len).map(|i| (i ^ (i >> 8) ^ 0x5a) as u8).collect()
-    }
-
-    #[test]
-    fn a_system_copy_in_the_arena_is_copied_where_it_is_and_the_kernel_is_not_asked() {
-        let src = source(5000);
-        let mut into = vec![0xccu8; src.len()];
-        let how = read_system_with(
-            src.as_ptr() as usize,
-            &mut into,
-            true,
-            |from, to, len| {
-                assert_eq!((from, len), (src.as_ptr(), src.len()));
-                // SAFETY: the test's buffers, `len` bytes each.
-                unsafe { std::ptr::copy_nonoverlapping(from, to, len) };
-                true
-            },
-            |_, _| panic!("the guarded reader was asked for a copy read in place"),
-        );
-        assert_eq!(how, (true, SystemRead::InPlace));
-        assert_eq!(into, src);
-    }
-
-    #[test]
-    fn a_fault_in_place_asks_the_guarded_reader_which_writes_every_byte_again() {
-        let src = source(5000);
-        let mut into = vec![0xccu8; src.len()];
-        let how = read_system_with(
-            src.as_ptr() as usize,
-            &mut into,
-            true,
-            |_, to, len| {
-                // SAFETY: the test's destination, `len` bytes.
-                unsafe { std::ptr::write_bytes(to, 0xee, len / 2) };
-                false
-            },
-            |from, into| {
-                // SAFETY: the test's source, as long as `into`.
-                into.copy_from_slice(unsafe { std::slice::from_raw_parts(from, into.len()) });
-                true
-            },
-        );
-        assert_eq!(how, (true, SystemRead::Faulted));
-        assert_eq!(into, src, "bytes written before the fault are left in the upload");
-        let how = read_system_with(src.as_ptr() as usize, &mut into, true, |_, _, _| false, |_, _| false);
-        assert_eq!(how, (false, SystemRead::Faulted));
-    }
-
-    #[test]
-    fn outside_the_arena_or_switched_off_only_the_guarded_reader_reads() {
-        let src = source(300);
-        let mut into = vec![0u8; src.len()];
-        for readable in [true, false] {
-            let how = read_system_with(
-                src.as_ptr() as usize,
-                &mut into,
-                false,
-                |_, _, _| panic!("read in place outside the arena"),
-                |from, into| {
-                    assert_eq!(from, src.as_ptr());
-                    into.copy_from_slice(&src);
-                    readable
-                },
-            );
-            assert_eq!(how, (readable, SystemRead::Guarded));
-        }
-        assert_eq!(into, src);
-        into.fill(0);
-        assert_eq!(read_system(src.as_ptr() as usize, &mut into), (true, SystemRead::Guarded));
-        assert_eq!(into, src);
-    }
-
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    #[test]
-    fn decommitted_pages_fault_into_the_kernels_read_and_the_next_copy_is_in_place_again() {
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-        };
-        const PAGE: usize = 4096;
-        let real = |system: usize, into: &mut [u8]| {
-            read_system_with(system, into, true, crate::safecopy::copy_known, crate::host::read_title)
-        };
-        // SAFETY: three pages of our own, reserved and committed.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
-        assert!(!base.is_null());
-        let src = source(3 * PAGE);
-        // SAFETY: the pages just committed.
-        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), base, src.len()) };
-        let mut into = vec![0xccu8; 3 * PAGE];
-        assert_eq!(real(base as usize, &mut into), (true, SystemRead::InPlace));
-        assert_eq!(into, src);
-        let mut part = vec![0u8; PAGE + 123];
-        assert_eq!(real(base as usize + 1000, &mut part), (true, SystemRead::InPlace));
-        assert_eq!(part, src[1000..1000 + PAGE + 123]);
-
-        // SAFETY: a page of our allocation.
-        assert_ne!(unsafe { VirtualFree(base.add(PAGE).cast(), PAGE, MEM_DECOMMIT) }, 0);
-        assert_eq!(real(base as usize, &mut into), (false, SystemRead::Faulted));
-        let mut first = vec![0u8; PAGE];
-        assert_eq!(real(base as usize, &mut first), (true, SystemRead::InPlace));
-        assert_eq!(first, src[..PAGE]);
-
-        // SAFETY: the page decommitted above, inside our reservation.
-        assert!(!unsafe { VirtualAlloc(base.add(PAGE).cast(), PAGE, MEM_COMMIT, PAGE_READWRITE) }.is_null());
-        assert_eq!(real(base as usize, &mut into), (true, SystemRead::InPlace));
-        assert_eq!(into[..PAGE], src[..PAGE]);
-        assert_eq!(into[PAGE..2 * PAGE], [0u8; PAGE]);
-        assert_eq!(into[2 * PAGE..], src[2 * PAGE..]);
-        // SAFETY: our whole allocation, released once.
-        assert_ne!(unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) }, 0);
     }
 }

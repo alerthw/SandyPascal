@@ -1,94 +1,64 @@
-//! Driver workarounds for AMD Radeon (`amdxc64.dll`) DXIL compilation.
-//! Adapted from iceboerg00/larp-amd 5414ec2, LeagueRaINi larp-amd #1026,
-//! hodenbaer #1489 (44b30536), and kazin1898/Larp-Navi (GPL-3.0-or-later).
-//!
-//! Strictly gated to AMD hosts (`LARP_AMD_BRANCHES`, default on for AMD, off
-//! for NVIDIA/Intel) so non-AMD DXIL output stays bit-for-bit identical:
-//! - `branch_on_plain_conditions`: rewrites `br i1 (not c), t, f` (for both
-//!   `xor c, true` and `select c, false, true`, including nested negations) to
-//!   `br i1 c, f, t`. CFG edges and phi predecessors stay identical.
-//! - `fold_ped_search`: strictly scoped to skinning shader `dd24ff46af3ae6ee`
-//!   on AMD so RDNA drivers do not take the wrong side of the repeated count test.
+//! Radeon driver branch workarounds. Adapted from iceboerg00/larp-amd 5414ec2
+//! and LeagueRaINi's larp-amd #1026, via VGLALALA/vodka-rdna 6b35050 and 1d86ea3.
+//! Plain-condition rewriting runs across AMD shaders generally (silverspell03 #3969);
+//! `Skinning` keeps its per-program scope and leaves NVIDIA and WARP on their usual
+//! control flow.
 
-use super::{Bin, Module, Op, Term, V, pred};
-
-pub(super) const PED_SKINNING_HASH: u64 = 0xdd24ff46af3ae6ee;
+use super::{Module, Op, Term, V, pred};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) struct AmdBranches {
-    pub plain_branches: bool,
-    pub ped_search: bool,
+pub(super) enum AmdBranches {
+    Off,
+    Plain,
+    Skinning,
 }
 
 impl AmdBranches {
-    #[cfg(test)]
     pub(super) fn for_shader(amd: bool, hash: u64) -> Self {
-        Self::for_host(amd, amd, hash)
-    }
-
-    pub(super) fn for_host(plain_branches: bool, amd: bool, hash: u64) -> Self {
-        Self {
-            plain_branches,
-            ped_search: amd && hash == PED_SKINNING_HASH,
+        match (amd, hash) {
+            (true, 0xdd24ff46af3ae6ee) => Self::Skinning,
+            // AMD RDNA (`amdxc64.dll`) can miscompile `br i1 (xor i1 c, true)`
+            // across the shadow classifier and terrain tessellation chunk-eval compute
+            // permutations; rewrite plain negated branch conditions for all AMD shaders
+            // while keeping NVIDIA and WARP untouched.
+            (true, _) => Self::Plain,
+            (false, _) => Self::Off,
         }
     }
 }
 
 impl Module {
-    /// Recognizes boolean negations (`xor i1 c, true` or `select i1 c, false, true`)
-    /// for AMD branch normalization without altering non-AMD `bool_not` behavior.
-    fn bool_not_amd(&self, v: V) -> Option<V> {
-        let V::Inst(xi) = v else { return None };
-        let is = |x: V, bit: u64| self.int_k(x) == Some((1, bit));
-        match self.insts[xi as usize].op {
-            Op::Select(c, t, f) if is(t, 0) && is(f, 1) => Some(c),
-            Op::Bin(Bin::Xor, x, y) if is(y, 1) => Some(x),
-            Op::Bin(Bin::Xor, x, y) if is(x, 1) => Some(y),
-            _ => None,
-        }
-    }
-
-    /// AMD's Windows driver compiler (`amdxc64`) can miscompile or crash on a
-    /// branch consuming a negation (`xor i1 c, true` or `select i1 c, false, true`).
-    /// Swapping destinations once per negation keeps CFG edges and phi predecessors
-    /// identical; unreachable cyclic negations are left untouched.
+    /// The shadow classifier loses direct light on an RX 7800 XT when a
+    /// branch consumes `xor i1 c, true`. Keep the edges and phi predecessors
+    /// identical by exchanging the destinations once per negation.
     pub(super) fn branch_on_plain_conditions(&mut self) -> bool {
         let mut changed = false;
-        let mut seen = Vec::new();
         for b in 0..self.blocks.len() {
-            let Some(Term::CondBr(c0, t0, f0)) = self.blocks[b].term else {
+            let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else {
                 continue;
             };
-            if t0 == f0 {
+            if t == f {
                 continue;
             }
-            let (mut c, mut t, mut f) = (c0, t0, f0);
-            let mut flipped = false;
-            seen.clear();
-            while let Some(inner) = self.bool_not_amd(c) {
-                if inner == c || seen.contains(&inner) {
-                    c = c0;
-                    t = t0;
-                    f = f0;
-                    flipped = false;
-                    break;
-                }
-                seen.push(c);
+            // Unreachable blocks can contain cyclic definitions.
+            for _ in 0..64 {
+                let Some(inner) = self.bool_not(c) else { break };
                 c = inner;
                 std::mem::swap(&mut t, &mut f);
-                flipped = true;
-            }
-            if flipped {
-                self.blocks[b].term = Some(Term::CondBr(c, t, f));
                 changed = true;
             }
+            self.blocks[b].term = Some(Term::CondBr(c, t, f));
         }
         changed
     }
 
-    /// Folds the repeated `count == 0` test after a record search in skinning
-    /// shader `dd24ff46af3ae6ee` on AMD. Keeps the skip edge into `join` intact
-    /// so `REUSE` does not share divergent handles across the join.
+    // Adapted from hodenbaer's #1489 (44b30536). Keep the existing AMD and shader gates.
+    /// RDNA 3 can take the wrong side of a repeated count test after a
+    /// record search (LeagueRaINi, larp-amd#1026, VGLALALA, vodka#1162).
+    /// A record other than -1 proves the first search ran. Fold only the
+    /// repeated branch. Keeping the skip edge into the join is important:
+    /// otherwise REUSE can share a handle from inside the divergent search
+    /// loop with code after it, losing lanes on some compilers.
     pub(super) fn fold_ped_search(&mut self) -> bool {
         if self.blocks.is_empty() {
             return false;
@@ -141,6 +111,8 @@ impl Module {
             {
                 continue;
             }
+            // Every incoming edge that could give a record must be on the
+            // non-empty side of the same count test. Search its dominators.
             let Some(mut arm) = incoming
                 .iter()
                 .filter_map(|&(v, from)| (!missing(v)).then_some(from))
@@ -179,53 +151,16 @@ impl Module {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{FACTS, FOLD};
+    use super::super::{DEAD, FACTS, FOLD};
     use super::*;
     use crate::emit::bitcode::{Attr, Bin};
 
-    #[test]
-    fn amd_branches_flips_xor_and_select_negations_and_leaves_non_amd_untouched() {
-        let build = |use_select: bool| {
-            let mut m = Module::default();
-            let i32t = m.int(32);
-            let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
-            let tid_fn = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
-            let [entry, yes, no] = [(); 3].map(|_| m.new_block());
-            let (op, zero) = (m.i32(93), m.i32(0));
-            let v = m.call(entry, tid_fn, vec![op, zero]);
-            let cond = m.cmp(entry, pred::EQ, v, zero);
-            let neg = if use_select {
-                let f = m.bool(false);
-                let t = m.bool(true);
-                m.select(entry, cond, f, t)
-            } else {
-                let t = m.bool(true);
-                m.bin(entry, Bin::Xor, cond, t)
-            };
-            m.terminate(entry, Term::CondBr(neg, yes, no));
-            m.terminate(yes, Term::Ret);
-            m.terminate(no, Term::Ret);
-            (m, cond, yes, no)
-        };
-
-        for use_select in [false, true] {
-            let (mut m, cond, yes, no) = build(use_select);
-            assert!(m.branch_on_plain_conditions());
-            assert!(matches!(m.blocks[0].term, Some(Term::CondBr(c, t, f)) if c == cond && t == no && f == yes));
-            assert!(!m.branch_on_plain_conditions());
-        }
-
-        // Non-AMD gate must leave both flags false.
-        let non_amd = AmdBranches::for_shader(false, PED_SKINNING_HASH);
-        assert!(!non_amd.plain_branches && !non_amd.ped_search);
-        let amd_ped = AmdBranches::for_shader(true, PED_SKINNING_HASH);
-        assert!(amd_ped.plain_branches && amd_ped.ped_search);
-        let amd_other = AmdBranches::for_shader(true, 0x1234);
-        assert!(amd_other.plain_branches && !amd_other.ped_search);
-    }
-
-    #[test]
-    fn fold_ped_search_only_folds_matching_repeated_count_test() {
+    /// The shape of dd24ff46af3ae6ee's two record searches, cut down: `count == 0` skips
+    /// the first search with "not found" (-1), the join of that with what it found is asked
+    /// whether it is -1, and the "found" side tests `count == 0` again (or, without
+    /// `second_on_same_test`, another value). Returns the module and the blocks (skip, body,
+    /// work, exit).
+    fn searches(second_on_same_test: bool) -> (Module, [usize; 4]) {
         let mut m = Module::default();
         let i32t = m.int(32);
         let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
@@ -234,11 +169,12 @@ mod tests {
         let barrier_ty = m.func_ty(void_ty, vec![i32t, i32t]);
         let barrier_fn = m.function("dx.op.barrier", barrier_ty, Some(Attr::NoUnwind), false);
         let [entry, skip, search, join, body, skip2, work, exit] = [(); 8].map(|_| m.new_block());
-        let (op_tid, op_bar, zero, one, none) = (
+        let (op_tid, op_bar, zero, one, seven, none) = (
             m.i32(93),
             m.i32(80),
             m.i32(0),
             m.i32(1),
+            m.i32(7),
             m.i32(u32::MAX),
         );
         let count = m.call(entry, tid_fn, vec![op_tid, zero]);
@@ -251,23 +187,201 @@ mod tests {
         m.set_phi(record, vec![(none, skip), (found, search)]);
         let some = m.cmp(join, pred::NE, none, record);
         m.terminate(join, Term::CondBr(some, body, exit));
+        let again = if second_on_same_test {
+            empty
+        } else {
+            m.cmp(body, pred::EQ, count, seven)
+        };
         m.bin(body, Bin::Add, record, one);
-        m.terminate(body, Term::CondBr(empty, skip2, work));
+        m.terminate(body, Term::CondBr(again, skip2, work));
         m.terminate(skip2, Term::Br(exit));
         m.call(work, barrier_fn, vec![op_bar, one]);
         m.terminate(work, Term::Br(exit));
         m.terminate(exit, Term::Ret);
+        (m, [skip, body, work, exit])
+    }
 
-        // Direct pass folds the repeated `count == 0` test in `body` to constant `false`.
-        assert!(m.fold_ped_search());
-        assert!(matches!(
-            m.blocks[body].term,
-            Some(Term::CondBr(k, t, f)) if m.int_k(k) == Some((1, 0)) && t == skip2 && f == work
-        ));
-        // Full FACTS|FOLD optimisation prunes `skip2` as unreachable and keeps the barrier path.
-        m.optimise_with_branches(FACTS | FOLD, AmdBranches::for_shader(true, PED_SKINNING_HASH));
+    /// `searches(second_on_same_test)` optimised as on an AMD host or another.
+    fn optimised(second_on_same_test: bool, amd: bool) -> (Module, [usize; 4]) {
+        let (mut m, blocks) = searches(second_on_same_test);
+        m.optimise_with_branches(
+            FOLD | FACTS,
+            AmdBranches::for_shader(amd, 0xdd24ff46af3ae6ee),
+        );
+        (m, blocks)
+    }
+
+    #[test]
+    fn a_test_made_again_behind_a_not_found_join_is_folded_on_amd() {
+        let (m, [skip, body, _, exit]) = optimised(true, true);
+        let (orig, _) = searches(true);
+        let Some(Term::Br(join)) = orig.blocks[skip].term else {
+            unreachable!()
+        };
+        assert!(
+            matches!(m.blocks[skip].term, Some(Term::Br(to)) if to == join),
+            "the skip still joins the record search"
+        );
+        // simplify_cfg merges single-predecessor work into the body. Check
+        // that only the found path executes the barrier and then exits.
         let reached = m.reached();
-        assert!(!reached[skip2], "skip2 must be unreachable after folding repeated count test");
-        assert!(reached[body], "body must remain reachable");
+        let barriers: Vec<_> = m
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(b, _)| reached[*b])
+            .flat_map(|(b, block)| block.body.iter().map(move |&i| (b, i)))
+            .filter_map(|(b, i)| match m.insts[i as usize].op {
+                Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.barrier" => Some(b),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(barriers, [body]);
+        assert!(matches!(m.blocks[body].term, Some(Term::Br(to)) if to == exit));
+    }
+
+    #[test]
+    fn other_hosts_keep_the_test_made_again() {
+        let (m, [_, body, ..]) = optimised(true, false);
+        assert!(matches!(m.blocks[body].term, Some(Term::CondBr(..))));
+    }
+
+    #[test]
+    fn a_not_found_join_without_a_test_made_again_is_left_alone() {
+        let (m, [skip, body, ..]) = optimised(false, true);
+        let (unchanged, _) = searches(false);
+        assert!(matches!(
+            (m.blocks[skip].term, unchanged.blocks[skip].term),
+            (Some(Term::Br(a)), Some(Term::Br(b))) if a == b
+        ));
+        assert!(matches!(m.blocks[body].term, Some(Term::CondBr(..))));
+    }
+
+    #[test]
+    fn workarounds_are_scoped_to_the_vendor_and_program() {
+        use AmdBranches::{Off, Plain, Skinning};
+        for (hash, expected) in [
+            (0xdd24ff46af3ae6ee, Skinning),
+            (0x9991e29feaa26e3e, Plain),
+            (0xd4138679ab986ea5, Plain),
+            (0x4a61ecb2d9d2b19e, Plain),
+            (0, Plain),
+        ] {
+            assert_eq!(AmdBranches::for_shader(true, hash), expected);
+            assert_eq!(AmdBranches::for_shader(false, hash), Off);
+        }
+    }
+
+    #[test]
+    fn plain_branch_walk_stops_after_64_negations() {
+        let (mut m, _) = searches(true);
+        let Some(Term::CondBr(c, t, f)) = m.term(0) else {
+            unreachable!()
+        };
+        let yes = m.bool(true);
+        let first = m.bin(0, Bin::Xor, c, yes);
+        let chain = (0..64).fold(first, |v, _| m.bin(0, Bin::Xor, v, yes));
+        m.blocks[0].term = Some(Term::CondBr(chain, t, f));
+        assert!(m.branch_on_plain_conditions());
+        assert!(matches!(m.term(0), Some(Term::CondBr(v, a, b)) if (v, a, b) == (first, t, f)));
+        assert!(m.branch_on_plain_conditions());
+        assert!(matches!(m.term(0), Some(Term::CondBr(v, a, b)) if (v, a, b) == (c, f, t)));
+    }
+
+    #[test]
+    fn final_cleanup_normalizes_late_negations_only_for_plain_branches() {
+        for mode in [AmdBranches::Plain, AmdBranches::Off] {
+            let (mut m, _) = searches(true);
+            let Some(Term::CondBr(c, t, f)) = m.term(0) else {
+                unreachable!()
+            };
+            // Model the condition left by a merge after the main loop.
+            let yes = m.bool(true);
+            let not = m.bin(0, Bin::Xor, c, yes);
+            m.blocks[0].term = Some(Term::CondBr(not, t, f));
+            m.finish_control_flow(FOLD | DEAD, mode);
+
+            let expected = if mode == AmdBranches::Plain {
+                (c, f, t)
+            } else {
+                (not, t, f)
+            };
+            assert!(matches!(m.term(0), Some(Term::CondBr(v, a, b)) if (v, a, b) == expected));
+            let V::Inst(id) = not else { unreachable!() };
+            assert_eq!(m.blocks[0].body.contains(&id), mode == AmdBranches::Off);
+        }
+    }
+
+    #[test]
+    fn classifier_exchanges_targets_and_preserves_the_loop_phi() {
+        let mut m = Module::default();
+        let [entry, head, end] = [(); 3].map(|_| m.new_block());
+        let i1 = m.int(1);
+        let cond = m.phi(head, i1);
+        let yes = m.bool(true);
+        m.terminate(entry, Term::Br(head));
+        let not = m.bin(head, Bin::Xor, yes, cond);
+        m.set_phi(cond, vec![(yes, entry), (not, head)]);
+        m.terminate(head, Term::CondBr(not, head, end));
+        m.terminate(end, Term::Ret);
+        assert!(m.branch_on_plain_conditions());
+        assert!(
+            matches!(m.term(head), Some(Term::CondBr(c, t, f)) if (c, t, f) == (cond, end, head))
+        );
+        assert!(!m.branch_on_plain_conditions());
+        let V::Inst(p) = cond else { unreachable!() };
+        assert!(
+            matches!(&m.insts[p as usize].op, Op::Phi(inc) if inc.as_slice() == [(yes, entry), (not, head)])
+        );
+    }
+
+    #[test]
+    fn an_empty_search_that_can_still_supply_a_record_keeps_the_count_test() {
+        let (mut m, [skip, body, ..]) = searches(true);
+        let Some(Term::Br(join)) = m.term(skip) else {
+            unreachable!()
+        };
+        let extra = m.new_block();
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let Op::Phi(ref mut incoming) = m.insts[m.blocks[join].phis[0] as usize].op else {
+            unreachable!()
+        };
+        incoming.push((one, extra));
+        let gate = m.cmp(skip, pred::EQ, zero, one);
+        m.blocks[skip].term = Some(Term::CondBr(gate, join, extra));
+        m.terminate(extra, Term::Br(join));
+
+        let Some(Term::CondBr(before, ..)) = m.term(body) else {
+            unreachable!()
+        };
+        assert!(!m.fold_ped_search());
+        assert!(matches!(m.term(body), Some(Term::CondBr(after, ..)) if after == before));
+    }
+
+    #[test]
+    fn the_fold_preserves_exit_phis_and_join_values_used_after_the_search() {
+        let (mut m, [skip, _, _, exit]) = searches(true);
+        let Some(Term::Br(join)) = m.term(skip) else {
+            unreachable!()
+        };
+        let i32t = m.int(32);
+        let z = m.i32(0);
+        let p = m.phi(exit, i32t);
+        let tree = m.dominator_tree();
+        let expected: Vec<_> = tree.preds[exit].iter().map(|&from| (z, from)).collect();
+        m.set_phi(p, expected.clone());
+        let record = V::Inst(m.blocks[join].phis[0]);
+        let one = m.i32(1);
+        let sum = m.bin(exit, Bin::Add, record, one);
+        assert!(m.fold_ped_search());
+        assert!(matches!(m.term(skip), Some(Term::Br(b)) if b == join));
+        let V::Inst(phi) = p else { unreachable!() };
+        let Op::Phi(incoming) = &m.insts[phi as usize].op else {
+            unreachable!()
+        };
+        assert_eq!(incoming, &expected);
+        let V::Inst(add) = sum else { unreachable!() };
+        assert!(matches!(m.insts[add as usize].op, Op::Bin(Bin::Add, v, _) if v == record));
     }
 }

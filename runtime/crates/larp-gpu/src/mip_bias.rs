@@ -10,9 +10,12 @@
 //!   Intel's XeSS / AMD FSR formula): -0.585, -1.0, -1.585.
 //! - a number (`-1.5`, `0.5`): that offset.
 //!
-//! The offset is added to the title's incoming `desc.MipLODBias` (so it stacks
-//! on top of any in-game `manual_mip_bias` or title upscaler bias already
-//! written into the descriptor) and the sum is clamped to the D3D12 range.
+//! The offset is added to the title's incoming `desc.MipLODBias` and the sum is
+//! clamped to the D3D12 range. A number shifts whatever the title set,
+//! `manual_mip_bias` and its upscaler bias included. `auto` and `auto-soft` are
+//! the curve the title itself puts in its material samplers, so a sampler that
+//! already has it (`sampler::takes_upscaler_bias`, `LARP_SECONDARY_MIP_BIAS`
+//! `sharp` or `soft`) gets nothing more from them.
 //! Kept as the title made them: comparison samplers, minimum and maximum
 //! reduction samplers, samplers whose LOD range is flat (no mip filter, or
 //! `min_lod >= max_lod`), and point samplers (point minification and
@@ -77,6 +80,12 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
 }
 
+/// Whether `LARP_MIP_BIAS` is a number that moves every sampler. `auto` and
+/// `auto-soft` add nothing to one that has the title's upscaler bias.
+pub(crate) fn by_hand() -> bool {
+    matches!(mode(), Mode::Offset(v) if v != 0.0)
+}
+
 /// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`
 /// and `auto-soft`. Pass `Some(render_width / display_width)` while an
 /// upscaler is active, or `None` when off.
@@ -93,8 +102,8 @@ fn render_ratio() -> Option<f32> {
 fn describe(mode: Mode) -> String {
     match mode {
         Mode::Off => "off, the title's own bias".into(),
-        Mode::Auto => "auto, log2(render/display) - 1 with upscaler on, else 0".into(),
-        Mode::AutoSoft => "auto-soft, log2(render/display) with upscaler on, else 0".into(),
+        Mode::Auto => "auto, log2(render/display) - 1 with upscaler on, else 0; nothing where the title's own upscaler bias is used".into(),
+        Mode::AutoSoft => "auto-soft, log2(render/display) with upscaler on, else 0; nothing where the title's own upscaler bias is used".into(),
         Mode::Offset(v) => format!("offset {v:+.3}"),
     }
 }
@@ -116,6 +125,15 @@ pub(crate) fn offset(mode: Mode, ratio: Option<f32>) -> f32 {
     }
 }
 
+/// [`offset`] for one sampler. `biased`: it already has the title's upscaler
+/// bias, which `auto` and `auto-soft` would add a second time.
+fn offset_beside(mode: Mode, ratio: Option<f32>, biased: bool) -> f32 {
+    match mode {
+        Mode::Auto | Mode::AutoSoft if biased => 0.0,
+        _ => offset(mode, ratio),
+    }
+}
+
 /// What became of one sampler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verdict {
@@ -133,7 +151,9 @@ enum Verdict {
 fn apply(mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verdict) {
     let filter = desc.Filter.0;
     let reduction = (filter >> 7) & 3;
-    let verdict = if reduction == 1 || desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER {
+    // D3D12 selects comparison sampling through Filter. Ordinary filters can carry
+    // an unused ComparisonFunc, including ALWAYS from CreateSamplerX.
+    let verdict = if reduction == 1 {
         Verdict::Comparison
     } else if reduction != 0 {
         Verdict::Reduction
@@ -206,27 +226,102 @@ fn stats() -> &'static Mutex<Stats> {
     STATS.get_or_init(Mutex::default)
 }
 
-/// The console decoder still applies its older DLSS-only offset. Recover
-/// the incoming bias before applying this module's policy.
-fn console_desc(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    let mut desc = crate::sampler::console(words);
-    desc.MipLODBias = f32::from_bits(words[11]);
-    desc
-}
-
 pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    adjust(console_desc(words))
+    adjust_beside(crate::sampler::console(words), || crate::sampler::takes_upscaler_bias(words))
 }
 
-/// The sampler the title made, with the switch's offset on its bias. Off (the
-/// default): `desc` as it came, at the cost of one `OnceLock` read.
+/// `LARP_FORCE_ANISO=<2..16>`: an opt-in anisotropic filter for the samplers
+/// the title makes, off by default (unset, empty, unreadable or below 2). The
+/// title's own `anisotropicFiltering` comes back as 0 on this console profile,
+/// so floors and walls seen at an angle blur and crawl. Kept as the title made
+/// them, as for the bias: comparison and minimum/maximum samplers, flat LOD
+/// ranges, and any filter that is not fully trilinear (point or bilinear
+/// minification, or a point mip filter). Already anisotropic samplers get at
+/// least the asked degree.
+pub(crate) const ANISO_SWITCH: &str = "LARP_FORCE_ANISO";
+
+fn forced_aniso() -> u32 {
+    static DEGREE: OnceLock<u32> = OnceLock::new();
+    *DEGREE.get_or_init(|| {
+        let degree = std::env::var(ANISO_SWITCH).ok().map_or(0, |v| parse_aniso(&v));
+        if degree >= 2 {
+            tracing::info!("{ANISO_SWITCH}: trilinear samplers the title makes are filtered anisotropically, {degree}x");
+        }
+        degree
+    })
+}
+
+/// The degree a value names: 2 to 16, else 0 (off).
+fn parse_aniso(value: &str) -> u32 {
+    value.trim().parse::<u32>().ok().filter(|v| *v >= 2).map_or(0, |v| v.min(16))
+}
+
+static ANISO_UPGRADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ANISO_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `desc` filtered anisotropically at `degree`, or as it came when it is one
+/// of the kinds kept; and whether it changed.
+fn anisotropic(mut desc: D3D12_SAMPLER_DESC, degree: u32) -> (D3D12_SAMPLER_DESC, bool) {
+    const ANISO: i32 = 0x55;
+    const TRILINEAR: i32 = 0x15;
+    let filter = desc.Filter.0;
+    // Comparison and min/max sampling are selected by the filter's reduction
+    // bits alone; an ordinary sampler can carry an unused comparison function
+    // (ALWAYS from `CreateSamplerX`), as upstream's bias found (#4160).
+    let reduction = (filter >> 7) & 3;
+    if degree < 2 || reduction != 0 || desc.MinLOD >= desc.MaxLOD {
+        return (desc, false);
+    }
+    if filter & 0x7f == ANISO {
+        if desc.MaxAnisotropy >= degree {
+            return (desc, false);
+        }
+        desc.MaxAnisotropy = degree;
+        return (desc, true);
+    }
+    if filter & 0x7f != TRILINEAR {
+        return (desc, false);
+    }
+    desc.Filter = D3D12_FILTER(ANISO);
+    desc.MaxAnisotropy = degree;
+    (desc, true)
+}
+
+fn force_aniso(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    let degree = forced_aniso();
+    if degree < 2 {
+        return desc;
+    }
+    let (out, changed) = anisotropic(desc, degree);
+    let counter = if changed { &ANISO_UPGRADED } else { &ANISO_KEPT };
+    counter.fetch_add(1, Relaxed);
+    let total = ANISO_UPGRADED.load(Relaxed) + ANISO_KEPT.load(Relaxed);
+    if matches!(total, 1 | 4 | 16 | 32 | 64 | 128 | 256 | 1024 | 4096) {
+        tracing::info!(
+            "{ANISO_SWITCH}: {} samplers made anisotropic, {} kept as the title made them (of {total})",
+            ANISO_UPGRADED.load(Relaxed),
+            ANISO_KEPT.load(Relaxed)
+        );
+    }
+    out
+}
+
+/// The sampler the title made, with the anisotropic filtering asked for
+/// (`crate::sampler::filtered`) and the switch's offset on its bias, if it is
+/// on (it is not by default).
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    adjust_beside(desc, || false)
+}
+
+/// [`adjust`], with whether `desc` already has the title's upscaler bias.
+fn adjust_beside(desc: D3D12_SAMPLER_DESC, biased: impl FnOnce() -> bool) -> D3D12_SAMPLER_DESC {
+    let desc = force_aniso(crate::sampler::filtered(desc));
     let mode = mode();
     if mode == Mode::Off {
         return desc;
     }
     let ratio = render_ratio();
-    let (out, verdict) = apply(desc, offset(mode, ratio));
+    let (out, verdict) = apply(desc, offset_beside(mode, ratio, biased()));
     if SUMMARISED.load(Relaxed) {
         return out;
     }
@@ -261,7 +356,7 @@ mod tests {
         w[3] = 2; // linear mips
         w[10] = 1000.0f32.to_bits();
         words(&mut w);
-        console_desc(&w)
+        crate::sampler::console(&w)
     }
 
     #[test]
@@ -275,6 +370,60 @@ mod tests {
         assert_eq!(parse("-1.5"), Mode::Offset(-1.5));
         assert_eq!(parse("0.5"), Mode::Offset(0.5));
         assert_eq!(parse("-99"), Mode::Offset(-MAX_OFFSET));
+    }
+
+    #[test]
+    fn the_aniso_switch_parses() {
+        assert_eq!(parse_aniso(""), 0);
+        assert_eq!(parse_aniso("off"), 0);
+        assert_eq!(parse_aniso("1"), 0);
+        assert_eq!(parse_aniso(" 8 "), 8);
+        assert_eq!(parse_aniso("64"), 16);
+    }
+
+    #[test]
+    fn only_plain_trilinear_samplers_turn_anisotropic() {
+        // Trilinear: made anisotropic at the degree, nothing else moved.
+        let own = desc(|_| {});
+        let (d, changed) = anisotropic(own, 8);
+        assert!(changed);
+        assert_eq!((d.Filter.0, d.MaxAnisotropy), (0x55, 8));
+        let mut back = d;
+        back.Filter = own.Filter;
+        back.MaxAnisotropy = own.MaxAnisotropy;
+        assert_eq!(format!("{back:?}"), format!("{own:?}"));
+        // Off below 2.
+        assert!(!anisotropic(own, 1).1);
+        // An ordinary sampler with the console's unused ALWAYS comparison
+        // (word 16 = 8) is still trilinear, and turns anisotropic.
+        let always = desc(|w| w[16] = 8);
+        assert_eq!((always.Filter.0 >> 7) & 3, 0);
+        assert_eq!(anisotropic(always, 8).0.Filter.0, 0x55);
+        // Kept: point mips, point minification, comparison, min/max, flat LOD.
+        for kept in [
+            desc(|w| w[3] = 1),
+            desc(|w| w[2] = 0),
+            desc(|w| w[16] = 2),
+            desc(|w| w[5] = 1),
+            desc(|w| w[3] = 0),
+        ] {
+            let (d, changed) = anisotropic(kept, 8);
+            assert!(!changed, "{kept:?}");
+            assert_eq!(format!("{d:?}"), format!("{kept:?}"));
+        }
+        // Already anisotropic: raised to the degree, never lowered.
+        let aniso = desc(|w| {
+            w[1] = 3;
+            w[2] = 3;
+            w[13] = 4;
+        });
+        assert_eq!(anisotropic(aniso, 8).0.MaxAnisotropy, 8);
+        let high = desc(|w| {
+            w[1] = 3;
+            w[2] = 3;
+            w[13] = 16;
+        });
+        assert!(!anisotropic(high, 8).1);
     }
 
     #[test]
@@ -298,6 +447,27 @@ mod tests {
     }
 
     #[test]
+    fn the_curve_is_not_added_to_the_titles_own_and_a_number_is() {
+        let ratio = Some(0.5);
+        for mode in [Mode::Auto, Mode::AutoSoft] {
+            assert_eq!(offset_beside(mode, ratio, true), 0.0, "{mode:?}");
+            assert_eq!(offset_beside(mode, ratio, false), offset(mode, ratio), "{mode:?}");
+        }
+        for biased in [false, true] {
+            assert_eq!(offset_beside(Mode::Offset(0.5), ratio, biased), 0.5);
+            assert_eq!(offset_beside(Mode::Off, ratio, biased), 0.0);
+        }
+        // Performance with the title's bias in full: the curve leaves it, a
+        // number shifts it as in 0.8.1.
+        let own = D3D12_SAMPLER_DESC { MipLODBias: -2.0, ..desc(|_| ()) };
+        let with = |mode| apply(own, offset_beside(mode, ratio, true)).0.MipLODBias;
+        assert_eq!(with(Mode::Auto), -2.0);
+        assert_eq!(with(Mode::AutoSoft), -2.0);
+        assert_eq!(with(Mode::Offset(0.5)), -1.5);
+        assert_eq!(with(Mode::Offset(-0.5)), -2.5);
+    }
+
+    #[test]
     fn the_offset_adds_to_the_titles_bias_and_clamps() {
         let own = desc(|w| w[11] = (-0.5f32).to_bits());
         let (d, v) = apply(own, -1.5);
@@ -315,6 +485,48 @@ mod tests {
         // A bias already at the end the offset pushes towards stays.
         let at_min = desc(|w| w[11] = (-16.0f32).to_bits());
         assert_eq!(apply(at_min, -1.0).1, Verdict::Same);
+    }
+
+    #[test]
+    fn normal_filters_ignore_unused_comparison_functions() {
+        // CreateSamplerX maps ALWAYS to an ordinary filter. CreateSampler
+        // can also carry an unused comparison function on a plain filter.
+        for (min, mag) in [(1, 1), (3, 3)] {
+            let plain = desc(|w| (w[1], w[2], w[16]) = (mag, min, 8));
+            assert_eq!(plain.ComparisonFunc, D3D12_COMPARISON_FUNC_ALWAYS);
+            for func in 1..=8 {
+                let mut input = plain;
+                input.ComparisonFunc = D3D12_COMPARISON_FUNC(func);
+                for bias in [-0.5, 0.5] {
+                    let (out, verdict) = apply(input, bias);
+                    assert_eq!(verdict, Verdict::Changed);
+                    assert_eq!(
+                        out,
+                        D3D12_SAMPLER_DESC {
+                            MipLODBias: bias,
+                            ..input
+                        }
+                    );
+                }
+                assert_eq!(apply(input, 0.0).0, input);
+            }
+        }
+    }
+
+    #[test]
+    fn comparison_and_reduction_filters_always_keep_their_bias() {
+        for mode in 0..=2 {
+            let mut input = desc(|w| (w[5], w[11], w[16]) = (mode, 0.25f32.to_bits(), 4));
+            let expected = if mode == 0 {
+                Verdict::Comparison
+            } else {
+                Verdict::Reduction
+            };
+            for func in 1..=8 {
+                input.ComparisonFunc = D3D12_COMPARISON_FUNC(func);
+                assert_eq!(apply(input, -1.0), (input, expected));
+            }
+        }
     }
 
     #[test]

@@ -109,6 +109,27 @@ pub extern "system" fn XGCreateTextureComputer(
     let (Some(&desc), false) = (unsafe { desc.as_ref() }, out.is_null()) else {
         return E_INVALIDARG;
     };
+    // The title immediately calls the 64 KiB tiling slot for this 1D probe
+    // without checking the HRESULT (#6242). Give just this probe a one-byte
+    // element and one mip, keeping the requested display swizzle.
+    let desc = match desc {
+        ResourceDesc {
+            dimension: TEXTURE_1D,
+            alignment: 0,
+            width: 1,
+            height: 1,
+            depth_or_array: 1,
+            mips: 0,
+            format: 0,
+            samples: 1,
+            quality: 0,
+            layout,
+            flags: 0x300000,
+        } if layout == SWIZZLED | Swizzle::SW_64KB_D.0 => {
+            ResourceDesc { format: 61, mips: 1, ..desc } // DXGI_FORMAT_R8_UNORM
+        }
+        _ => desc,
+    };
     let Some(texture) = texture(&desc) else {
         tracing::warn!(?desc, "texture computer: no layout for the description");
         return E_INVALIDARG;
@@ -511,28 +532,33 @@ extern "system" fn tiling(
         }
         if let Some(n) = count.as_mut() {
             let slices = if tail { l.slices.min(2) } else { l.slices };
-            let wanted = (standard * slices).saturating_sub(first).min(*n);
-            for i in 0..wanted {
-                let (slice, mip) = ((first + i) / standard, (first + i) % standard);
-                let m = &l.mips[mip as usize];
-                let entry = if tail && slice > 0 {
-                    SubresourceTiling {
-                        width: 0,
-                        height: 0,
-                        depth: 0,
-                        start: 0,
-                    }
-                } else {
-                    SubresourceTiling {
-                        width: m.pitch / l.block[0],
-                        height: (m.rows / l.block[1]) as u16,
-                        depth: 1,
-                        start: ((u64::from(slice) * l.slice_size + m.offset) / TILE) as u32,
-                    }
-                };
-                out.add(i as usize).write(entry);
+            let available = (standard * slices).saturating_sub(first);
+            if out.is_null() {
+                *n = available;
+            } else {
+                let wanted = available.min(*n);
+                for i in 0..wanted {
+                    let (slice, mip) = ((first + i) / standard, (first + i) % standard);
+                    let m = &l.mips[mip as usize];
+                    let entry = if tail && slice > 0 {
+                        SubresourceTiling {
+                            width: 0,
+                            height: 0,
+                            depth: 0,
+                            start: 0,
+                        }
+                    } else {
+                        SubresourceTiling {
+                            width: m.pitch / l.block[0],
+                            height: (m.rows / l.block[1]) as u16,
+                            depth: 1,
+                            start: ((u64::from(slice) * l.slice_size + m.offset) / TILE) as u32,
+                        }
+                    };
+                    out.add(i as usize).write(entry);
+                }
+                *n = wanted;
             }
-            *n = wanted;
         }
     }
     S_OK
@@ -605,5 +631,219 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XGCreateTextureComputer),
             hle_export!(XGSuggestSwizzleMode),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_2d_desc() -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 512,
+            height: 512,
+            depth_or_array: 1,
+            mips: 4,
+            format: 28, // DXGI_FORMAT_R8G8B8A8_UNORM
+            samples: 1,
+            quality: 0,
+            layout: SWIZZLED | Swizzle::SW_64KB_R_X.0,
+            flags: ALLOW_RENDER_TARGET,
+        }
+    }
+
+    #[test]
+    fn unknown_format_1d_probe_returns_a_tilable_computer() {
+        let desc = ResourceDesc {
+            dimension: TEXTURE_1D,
+            width: 1,
+            height: 1,
+            mips: 0,
+            format: 0,
+            layout: 0x10a,
+            flags: 0x300000,
+            ..test_2d_desc()
+        };
+        let mut computer = std::ptr::null_mut();
+        assert_eq!(XGCreateTextureComputer(&desc, &mut computer), S_OK);
+        assert!(!computer.is_null());
+        let mut tiles = 0;
+        assert_eq!(
+            tiling(
+                computer,
+                &mut tiles,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+            ),
+            S_OK
+        );
+        assert_eq!(tiles, 1);
+        assert_eq!(release(computer), 0);
+
+        let mut out = std::ptr::null_mut();
+        for other in [
+            ResourceDesc { width: 2, ..desc },
+            ResourceDesc { format: u32::MAX, ..desc },
+            ResourceDesc { mips: 1, ..desc },
+        ] {
+            assert_eq!(XGCreateTextureComputer(&other, &mut out), E_INVALIDARG);
+        }
+    }
+
+    #[test]
+    fn tiling_with_null_out_reports_available_count_without_writing() {
+        let desc = test_2d_desc();
+        let mut computer = std::ptr::null_mut();
+        assert_eq!(XGCreateTextureComputer(&desc, &mut computer), S_OK);
+        assert!(!computer.is_null());
+
+        let mut packed = PackedMips {
+            standard: 0,
+            packed: 0,
+            tiles: 0,
+            start: 0,
+        };
+        let mut count = 16u32;
+        assert_eq!(
+            tiling(
+                computer,
+                std::ptr::null_mut(),
+                &mut packed,
+                std::ptr::null_mut(),
+                &mut count,
+                0,
+                std::ptr::null_mut(),
+            ),
+            S_OK
+        );
+        assert!(packed.standard >= 2, "expected at least 2 standard mips");
+        assert_eq!(count, u32::from(packed.standard));
+
+        let mut offset_count = 0u32;
+        assert_eq!(
+            tiling(
+                computer,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut offset_count,
+                1,
+                std::ptr::null_mut(),
+            ),
+            S_OK
+        );
+        assert_eq!(offset_count, u32::from(packed.standard) - 1);
+
+        let mut past_end = 4u32;
+        assert_eq!(
+            tiling(
+                computer,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut past_end,
+                u32::from(packed.standard) + 2,
+                std::ptr::null_mut(),
+            ),
+            S_OK
+        );
+        assert_eq!(past_end, 0);
+
+        assert_eq!(release(computer), 0);
+    }
+
+    #[test]
+    fn tiling_with_buffer_writes_up_to_capacity_and_updates_count() {
+        let desc = test_2d_desc();
+        let mut computer = std::ptr::null_mut();
+        assert_eq!(XGCreateTextureComputer(&desc, &mut computer), S_OK);
+
+        let mut entries = [
+            SubresourceTiling {
+                width: 0,
+                height: 0,
+                depth: 0,
+                start: u32::MAX,
+            },
+            SubresourceTiling {
+                width: 0,
+                height: 0,
+                depth: 0,
+                start: u32::MAX,
+            },
+        ];
+        let mut count = 1u32;
+        assert_eq!(
+            tiling(
+                computer,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut count,
+                0,
+                entries.as_mut_ptr(),
+            ),
+            S_OK
+        );
+        assert_eq!(count, 1);
+        assert!(entries[0].width > 0);
+        assert!(entries[0].height > 0);
+        assert_eq!(entries[0].depth, 1);
+        assert_eq!(entries[1].start, u32::MAX);
+
+        assert_eq!(release(computer), 0);
+    }
+
+    #[test]
+    fn volume_copies_keep_both_slabs_and_tail_mips_distinct() {
+        // The GFX10 cloud fixture from #991, through the entry points used
+        // by the title. Write every mip before reading back any of them.
+        let desc = ResourceDesc {
+            dimension: TEXTURE_3D,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array: 32,
+            mips: 0,
+            format: 28,
+            samples: 1,
+            quality: 0,
+            layout: SWIZZLED | Swizzle::SW_64KB_S.0,
+            flags: 0,
+        };
+        let mut this = std::ptr::null_mut();
+        assert_eq!(XGCreateTextureComputer(&desc, &mut this), S_OK);
+        let mut out = std::mem::MaybeUninit::<LayoutOut>::uninit();
+        assert_eq!(layout(this, out.as_mut_ptr()), S_OK);
+        // SAFETY: layout initialized every field on success.
+        let info = unsafe { out.assume_init() };
+        assert_eq!((info.mips, info.planes, info.size), (7, 1, 0xc0000));
+        assert_eq!(info.plane[0].standard_mips, 2);
+        assert_eq!(info.plane[0].slice_size, 0x60000);
+        let mut tiled = vec![0; info.size as usize];
+        let mut inputs = Vec::new();
+        for i in 0..info.mips {
+            let row = 4 * (64 >> i);
+            let pitch = row * (64 >> i);
+            let depth = (32u32 >> i).max(1);
+            assert_eq!(info.plane[0].mips[i as usize].depth_or_array, depth);
+            let data: Vec<u8> = (0..pitch * depth)
+                .map(|n| (n / pitch + i * 32 + n % 251) as u8)
+                .collect();
+            assert_eq!(copy_into(this, tiled.as_mut_ptr(), 0, i, data.as_ptr(), row, pitch), S_OK);
+            inputs.push((i, data, row, pitch));
+        }
+        assert_eq!(element_offset(this, 0, 0, 0, 0, 16, 0, std::ptr::null_mut()), 0x80000);
+        for (i, data, row, pitch) in inputs {
+            let mut read = vec![0; data.len()];
+            assert_eq!(copy_from(this, read.as_mut_ptr(), 0, i, 0, tiled.as_ptr(), row, pitch), S_OK);
+            assert!(read == data, "volume mip {i} changed");
+        }
+        assert_eq!(release(this), 0);
     }
 }

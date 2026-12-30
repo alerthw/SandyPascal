@@ -3,6 +3,7 @@
 //! offsets or byte-pattern signatures).
 
 pub mod hooks;
+pub mod manifest;
 pub mod mips;
 pub mod prompts;
 pub mod settings;
@@ -21,6 +22,8 @@ pub struct CodePatch {
 /// A specific build of the title executable we know how to run.
 #[derive(Debug, Clone, Copy)]
 pub struct KnownBuild {
+    /// Persistent data profile when the package omits its TitleId.
+    pub title_id: u32,
     /// Our own label, e.g. "1.0.0 retail".
     pub label: &'static str,
     /// BLAKE3 of the original executable, hex.
@@ -31,10 +34,13 @@ pub struct KnownBuild {
     pub denoiser_filters: &'static [CodePatch],
     /// Temporal reflection and GI history, disabled only by LARP_TITLE_DENOISERS=0.
     pub denoiser_histories: &'static [CodePatch],
+    /// What the title keeps of an earlier quality level after a change of level.
+    pub level_leftovers: &'static [CodePatch],
 }
 
 /// Builds for which we have checked denoiser offsets.
 pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
+    title_id: 0x7952_987A,
     label: "Series X 1.0.2.1",
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
     key_prompts: prompts::HookOffsets {
@@ -84,6 +90,18 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             write: &[0x0f, 0x1f, 0x00],
         },
     ],
+    // The title sizes the screen probe buffers, and the filters over them,
+    // for the closest probe spacing of any level since the start: 8 pixels at
+    // Ultra, 32 below it. After Ultra the lower levels filter 16 times the
+    // probes they place.
+    level_leftovers: &[CodePatch {
+        name: "GI: probe buffers sized for the current level",
+        rva: 0x1ee_805e,
+        // cmp r15d, esi; cmovae r15d, esi
+        expect: &[0x41, 0x39, 0xf7, 0x44, 0x0f, 0x43, 0xfe],
+        // mov r15d, esi
+        write: &[0x41, 0x89, 0xf7, 0x0f, 0x1f, 0x40, 0x00],
+    }],
 }];
 
 /// Looks up a build by the BLAKE3 hash of its executable.
@@ -98,9 +116,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn denoiser_patches_match_lengths() {
+    fn patches_match_lengths() {
         for build in KNOWN_BUILDS {
-            for patch in build.denoiser_filters.iter().chain(build.denoiser_histories) {
+            for patch in build.denoiser_filters.iter().chain(build.denoiser_histories).chain(build.level_leftovers) {
                 assert!(!patch.write.is_empty(), "{}", patch.name);
                 assert_eq!(patch.expect.len(), patch.write.len(), "{}", patch.name);
             }

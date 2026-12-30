@@ -29,7 +29,10 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [build-dependencies]
-cc = "1.11.3"
+cc = "1"
+
+[dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security"] }
 
 [features]
 # Debugging switches (scheduled stack dumps and the like).
