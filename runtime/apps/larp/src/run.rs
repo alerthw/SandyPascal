@@ -246,6 +246,30 @@ pub fn run(
     let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
+    // Guarded ABOVE_NORMAL process priority on 14+ logical CPU systems (ported from
+    // recompdev/tequila `11402730`, `LARP_PC_PROCESS_PRIORITY=0`/`normal` disables).
+    #[cfg(windows)]
+    {
+        let logical = std::thread::available_parallelism().map_or(0, std::num::NonZero::get);
+        let raw = std::env::var("LARP_PC_PROCESS_PRIORITY").ok();
+        let want_above = match raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => logical >= 14,
+            Some(v) if v.eq_ignore_ascii_case("auto") => logical >= 14,
+            Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | "normal") => false,
+            Some(v) if matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes" | "above" | "above_normal") => true,
+            _ => logical >= 14,
+        };
+        if want_above {
+            // SAFETY: valid current-process pseudo-handle and documented priority class.
+            let ok = unsafe {
+                windows_sys::Win32::System::Threading::SetPriorityClass(
+                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    windows_sys::Win32::System::Threading::ABOVE_NORMAL_PRIORITY_CLASS,
+                ) != 0
+            };
+            tracing::info!(logical, ok, "process priority raised to ABOVE_NORMAL (LARP_PC_PROCESS_PRIORITY)");
+        }
+    }
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     let (sun_tiles, mirror_percent) = larp_hle::settings::render_caps();
@@ -274,8 +298,11 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
+    larp_hle::mapmark::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
+    // SAFETY: mapped title image before any title thread runs.
+    unsafe { larp_hle::exit_game::install(&hash, image.base()) };
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());

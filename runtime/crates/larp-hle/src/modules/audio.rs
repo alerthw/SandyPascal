@@ -1189,10 +1189,29 @@ impl Xma {
         // canonical lock order (`slot.voice` -> `slot.ring`) is strictly preserved.
         drop(taken);
         if drained && split && tuning().lead_ms != 0 {
-            if let Ok(mut voice_guard) = slot.voice.try_lock()
-                && let Some(v) = voice_guard.as_mut()
-            {
-                step_ready(context, v, &slot.ring, tuning(), true);
+            // Bounded (< 120 us) retry if an XMA worker is mid-block on this exact
+            // voice: either we acquire `slot.voice` and decode inline, or the worker
+            // finishes its block and refills the ring right before our eyes.
+            let deadline = Instant::now() + Duration::from_micros(120);
+            loop {
+                match slot.voice.try_lock() {
+                    Ok(mut voice_guard) => {
+                        if let Some(v) = voice_guard.as_mut() {
+                            step_ready(context, v, &slot.ring, tuning(), true);
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        let w_now = context.get(0);
+                        if context.field(1, 31, 1) == 0 || (w_now >> 27) % ring_sz != read {
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
             }
             w0 = context.get(0);
             writable = context.field(1, 31, 1) != 0;

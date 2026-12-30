@@ -1,9 +1,9 @@
 <div align="center">
 <img src="launcher/assets/sunset-mark.png" width="84" alt="SandyPascal">
 
-# SandyPascal Studio · v1.1.3 Beta
+# SandyPascal Studio · v1.1.4 Beta
 
-[English](README.md) &nbsp; · &nbsp; **[Скачать ZIP (v1.1.3)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.3/SandyPascal-v1.1.3-win64.zip)** &nbsp; · &nbsp; [Описание релиза](https://github.com/alerthw/SandyPascal/releases/tag/v1.1.3) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
+[English](README.md) &nbsp; · &nbsp; **[Скачать ZIP (v1.1.4)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.4/SandyPascal-v1.1.4-win64.zip)** &nbsp; · &nbsp; [Описание релиза](https://github.com/alerthw/SandyPascal/releases/tag/v1.1.4) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
 </div>
 
 > **Открытый исходный код под лицензией GPL-3.0-or-later** ([LICENSE](LICENSE)). Все источники и авторы указаны в [ATTRIBUTION.md](ATTRIBUTION.md).  
@@ -11,11 +11,28 @@
 
 Неофициальный настольный лаунчер и адаптированный D3D12 / HLE runtime совместимости для Windows x64. Обеспечивает трансляцию инструкций для процессоров без AVX2 (Sandy Bridge / Ivy Bridge с AVX1 + SSE4.2), эмуляцию Mesh Shaders для видеокарт вроде NVIDIA Pascal, а также изолированный профиль Legacy D3D12/Wave64 для старых видеокарт.
 
-## Обновление до v1.1.3
+## Обновление до v1.1.4
 
-Распакуйте полный ZIP в новую папку (или воспользуйтесь автообновлением в лаунчере). Храните `SandyPascal.exe`, `runtime/` и `sp-probe.exe` вместе. **В `larp-shader` и `shader_cache.rs` изменено 0 байт:** ваш кэш шейдеров (`cache/pipelines/blobs/`), `meshemu` и DirectStorage сохраняются на **100% на NVIDIA, AMD и Intel (0% перетрансляции и 0% перекомпиляции)**.
+Распакуйте полный ZIP в новую папку (или воспользуйтесь автообновлением в лаунчере). Храните `SandyPascal.exe`, `runtime/` и `sp-probe.exe` вместе. **В `larp-shader` и `shader_cache.rs` изменено 0 байт:** ваш кэш шейдеров (`cache/pipelines/blobs/`), `meshemu` и DirectStorage сохраняются на **NVIDIA, AMD и Intel** (перекомпилируется только 1 обновлённый GI-шейдер за ~0.1 с).
 
-### Что нового в v1.1.3
+### Что нового в v1.1.4
+
+- **Пользовательский LIFO-футекс `SysDependency` и приоритет CPU (`hooks.rs`, `run.rs`):**
+  - Заменены ядерные семафоры `sysDependencyScheduler` на быстрый кэш-тёплый LIFO-футекс (`WaitOnAddress` / `WakeByAddressSingle`, `LARP_JOB_FUTEX=1`, `LARP_PC_FUTEX_WARM=1`, порт из Tequila `v1.0.0`), аккуратно совмещённый в одном хуке `0x4DA4240` с `Hybrid38` `rage_worker_cap` (стабильность 4C/8T сохранена).
+  - Добавлен защищённый `ABOVE_NORMAL_PRIORITY_CLASS` для систем с ≥14 потоками (`LARP_PC_PROCESS_PRIORITY=0`/`normal` отключает).
+- **Умный контроллер VRAM `< 10 ГБ` и фикс стриминга для 6–8 ГБ (`stream6.rs`, `cardmem.rs`, `pager.rs`):**
+  - Портирован 5-уровневый VRAM-контроллер (`stream6.rs`, авто на `< 10 ГБ` GPU, `LARP_VRAM_GUARD=0` отключает) и адаптивный потолок 85% VRAM в `cardmem.rs`.
+  - Портировано распределение категорий стриминга из Tequila `19913c57` / VODKA 0.9.2 для 6–8 ГБ видеокарт (`1/2` бюджета на 6 ГБ, `3/5` с потолком `4000 МиБ` на 8 ГБ, защита мелких категорий `16 МиБ`) — меньше подгрузок и переполнений VRAM.
+- **Анти-фриз лимит ожидания PSO и финальная доводка звука (`pipeline/make.rs`, `audio.rs`, `audio/device.rs`):**
+  - Ожидание новых некритичных графических PSO ограничено **`8 мс/кадр`** (`LARP_PIPELINE_WAIT_MS`, по умолчанию `8`; `inf` возвращает старое поведение), при этом compute/bake/cull остаются 100% синхронными — кэшированные блобы рисуются сразу, а холодные докомпилируются в фоне без 150–400 мс фризов.
+  - Добавлен ограниченный 120 мкс повтор/yield при `slot.voice.try_lock()` в `Xma::advance_read()` (добивает остаточные `xma_drained`) и опциональный флаг `LARP_AUDIO_FORCE_WASAPI=1` для отладки обычного WASAPI.
+- **Меню паузы, маркеры карты, Ultrawide и фикс мерцания на закате (`exit_game.rs`, `mapmark.rs`, `settings.rs`, `34fb51b8a0312e82`):**
+  - В меню паузы добавлен нативный пункт **Выход из игры / Exit Game** (`LARP_EXIT_GAME=0` отключает; порт из LMB v0.9.1 / Tequila).
+  - Исправлено смещение маркеров на карте паузы — теперь метка ставится точно под курсором (`mapmark.rs`; порт из VK v0.9.2 / Tequila).
+  - Добавлено разрешение **`3840x1200`** (32:10) в F10 и автовыбор лаунчера.
+  - Исправлено мерцание дальних деревьев и воды на закате + добавлены NaN/Inf-гарды в GI-шейдер `34fb51b8a0312e82.compute.hlsl` (порт из Tequila `87203799`).
+
+### Включено из v1.1.3
 
 - **Звук без прерываний и `xma_drained` (`audio/device.rs`, `audio.rs`, `placement.rs`):**
   - **Подтверждённый 100 мс WASAPI-буфер:** поднят дефолт `LARP_AUDIO_DEVICE_MS` с `80` до `100 мс`, добавлен динамический перехват `IMMDevice::Activate` + `IAudioClient`/`IAudioClient2`/`IAudioClient3`, проверено вживую на Windows 11 через `xaudio2_9.dll` (`XAudio2Create` + `CreateMasteringVoice` → `asked_ms=100, refused=false`).

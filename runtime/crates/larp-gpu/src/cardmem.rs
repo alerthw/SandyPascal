@@ -174,16 +174,44 @@ fn look() -> (Option<Figures>, u64) {
     (l.figures, l.heaps)
 }
 
+/// Dedicated physical VRAM of the active adapter in bytes (0 if unknown).
+pub(crate) fn dedicated_bytes() -> u64 {
+    crate::host::host().map_or(0, |h| h.adapter_memory())
+}
+
+/// Caps optimistic Windows DXGI budgets at 85% of physical dedicated VRAM on tight
+/// `< 10 GiB` cards (ported from recompdev/tequila `882d21a1` / Prosecco v6.5),
+/// leaving headroom for driver/WDDM/swapchain allocations outside DXGI pools.
+fn adaptive_tight_budget(system: u64, dedicated: u64, guard_on: bool) -> u64 {
+    if guard_on && dedicated != 0 && dedicated < (10 << 30) {
+        system.min(dedicated.saturating_mul(85) / 100)
+    } else {
+        system
+    }
+}
+
+fn tight_budget_cap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_VRAM_GUARD")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 fn refresh_look(l: &mut Look) {
     let frame = crate::frame::current();
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return;
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    let dedicated = dedicated_bytes();
+    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| {
+        let budget = if asked == 0 {
+            adaptive_tight_budget(system, dedicated, tight_budget_cap_on())
+        } else {
+            system.min(asked)
+        };
+        Figures { budget, system, used }
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
@@ -403,7 +431,9 @@ pub(crate) fn pressure_tick(frame: u64) {
     *seen_budget = budget_total;
     *seen_space = space_total;
     let refused = delta_budget.saturating_add(delta_space);
-    let card_over = figures().is_some_and(|f| f.used > f.target());
+    let sample_fig = figures();
+    crate::stream6::observe(sample_fig, 0);
+    let card_over = sample_fig.is_some_and(|f| f.used > f.target());
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
@@ -564,13 +594,14 @@ fn may_grow_after(
     sample: impl FnOnce() -> Option<u64>,
 ) -> bool {
     let Some(f) = figures else { return true };
+    let target = f.target().saturating_sub(crate::stream6::growth_margin(f.budget));
     // Growth since the look can only add to the charge: reject early without
     // locking the texture heap pool when the request already exceeds the target.
-    if f.used.saturating_add(bytes) > f.target() {
+    if f.used.saturating_add(bytes) > target {
         return false;
     }
     let grown = sample().map_or(0, |heaps| heaps.saturating_sub(at_look));
-    f.used.saturating_add(grown).saturating_add(bytes) <= f.target()
+    f.used.saturating_add(grown).saturating_add(bytes) <= target
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's

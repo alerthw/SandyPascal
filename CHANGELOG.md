@@ -1,4 +1,27 @@
-# SandyPascal 1.1.3 Beta — Zero-Underrun Audio, Async Submit-Release, Stall Fixes & Universal GPU Labels
+# SandyPascal 1.1.4 Beta — SysDependency LIFO Futex, Tight-VRAM Guard, Anti-Hitch PSO Bound, Exit Game, Map Markers & Dusk GI Fix
+
+Windows x64 portable update (`SandyPascal-v1.1.4-win64.zip`). Free and open-source (**GPL-3.0-or-later**, see [LICENSE](LICENSE) & [ATTRIBUTION.md](ATTRIBUTION.md)). No game files or copyrighted assets included. Built with full whole-program **Fat LTO** (`lto = "fat"`, `codegen-units = 1`, `CARGO_INCREMENTAL=0`) and Sandy Bridge AVX1 compatibility (`-C target-cpu=sandybridge -C target-feature=-pclmulqdq`). **Zero changes in `larp-shader` or `shader_cache.rs`:** existing compiled GPU pipeline caches stay intact across NVIDIA, AMD, and Intel (only 1 updated GI replacement compute shader compiles in ~0.1 s).
+
+## What's new in v1.1.4
+
+- **Unified `SysDependency` User-Space LIFO Job Futex & CPU Priority (`hooks.rs`, `run.rs`):**
+  - Ported Tequila `v1.0.0` cache-warm user-space LIFO `WaitOnAddress` / `WakeByAddressSingle` futex (`LARP_JOB_FUTEX=1`, `LARP_PC_FUTEX_WARM=1`, `_rdtsc()` warm-core LIFO) unified cleanly inside the `0x4DA4240` hook alongside `Hybrid38` `rage_worker_cap` (zero hook collision; preserves 4C/8T stability).
+  - Added guarded `ABOVE_NORMAL_PRIORITY_CLASS` on ≥14 logical CPU systems (`LARP_PC_PROCESS_PRIORITY=0`/`normal` disables).
+- **Tight-VRAM `< 10 GiB` Guard & 6–8 GB Streaming Sizing (`stream6.rs`, `cardmem.rs`, `pager.rs`):**
+  - Ported 5-tier VRAM usage controller (`stream6.rs`, auto on `< 10 GiB` GPUs, `LARP_VRAM_GUARD=0` disables; from Prosecco v6.5 / Tequila `882d21a1`) and 85% adaptive VRAM budget cap in `cardmem.rs`.
+  - Ported Tequila `19913c57` / VODKA 0.9.2 6–8 GB streaming target sizing (`1/2` budget on 6 GB, `3/5` capped at `4000 MiB` on 8 GB, `16 MiB` small-category protection) in `pager.rs`.
+- **Anti-Hitch Bounded Graphics PSO Wait & Audio Polish (`pipeline/make.rs`, `audio.rs`, `audio/device.rs`):**
+  - Bounded per-frame waits on unseen non-lasting graphics PSOs to **`8 ms`** (`LARP_PIPELINE_WAIT_MS`, default `8`; `inf` restores unbounded waits) while keeping compute/bake/cull pipelines 100% synchronous.
+  - Added a bounded 120 µs retry/yield on `slot.voice.try_lock()` in `Xma::advance_read()` when drained, plus opt-in `LARP_AUDIO_FORCE_WASAPI=1` for plain WASAPI endpoint fallback testing.
+- **Pause Menu Exit Game, Cursor-Accurate Map Markers, `3840x1200` & Dusk GI Fix (`exit_game.rs`, `mapmark.rs`, `settings.rs`, `34fb51b8a0312e82.compute.hlsl`):**
+  - Ported native pause-menu **Exit Game** row (`LARP_EXIT_GAME=0` disables; LMB v0.9.1 / Tequila `b7e7e972`).
+  - Ported cursor-accurate pause map markers (`mapmark.rs`; VK v0.9.2 / Tequila `e4886623`).
+  - Added **`3840x1200`** (32:10) ultrawide preset (`daab60cc`) in F10 and launcher auto-detection.
+  - Ported dusk far trees & water temporal GI flicker fix + NaN/Inf radiance guards (`87203799`) into Classic `34fb51b8a0312e82.compute.hlsl`.
+
+---
+
+## Included from v1.1.3 Beta — Zero-Underrun Audio, Async Submit-Release, Stall Fixes & Universal GPU Labels
 
 Windows x64 portable update (`SandyPascal-v1.1.3-win64.zip`). Free and open-source (**GPL-3.0-or-later**, see [LICENSE](LICENSE) & [ATTRIBUTION.md](ATTRIBUTION.md)). No game files or copyrighted assets included. Built with full whole-program **Fat LTO** (`lto = "fat"`, `codegen-units = 1`, `CARGO_INCREMENTAL=0`) and Sandy Bridge AVX1 compatibility (`-C target-cpu=sandybridge -C target-feature=-pclmulqdq`). **Zero changes in `larp-shader` or `shader_cache.rs`:** existing compiled GPU pipeline caches stay 100% intact across NVIDIA, AMD, and Intel (0% re-translation, 0% recompile).
 

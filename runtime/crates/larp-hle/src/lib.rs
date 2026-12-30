@@ -28,8 +28,10 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod exit_game;
 pub mod firstperson;
 mod host;
+pub mod mapmark;
 pub mod modules;
 pub mod mouselook;
 pub mod native_actions;

@@ -5,7 +5,8 @@
 pub mod stream_speed;
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -3227,23 +3228,296 @@ pub fn mirror_render_scale_cap(blake3_hex: &str, base: usize, percent: u32) {
 }
 
 // ---------------------------------------------------------------------------
-// Hybrid 38: RAGE sysDependencyScheduler active-worker cap (`LARP_RAGE_WORKERS`)
+// Hybrid 38 + Tequila v1.0.0 (`11402730` / LMB v0.6.3, GPL-3.0-or-later):
+// Unified RAGE `SysDependency` worker cap (`LARP_RAGE_WORKERS`) + user-space
+// futex (`LARP_JOB_FUTEX=1`) with exact wake, linked-pool recheck, and warm
+// LIFO worker wakes (`LARP_PC_FUTEX_WARM=1`).
 //
 // Xbox Series S/X runs 14 interchangeable worker threads in `0x221c254` sharing
 // one lock-free ring buffer (`0x4d9d9f0`), woken via `0x4da4240(pool, want)`.
-// On PC, waking all 14 `Prio=9` workers simultaneously starves `larp-list-0..6`
-// and `larp-submit-ahead`, causes severe cache-line ping-pong (60–65% Xeon CPU
-// even in the pause menu), and induces 1–2 s micro-freezes on 4C/8T CPUs
-// (Issue #7). Because every worker in a pool drains the exact same shared ring
-// buffers, clamping `want` inside `0x4da4240` for pools with `worker_count > cap`
-// keeps excess workers peacefully asleep in `WaitForSingleObject` at 0% CPU
-// without touching small dedicated pools (e.g. 1–4 worker audio pools).
+// On PC, waking all 14 workers simultaneously via kernel `SetEvent` starves
+// `larp-list-*` / `larp-submit-ahead` and incurs thousands of kernel calls/sec.
+// Combining `rage_worker_cap` with Tequila's user-space `WaitOnAddress` /
+// `WakeByAddressSingle` + warm LIFO wake keeps excess workers asleep at 0% CPU
+// (protecting 4C/8T CPUs, Issue #7) while waking the warmest L1/L2-cached
+// spinning worker in ~50 ns with zero syscalls.
+
+const SYSDEP_WAKE_RVA: usize = 0x04DA_4240;
+const SYSDEP_WAIT_RVA: usize = 0x0221_C3B9;
+const SYSDEP_WAIT_OLD: [u8; 9] = [0x48, 0x8B, 0x4E, 0x18, 0xE8, 0x0E, 0xC1, 0xF5, 0xFD];
+const SYSDEP_SLOT_STRIDE: usize = 0x40;
+const SYSDEP_SLOT_AWAKE: usize = 0x10;
+const SYSDEP_WAIT_TIMEOUT_MS: u32 = 50;
+const SYSDEP_MAX_EXACT_SLOTS: usize = 64;
+const SYSDEP_SLOT_POOL: usize = 0x08;
+const SYSDEP_POOL_QUEUES: usize = 0x08;
+const SYSDEP_POOL_TOP_PRIORITY: usize = 0x18;
+const SYSDEP_POOL_LINKED: usize = 0x30;
+const SYSDEP_QUEUE_STRIDE: usize = 0x6008;
+const SYSDEP_QUEUE_DEQUEUE: usize = 0x04;
+const SYSDEP_QUEUE_SEQS: usize = 0x08;
+const SYSDEP_QUEUE_MASK: u32 = 0x7FF;
+const SYSDEP_GLANCES: u32 = 32;
+
+#[repr(align(128))]
+struct SysDepAlone<T>(T);
 
 static RAGE_WAKE_ORIG: AtomicUsize = AtomicUsize::new(0);
 static RAGE_WORKER_CAP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static RAGE_WAKE_CALLS: AtomicU64 = AtomicU64::new(0);
 static RAGE_WAKE_CLAMPED: AtomicU64 = AtomicU64::new(0);
 static RAGE_WAKE_LOGGED_POOL: AtomicBool = AtomicBool::new(false);
+static SYSDEP_FUTEX_READY: AtomicBool = AtomicBool::new(false);
+static SYSDEP_PARKED: [SysDepAlone<AtomicU32>; 128] = [const { SysDepAlone(AtomicU32::new(0)) }; 128];
+static SYSDEP_PARK_SEQ: [SysDepAlone<AtomicU64>; 128] = [const { SysDepAlone(AtomicU64::new(0)) }; 128];
+
+#[link(name = "api-ms-win-core-synch-l1-2-0", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn WaitOnAddress(
+        address: *const c_void,
+        compare_address: *const c_void,
+        address_size: usize,
+        dw_milliseconds: u32,
+    ) -> i32;
+    fn WakeByAddressSingle(address: *const c_void);
+}
+
+fn sysdep_default_on(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn job_futex_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| sysdep_default_on(std::env::var("LARP_JOB_FUTEX").ok().as_deref()))
+}
+
+fn sysdep_exact_wake_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| sysdep_default_on(std::env::var("LARP_SYSDEP_EXACT_WAKE").ok().as_deref()))
+}
+
+fn sysdep_linked_recheck_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| sysdep_default_on(std::env::var("LARP_SYSDEP_LINKED_RECHECK").ok().as_deref()))
+}
+
+fn sysdep_futex_opt_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| sysdep_default_on(std::env::var("LARP_PC_FUTEX_OPT").ok().as_deref()))
+}
+
+fn sysdep_futex_warm_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| sysdep_default_on(std::env::var("LARP_PC_FUTEX_WARM").ok().as_deref()))
+}
+
+fn sysdep_futex_glances() -> u32 {
+    static COUNT: OnceLock<u32> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::env::var("LARP_JOB_FUTEX_GLANCES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v <= 4096)
+            .unwrap_or(SYSDEP_GLANCES)
+    })
+}
+
+fn sysdep_parked_at(awake: &AtomicU32) -> &'static AtomicU32 {
+    &SYSDEP_PARKED[(awake.as_ptr() as usize / SYSDEP_SLOT_STRIDE) % SYSDEP_PARKED.len()].0
+}
+
+fn sysdep_park_seq_at(awake: &AtomicU32) -> &'static AtomicU64 {
+    &SYSDEP_PARK_SEQ[(awake.as_ptr() as usize / SYSDEP_SLOT_STRIDE) % SYSDEP_PARK_SEQ.len()].0
+}
+
+#[inline(always)]
+fn sysdep_stamp_seq() -> u64 {
+    // SAFETY: RDTSC is baseline on all x86_64 CPUs including Sandy Bridge.
+    (unsafe { std::arch::x86_64::_rdtsc() }) >> 1
+}
+
+#[inline]
+unsafe fn sysdep_awake<'a>(slots: usize, i: usize) -> &'a AtomicU32 {
+    unsafe { &*((slots + i * SYSDEP_SLOT_STRIDE + SYSDEP_SLOT_AWAKE) as *const AtomicU32) }
+}
+
+unsafe fn sysdep_published_head(queue: usize) -> Option<u32> {
+    let dequeue = unsafe { &*((queue + SYSDEP_QUEUE_DEQUEUE) as *const AtomicU32) }.load(Ordering::Acquire);
+    let seq = unsafe { &*((queue + SYSDEP_QUEUE_SEQS + 4 * (dequeue & SYSDEP_QUEUE_MASK) as usize) as *const AtomicU32) };
+    (seq.load(Ordering::Acquire) == dequeue.wrapping_add(1)).then_some(dequeue)
+}
+
+unsafe fn sysdep_pool_has_published_job(pool: usize) -> bool {
+    if pool == 0 {
+        return false;
+    }
+    let top = unsafe { ((pool + SYSDEP_POOL_TOP_PRIORITY) as *const i32).read_volatile() };
+    let queues = unsafe { ((pool + SYSDEP_POOL_QUEUES) as *const usize).read_volatile() };
+    if top < 0 || queues == 0 {
+        return false;
+    }
+    (0..=top as usize)
+        .rev()
+        .any(|priority| unsafe { sysdep_published_head(queues + priority * SYSDEP_QUEUE_STRIDE) }.is_some())
+}
+
+unsafe fn sysdep_linked_job_waiting(slot: usize) -> bool {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    let pool = unsafe { ((slot + SYSDEP_SLOT_POOL) as *const usize).read_volatile() };
+    if pool == 0 {
+        return false;
+    }
+    let linked = unsafe { &*((pool + SYSDEP_POOL_LINKED) as *const AtomicUsize) }.load(Ordering::Acquire);
+    unsafe { sysdep_pool_has_published_job(linked) }
+}
+
+fn sysdep_wake_one(awake: &AtomicU32, opt: bool) {
+    if opt && sysdep_parked_at(awake).load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    // SAFETY: valid address of an aligned u32 awake flag.
+    unsafe { WakeByAddressSingle((awake as *const AtomicU32).cast()) };
+}
+
+fn sysdep_wake_mask_warm<'a>(
+    n: usize,
+    ask: i32,
+    slot: impl Fn(usize) -> &'a AtomicU32,
+    unparked: impl Fn(usize) -> bool,
+    seq: impl Fn(usize) -> u64,
+    mut wake: impl FnMut(usize),
+) -> u32 {
+    debug_assert!(n <= u64::BITS as usize);
+    let mut need = ask.min(n as i32);
+    if need <= 0 {
+        return 0;
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
+    let mut sleepers = 0u64;
+    for i in 0..n {
+        if slot(i).load(Ordering::SeqCst) == 0 {
+            sleepers |= 1u64 << i;
+        } else {
+            need -= 1;
+            if need == 0 {
+                return 0;
+            }
+        }
+    }
+    let mut woken = 0;
+    while need > 0 && sleepers != 0 {
+        let mut scan = sleepers;
+        let mut best_i = scan.trailing_zeros() as usize;
+        let mut best_score = 0u64;
+        let mut first = true;
+        while scan != 0 {
+            let i = scan.trailing_zeros() as usize;
+            scan &= scan - 1;
+            let score = (u64::from(unparked(i)) << 63) | (seq(i) & ((1u64 << 63) - 1));
+            if first || score > best_score {
+                best_i = i;
+                best_score = score;
+                first = false;
+            }
+        }
+        sleepers &= !(1u64 << best_i);
+        if slot(best_i).compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+            wake(best_i);
+            woken += 1;
+        }
+        need -= 1;
+    }
+    woken
+}
+
+fn sysdep_wake_mask<'a>(
+    n: usize,
+    ask: i32,
+    slot: impl Fn(usize) -> &'a AtomicU32,
+    mut wake: impl FnMut(usize),
+) -> u32 {
+    debug_assert!(n <= u64::BITS as usize);
+    let mut need = ask.min(n as i32);
+    if need <= 0 {
+        return 0;
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
+    let mut sleepers = 0u64;
+    for i in 0..n {
+        if slot(i).load(Ordering::SeqCst) == 0 {
+            sleepers |= 1u64 << i;
+        } else {
+            need -= 1;
+            if need == 0 {
+                return 0;
+            }
+        }
+    }
+    let mut woken = 0;
+    while need > 0 && sleepers != 0 {
+        let i = sleepers.trailing_zeros() as usize;
+        sleepers &= sleepers - 1;
+        if slot(i).compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+            wake(i);
+            woken += 1;
+        }
+        need -= 1;
+    }
+    woken
+}
+
+extern "system" fn sysdep_worker_wait(slot: usize) {
+    // SAFETY: `slot` is the calling SysDependency worker's own slot.
+    unsafe {
+        let awake = &*((slot + SYSDEP_SLOT_AWAKE) as *const AtomicU32);
+        let sleep = || {
+            let zero: u32 = 0;
+            let _ = WaitOnAddress(awake.as_ptr().cast(), (&raw const zero).cast(), 4, SYSDEP_WAIT_TIMEOUT_MS);
+        };
+        if awake.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        if sysdep_linked_recheck_enabled() {
+            if sysdep_linked_job_waiting(slot) {
+                awake.store(1, Ordering::SeqCst);
+                return;
+            }
+            if awake.load(Ordering::Acquire) != 0 {
+                return;
+            }
+        }
+        if sysdep_futex_opt_enabled() {
+            let warm = sysdep_futex_warm_enabled();
+            if warm {
+                sysdep_park_seq_at(awake).store(sysdep_stamp_seq(), Ordering::Relaxed);
+            }
+            for _ in 0..sysdep_futex_glances() {
+                std::hint::spin_loop();
+                if awake.load(Ordering::Acquire) != 0 {
+                    return;
+                }
+            }
+            if warm {
+                sysdep_park_seq_at(awake).store(sysdep_stamp_seq(), Ordering::Relaxed);
+            }
+            let parked = sysdep_parked_at(awake);
+            parked.fetch_add(1, Ordering::SeqCst);
+            if awake.load(Ordering::SeqCst) == 0 {
+                sleep();
+            }
+            parked.fetch_sub(1, Ordering::SeqCst);
+        } else {
+            sleep();
+        }
+        let _ = awake.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Acquire);
+    }
+}
+
+fn sysdep_wait_stub(wait: usize) -> Vec<u8> {
+    let mut stub = vec![0x48, 0x89, 0xF1, 0xFF, 0x25, 0, 0, 0, 0];
+    stub.extend((wait as u64).to_le_bytes());
+    stub
+}
 
 fn resolve_rage_worker_cap(raw: Option<&str>, logical: usize) -> i32 {
     let default_cap = if logical <= 4 {
@@ -3283,6 +3557,7 @@ extern "system" fn rage_wake_workers_detour(pool: *const c_void, want: i32) {
                     pool_workers = count,
                     requested = want,
                     capped_to = cap,
+                    futex = SYSDEP_FUTEX_READY.load(Ordering::Acquire),
                     "Hybrid38 rage_worker_cap: active on multi-worker RAGE pool"
                 );
             }
@@ -3292,6 +3567,61 @@ extern "system" fn rage_wake_workers_detour(pool: *const c_void, want: i32) {
     if n & 0xFFFF == 0 {
         let c = RAGE_WAKE_CLAMPED.load(Ordering::Relaxed);
         tracing::debug!(calls = n, clamped = c, cap, "Hybrid38 rage_worker_cap counters");
+    }
+    if SYSDEP_FUTEX_READY.load(Ordering::Acquire) && !pool.is_null() {
+        // SAFETY: `pool` is a live SysDependency pool (slots at +0, count at +0x14).
+        unsafe {
+            let p = pool as usize;
+            let worker_count = ((p + 0x14) as *const u32).read() as usize;
+            if worker_count == 0 {
+                return;
+            }
+            let slots = (p as *const usize).read();
+            if slots == 0 {
+                return;
+            }
+            let opt = sysdep_futex_opt_enabled();
+            if sysdep_exact_wake_enabled() && worker_count <= SYSDEP_MAX_EXACT_SLOTS {
+                if opt && sysdep_futex_warm_enabled() {
+                    sysdep_wake_mask_warm(
+                        worker_count,
+                        clamped,
+                        |i| sysdep_awake(slots, i),
+                        |i| sysdep_parked_at(sysdep_awake(slots, i)).load(Ordering::Acquire) == 0,
+                        |i| sysdep_park_seq_at(sysdep_awake(slots, i)).load(Ordering::Relaxed),
+                        |i| sysdep_wake_one(sysdep_awake(slots, i), opt),
+                    );
+                } else {
+                    sysdep_wake_mask(
+                        worker_count,
+                        clamped,
+                        |i| sysdep_awake(slots, i),
+                        |i| sysdep_wake_one(sysdep_awake(slots, i), opt),
+                    );
+                }
+                return;
+            }
+            let mut need = clamped.min(worker_count as i32);
+            for i in 0..worker_count {
+                need -= sysdep_awake(slots, i).load(Ordering::Acquire) as i32;
+                if need <= 0 {
+                    return;
+                }
+            }
+            for i in 0..worker_count {
+                let awake = sysdep_awake(slots, i);
+                if awake.load(Ordering::Relaxed) == 0
+                    && awake.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok()
+                {
+                    sysdep_wake_one(awake, opt);
+                    need -= 1;
+                    if need <= 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        return;
     }
     type Original = extern "system" fn(*const c_void, i32);
     // SAFETY: installed detour saved the original prologue trampoline at `RAGE_WAKE_ORIG`.
@@ -3305,11 +3635,12 @@ pub fn rage_worker_cap(blake3_hex: &str, base: usize) {
     }
     let logical = std::thread::available_parallelism().map_or(8, usize::from);
     let cap = resolve_rage_worker_cap(std::env::var("LARP_RAGE_WORKERS").ok().as_deref(), logical);
-    if cap <= 0 {
-        tracing::info!(logical, "Hybrid38 rage_worker_cap disabled (LARP_RAGE_WORKERS=0)");
+    let want_futex = job_futex_enabled();
+    if cap <= 0 && !want_futex {
+        tracing::info!(logical, "Hybrid38 rage_worker_cap and SysDependency futex both disabled");
         return;
     }
-    RAGE_WORKER_CAP.store(cap, Ordering::Release);
+    RAGE_WORKER_CAP.store(cap.max(0), Ordering::Release);
     // Verified 16-byte prologue at RVA 0x4da4240 (zero RIP-relative instructions):
     // push r14; push rsi; push rdi; push rbp; push rbx; sub rsp, 0x20; mov esi, [rcx+0x14]; test rsi, rsi
     const ENTRY: &[u8] = &[
@@ -3318,25 +3649,51 @@ pub fn rage_worker_cap(blake3_hex: &str, base: usize) {
     // SAFETY: hash matches Series X 1.0.2.1 image mapped at `base`, before title starts.
     match unsafe {
         larp_loader::detour(
-            base + 0x04DA_4240,
+            base + SYSDEP_WAKE_RVA,
             ENTRY,
             &[],
             rage_wake_workers_detour as *const () as usize,
             &RAGE_WAKE_ORIG,
         )
     } {
-        Ok(()) => tracing::info!(
-            cap,
-            logical,
-            "Hybrid38 rage_worker_cap installed at title+0x4da4240 (LARP_RAGE_WORKERS=0 to disable)"
-        ),
-        Err(error) => tracing::warn!(%error, "Hybrid38 rage_worker_cap not installed"),
+        Ok(()) => {
+            if want_futex {
+                let stub = sysdep_wait_stub(sysdep_worker_wait as *const () as usize);
+                // SAFETY: verified 9-byte call site at RVA 0x221C3B9.
+                match unsafe { larp_loader::call_stub(base + SYSDEP_WAIT_RVA, &SYSDEP_WAIT_OLD, &stub) } {
+                    Ok(()) => {
+                        SYSDEP_FUTEX_READY.store(true, Ordering::Release);
+                        tracing::info!(
+                            cap,
+                            logical,
+                            exact_wake = sysdep_exact_wake_enabled(),
+                            linked_recheck = sysdep_linked_recheck_enabled(),
+                            opt = sysdep_futex_opt_enabled(),
+                            warm = sysdep_futex_warm_enabled(),
+                            glances = sysdep_futex_glances(),
+                            "SysDependency LIFO futex + Hybrid38 rage_worker_cap installed (LARP_JOB_FUTEX=1)"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "SysDependency futex wait stub not placed; staying on kernel events");
+                    }
+                }
+            } else {
+                tracing::info!(
+                    cap,
+                    logical,
+                    "Hybrid38 rage_worker_cap installed at title+0x4da4240 (LARP_JOB_FUTEX=0)"
+                );
+            }
+        }
+        Err(error) => tracing::warn!(%error, "Hybrid38 rage_worker_cap / SysDependency futex not installed"),
     }
 }
 
 #[cfg(test)]
 mod hybrid38_tests {
-    use super::resolve_rage_worker_cap;
+    use super::{resolve_rage_worker_cap, sysdep_wake_mask_warm};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     #[test]
     fn hybrid38_rage_worker_cap_scales_safely_by_logical_threads() {
@@ -3350,5 +3707,24 @@ mod hybrid38_tests {
         assert_eq!(resolve_rage_worker_cap(Some("off"), 16), 0);
         assert_eq!(resolve_rage_worker_cap(Some("6"), 16), 6);
         assert_eq!(resolve_rage_worker_cap(Some("99"), 16), 14);
+    }
+
+    #[test]
+    fn sysdep_warm_wake_prefers_unparked_spinners_then_lifo_warmest_sleepers() {
+        let s: Vec<AtomicU32> = [0, 0, 0, 0, 0].into_iter().map(AtomicU32::new).collect();
+        let unparked = [false, true, false, true, false];
+        let seqs = [50u64, 100, 400, 250, 300];
+        let mut woken_order = Vec::new();
+        let count = sysdep_wake_mask_warm(
+            s.len(),
+            4,
+            |i| &s[i],
+            |i| unparked[i],
+            |i| seqs[i],
+            |i| woken_order.push(i),
+        );
+        assert_eq!(count, 4);
+        assert_eq!(woken_order, vec![3, 1, 2, 4]);
+        assert_eq!(s[0].load(Ordering::SeqCst), 0);
     }
 }

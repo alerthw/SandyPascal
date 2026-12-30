@@ -430,18 +430,36 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
     if physical == 0 {
         return 0;
     }
-    let third = (process_budget.min(physical) / 3) & !0xFFFF;
+    let avail = process_budget.min(physical);
+    let third = (avail / 3) & !0xFFFF;
     if nvidia_wine {
         return third.min(NVIDIA_WINE_MOST);
     }
     if physical >= (10 << 30) {
         return 0;
     }
-    third
+    // Ported from recompdev/tequila `19913c57` / VODKA 0.9.2 (GPL-3.0-or-later):
+    // cards under 7 GiB get half of their budget (instead of a third) so roads/objects
+    // stream reliably; 8-10 GB cards get 3/5 up to 4000 MiB (floor 2400 MiB or half).
+    if physical < TINY_CARD || process_budget == 0 {
+        return (avail / 2) & !0xFFFF;
+    }
+    let floor = AUTO_FLOOR.min(process_budget / 2);
+    let target = (avail * 3 / 5).min(EIGHT_GB_AUTO_CEIL).max(floor);
+    (target.min(avail)) & !0xFFFF
 }
 
 /// [`auto_category_target`]'s most on a discrete NVIDIA card under Wine.
 const NVIDIA_WINE_MOST: u64 = 3000 << 20;
+/// Below this much dedicated memory a card gets half the available budget.
+const TINY_CARD: u64 = 7 << 30;
+/// [`auto_category_target`]'s least on an 8-10 GB card (capped at half the process budget).
+const AUTO_FLOOR: u64 = 2400 << 20;
+/// [`auto_category_target`]'s most on an 8-10 GB card.
+const EIGHT_GB_AUTO_CEIL: u64 = 4000 << 20;
+/// Small-category protection (recompdev/tequila `19913c57` / LMB v0.6.3):
+/// categories <= 16 MiB keep their full native budget, and larger ones never drop below 16 MiB.
+const CATEGORY_FLOOR: u64 = 16 << 20;
 
 /// The target the launch asked for (`larp run --stream-budget`) lowers
 /// the category budgets in its ratio to the console pool. Where the
@@ -514,16 +532,25 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
         return None;
     }
     let mut categories = [[0u64; 2]; CATEGORIES];
+    let mut protected = 0u64;
     for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
-        // SAFETY: the title's ten budgets, eight bytes each, in its mapped
-        // image; its init thread is in the pager's init and nothing reads
-        // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
+        // SAFETY: the title's ten budgets, eight bytes each, in its mapped image.
+        let native = unsafe { ((t.categories + i * 8) as *const u64).read_volatile() };
+        *c = [native, native];
+        if native <= CATEGORY_FLOOR {
+            protected += native;
         }
+    }
+    let remaining = u128::from(asked.saturating_sub(protected));
+    let base = u128::from(own.saturating_sub(protected).max(1));
+    for (i, [native, scaled]) in categories.iter_mut().enumerate() {
+        if *native <= CATEGORY_FLOOR {
+            continue;
+        }
+        let share = (u128::from(*native) * remaining / base) as u64;
+        *scaled = (share & !0xFFFF).max(CATEGORY_FLOOR);
+        // SAFETY: init is paused before any streaming worker reads category budgets.
+        unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(*scaled) };
     }
     Some(categories)
 }
@@ -2222,10 +2249,10 @@ mod tests {
             let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
             // SAFETY: isolated live counters and category array, no workers.
             let changed = unsafe { scale_categories(&title, 2500 * MIB) }.unwrap();
-            assert_eq!(categories, [
-                678232064, 63242240, 65863680, 52690944, 65863680,
-                10485760, 5242880, 10485760, 655360, 0,
-            ]);
+            // The 41 MiB of small categories (<= 16 MiB) are preserved intact; the remaining
+            // categories scale by 2459/3936 down to whole 64 KiB pages.
+            assert_eq!(categories[..5], [10285, 959, 999, 799, 999].map(|pages| pages * PAGE as u64));
+            assert_eq!(categories[5..], [16, 8, 16, 1, 0].map(|mb| mb * MIB));
             assert_eq!(changed[0], [1029 * MIB, categories[0]]);
             assert_eq!(t.budget(), 3977 * MIB);
             // The recovered session needed about 3799 MiB despite those
@@ -2395,8 +2422,12 @@ mod tests {
         const MIB: u64 = 1 << 20;
         assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
         assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
-        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30, false), 2 << 30);
+        // 8-10 GB cards get 3/5 capped at 4000 MiB (floor 2400 MiB or half budget).
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), 4000 * MIB);
+        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30, false), ((6u64 << 30) * 3 / 5) & !0xFFFF);
+        // Under 7 GiB cards get half of their available budget instead of a third.
+        assert_eq!(auto_category_target(0, 6 << 30, 6 << 30, false), 3 << 30);
+        assert_eq!(auto_category_target(0, 4 << 30, 6 << 30, false), 2 << 30);
         assert_eq!(auto_category_target(0, 8 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 10 << 30, 10 << 30, false), 0);

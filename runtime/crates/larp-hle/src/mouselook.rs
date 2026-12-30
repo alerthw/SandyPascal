@@ -1143,6 +1143,11 @@ pub fn map_zoom_hooked() -> bool {
     MAP_ZOOM_HOOKED.load(Ordering::Relaxed)
 }
 
+/// The open map's camera pointer, or `0` when the map is closed (fallback for `mapmark`).
+pub(crate) fn live_map_camera() -> usize {
+    if map_active() { LIVE_MAP_CAM.load(Ordering::Acquire) } else { 0 }
+}
+
 fn image_bytes(base: usize, rva: usize, n: usize) -> &'static [u8] {
     // SAFETY: inside the image of [`BUILD`] (its offsets).
     unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) }

@@ -311,6 +311,7 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     let w = number(&h["width"]);
     let y = number(&h["height"]);
     let res = [
+        "3840x1200",
         "3440x1440",
         "2560x1600",
         "2560x1440",

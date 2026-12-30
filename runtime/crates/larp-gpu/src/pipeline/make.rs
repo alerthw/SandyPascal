@@ -701,8 +701,47 @@ fn notify_done() {
     }
 }
 
-/// Waiting allowed per title frame, over all threads.
+/// Waiting allowed per title frame, over all threads, when `waits_for_all` is off.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
+/// Default bounded wait per frame for non-compute, non-lasting graphics PSOs
+/// (`LARP_PIPELINE_WAIT_MS`): warm cached blobs finish in 1–4 ms with zero
+/// dropped draws, while slow cold compiles finish on background workers instead
+/// of hitching the title thread for 150–400 ms.
+const DEFAULT_PIPELINE_WAIT_MS: u64 = 8;
+
+fn parse_pipeline_wait_ms(raw: Option<&str>) -> Option<Duration> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(Duration::from_millis(DEFAULT_PIPELINE_WAIT_MS));
+    };
+    let lower = val.to_ascii_lowercase();
+    match lower.as_str() {
+        "auto" => Some(Duration::from_millis(DEFAULT_PIPELINE_WAIT_MS)),
+        "inf" | "all" | "off" | "full" | "none" | "unbounded" => None,
+        _ => match lower.parse::<u64>() {
+            Ok(ms) => Some(Duration::from_millis(ms.min(5000))),
+            Err(_) => {
+                tracing::warn!(
+                    value = val,
+                    "LARP_PIPELINE_WAIT_MS: unrecognized value (expected milliseconds 0..5000 or inf); using 8 ms"
+                );
+                Some(Duration::from_millis(DEFAULT_PIPELINE_WAIT_MS))
+            }
+        },
+    }
+}
+
+fn pipeline_wait_budget() -> Option<Duration> {
+    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let env = std::env::var("LARP_PIPELINE_WAIT_MS").ok();
+        let budget = parse_pipeline_wait_ms(env.as_deref());
+        tracing::info!(
+            wait_ms = ?budget.map(|d| d.as_millis() as u64),
+            "pipelines: bounded graphics PSO wait budget (LARP_PIPELINE_WAIT_MS)"
+        );
+        budget
+    })
+}
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
@@ -757,7 +796,21 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // them (#1640), eliminating multi-second title-thread stalls.
         let skip_quad = p.base.is_some() && !p.lasting() && !quad_variant_waits();
         if !skip_quad && (!p.is_async_geometry() || wait_all_graphics()) {
-            wait_for(p, frame);
+            // Compute, cull, and lasting (bake) pipelines always wait synchronously
+            // so persistent frame-to-frame state (hair/sky/GI) is never dropped.
+            // Other non-depth graphics PSOs wait up to `LARP_PIPELINE_WAIT_MS`
+            // (default 8 ms) on background workers so cached blobs draw on frame 0
+            // while cold compiles never stall gameplay for 150–400 ms.
+            let must_wait = p.computes() || p.lasting() || wait_all_graphics();
+            if !must_wait && workers() {
+                if let Some(budget) = pipeline_wait_budget() {
+                    wait_bounded(p, frame, budget);
+                } else {
+                    wait_for(p, frame);
+                }
+            } else {
+                wait_for(p, frame);
+            }
         }
     } else {
         wait(p, frame);
@@ -1610,8 +1663,45 @@ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// with nothing counted yet and waited the whole half second, 2.5 s of
 /// waiting in every frame in which pipelines were being made (several runs:
 /// "2504 ms waiting for pipelines" in each such frame).
+/// Bounded per-frame wait on background workers for non-lasting graphics PSOs
+/// (`LARP_PIPELINE_WAIT_MS`, default 8 ms). Unlike [`wait_for`], never calls
+/// `make_here` on the title thread so a slow cold compile cannot overrun the
+/// frame budget.
+fn wait_bounded(p: &Pending, frame: u64, budget: Duration) {
+    if budget.is_zero() || p.made.get().is_some() {
+        return;
+    }
+    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    let left = {
+        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        if spent.0 != frame {
+            *spent = (frame, Duration::ZERO);
+        }
+        let left = budget.saturating_sub(spent.1);
+        spent.1 += left;
+        left
+    };
+    if left.is_zero() {
+        return;
+    }
+    let started = Instant::now();
+    until_made(p, left);
+    let waited = started.elapsed();
+    crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, waited.as_micros() as u64);
+    let counted = waited.min(left);
+    {
+        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        if spent.0 == frame {
+            spent.1 = spent.1.saturating_sub(left - counted);
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::PipelineWaitUs, waited.as_micros() as u64);
+}
+
 fn wait(p: &Pending, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
+    let budget = pipeline_wait_budget().unwrap_or(WAIT_BUDGET);
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
@@ -1620,7 +1710,7 @@ fn wait(p: &Pending, frame: u64) {
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = WAIT_BUDGET.saturating_sub(spent.1);
+        let left = budget.saturating_sub(spent.1);
         spent.1 += left;
         left
     };
@@ -2901,5 +2991,18 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert!(parsed.contains("cs:052a2316a03b9ba1"));
         assert!(parsed.contains("gfx:abc"));
+    }
+
+    #[test]
+    fn pipeline_wait_ms_parsing() {
+        assert_eq!(parse_pipeline_wait_ms(None), Some(Duration::from_millis(8)));
+        assert_eq!(parse_pipeline_wait_ms(Some("")), Some(Duration::from_millis(8)));
+        assert_eq!(parse_pipeline_wait_ms(Some("auto")), Some(Duration::from_millis(8)));
+        assert_eq!(parse_pipeline_wait_ms(Some("0")), Some(Duration::ZERO));
+        assert_eq!(parse_pipeline_wait_ms(Some("25")), Some(Duration::from_millis(25)));
+        assert_eq!(parse_pipeline_wait_ms(Some("99999")), Some(Duration::from_millis(5000)));
+        assert_eq!(parse_pipeline_wait_ms(Some("inf")), None);
+        assert_eq!(parse_pipeline_wait_ms(Some("off")), None);
+        assert_eq!(parse_pipeline_wait_ms(Some("full")), None);
     }
 }

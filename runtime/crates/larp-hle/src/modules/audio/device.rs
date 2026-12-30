@@ -50,6 +50,26 @@ const IID_AUDIO_CLIENT3: Guid = Guid {
     d3: 0x4CD4,
     d4: [0x8C, 0x1A, 0x2B, 0x7A, 0x59, 0x87, 0xAD, 0x42],
 };
+// ISpatialAudioClient ({BBF8E066-AAAA-49BE-9A4D-FD2A858EA27F}): Windows Spatial Audio.
+const IID_SPATIAL_AUDIO_CLIENT: Guid = Guid {
+    d1: 0xBBF8_E066,
+    d2: 0xAAAA,
+    d3: 0x49BE,
+    d4: [0x9A, 0x4D, 0xFD, 0x2A, 0x85, 0x8E, 0xA2, 0x7F],
+};
+const E_NOINTERFACE: i32 = 0x8000_4002_u32 as i32;
+
+/// Opt-in (`LARP_AUDIO_FORCE_WASAPI=1`, default off): declines `ISpatialAudioClient`
+/// in `IMMDevice::Activate` with `E_NOINTERFACE` so titles with a plain WASAPI
+/// fallback open `IAudioClient::Initialize` (receiving the full 100-200 ms floor).
+fn force_wasapi_fallback() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_AUDIO_FORCE_WASAPI")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
 
 type Obj = *mut c_void;
 type ReleaseFn = unsafe extern "system" fn(Obj) -> u32;
@@ -169,6 +189,16 @@ unsafe extern "system" fn h_activate(
     let Some(address) = MM_DEVICE.original(unsafe { table(this) }) else {
         return E_FAIL.0;
     };
+    if !iid.is_null() && unsafe { *iid } == IID_SPATIAL_AUDIO_CLIENT && force_wasapi_fallback() {
+        if !out.is_null() {
+            unsafe { *out = std::ptr::null_mut() };
+        }
+        static LOGGED_FORCE: AtomicU32 = AtomicU32::new(0);
+        if LOGGED_FORCE.fetch_add(1, Ordering::Relaxed) < 4 {
+            tracing::info!("audio: declined ISpatialAudioClient (LARP_AUDIO_FORCE_WASAPI=1) to test plain WASAPI fallback");
+        }
+        return E_NOINTERFACE;
+    }
     let f = unsafe { std::mem::transmute::<usize, ActivateFn>(address) };
     let hr = unsafe { f(this, iid, clsctx, params, out) };
     if hr >= 0 && !iid.is_null() && !out.is_null() {

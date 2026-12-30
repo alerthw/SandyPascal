@@ -408,6 +408,7 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
+            c("3840x1200", size(3840, 1200)),
             c("3440x1440", size(3440, 1440)),
             c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
@@ -930,10 +931,12 @@ mod tests {
             if !title_lists(w, h) {
                 let is_16_10 = w * 10 == h * 16;
                 let is_21_9 = matches!((w, h), (3440, 1440) | (2560, 1080));
-                assert!(is_16_10 || is_21_9, "{w}x{h}");
+                let is_32_10 = (w, h) == (3840, 1200);
+                assert!(is_16_10 || is_21_9 || is_32_10, "{w}x{h}");
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }
+        assert_eq!(ui_plane(3840, 1200), (6912, 2160));
         assert_eq!(ui_plane(3440, 1440), (5160, 2160));
         assert_eq!(ui_plane(2560, 1080), (5120, 2160));
         assert_eq!(ui_plane(2560, 1600), (3840, 2400));
@@ -942,8 +945,10 @@ mod tests {
         assert_eq!(ui_plane(1920, 1080), (3840, 2160));
         assert_eq!(output_choice(" 2560x1600 "), Some((2560, 1600)));
         assert!(!title_lists(2560, 1600));
+        assert_eq!(output_choice("3840x1200"), Some((3840, 1200)));
         assert_eq!(output_choice("3440x1440"), Some((3440, 1440)));
         assert_eq!(output_choice("2560x1080"), Some((2560, 1080)));
+        assert!(!title_lists(3840, 1200));
         assert!(!title_lists(3440, 1440));
         assert!(!title_lists(2560, 1080));
         assert_eq!(output_choice("5120x1440"), None);
