@@ -8,11 +8,8 @@
 //! `file` (package paths), `thread` (TLS callbacks for title threads),
 //! `xaudio2`, `xstore` stubs.
 
-pub mod apu;
-pub mod audio;
 pub mod d3d12x;
 pub mod display;
-pub mod dsp;
 pub mod dstorage;
 pub mod files;
 pub mod gameinput;
@@ -21,6 +18,7 @@ pub mod lifecycle;
 pub mod media;
 pub mod net;
 pub mod placement;
+pub mod sound;
 pub mod speech;
 pub mod storage;
 pub mod waits;
@@ -45,10 +43,8 @@ pub(crate) fn all() -> Vec<HleModule> {
         xgameruntime::module(),
         gameinput::module(),
         d3d12x::module(),
-        audio::module(),
-        dsp::module(),
+        sound::module(),
         xg::module(),
-        apu::module(),
         media::module(),
         dstorage::module(),
         files::module(),

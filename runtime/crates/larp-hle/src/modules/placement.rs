@@ -594,6 +594,7 @@ pub(crate) fn is_audio_mixer_thread() -> bool {
 /// Marks the calling thread as a real title audio mixer thread and, when
 /// `LARP_AUDIO_DEDICATED_CORE=1` is active and the thread runs at
 /// `THREAD_PRIORITY_TIME_CRITICAL`, pins it exclusively to the reserved audio core.
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn mark_audio_mixer_thread(source: &'static str) {
     if AUDIO_MIXER_PINNED.get() {
@@ -732,13 +733,24 @@ pub(crate) fn audio_mmcss() -> bool {
 // `DSP late` to regress from 0 to 5-19 (triggering Hybrid19 reduction=2).
 // Keep default OFF so raw TIME_CRITICAL (15) + EcoQoS-off + dedicated core
 // delivers deterministic <50 us scheduling and 0 DSP late.
+#[allow(dead_code)]
 pub(crate) fn audio_mixer_mmcss() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| priority_opt_in(std::env::var("LARP_AUDIO_MIXER_MMCSS").ok().as_deref()))
 }
 
+/// Initializes a `tequila-sound` decoder worker thread (console float mode,
+/// high-QoS power throttling disabled, and audio-core affinity policy).
+pub fn sound_worker() {
+    console_float_mode();
+    let thread = current_thread();
+    let _ = disable_thread_power_throttling(thread);
+    let _ = bind_audio(thread, AudioCores::get());
+}
+
 /// Keep the returned guard for the whole worker loop. XMA can opt out of
 /// priority changes while keeping the console float mode and affinity.
+#[allow(dead_code)]
 #[must_use]
 pub(crate) fn audio_thread(priority: Option<i32>, role: &'static str, mmcss: bool) -> Option<ProAudio> {
     console_float_mode();

@@ -327,6 +327,33 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // Native PC audio subsystem (ported from recompdev/tequila `tequila-sound`,
+    // GPL-3.0-or-later, with Sandy Bridge / Ivy Bridge AVX1 & SSE2 reverb dispatch).
+    // Replaces engine XMA2, Opus, reverb, and output endpoint hooks before
+    // `larp_recomp` and `prepare_cpu_compat` touch title code.
+    #[cfg(windows)]
+    {
+        let sound_host = tequila_sound::Host {
+            begins: Some(larp_hle::modules::placement::sound_worker),
+            ..tequila_sound::Host::from_env()
+        };
+        // SAFETY: image is mapped, imports are bound, and no title thread executes yet.
+        match unsafe { tequila_sound::install(image.base(), sound_host) } {
+            Ok(()) => {
+                println!("sound          tequila-sound active (native XMA2 / Opus / Reverb / endpoint proxy)");
+                let _ = std::thread::Builder::new().name("sp-sound-log".into()).spawn(|| {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(10));
+                        tracing::info!("{}", tequila_sound::line());
+                    }
+                });
+            }
+            Err(why) => {
+                tracing::warn!(%why, "sound: tequila-sound skipped for this build");
+                println!("sound          skipped: {why}");
+            }
+        }
+    }
     // Surgical Rust recompilation of hot pure-CPU title functions (ported from
     // recompdev/tequila & larp-more-better, GPL-3.0-or-later, with native Sandy
     // Bridge AVX1/SSE4.2 SIMD). Runs AFTER title hooks/TLS setup and BEFORE
@@ -597,7 +624,7 @@ fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
 #[cfg(feature = "diagnostics")]
 fn diagnostics() {
     larp_loader::dump_stacks_on_schedule();
-    larp_hle::modules::audio::timing_probe();
+    larp_hle::modules::sound::timing_probe();
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.

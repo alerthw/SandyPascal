@@ -380,7 +380,7 @@ float3 limit_isolated(float3 c, uint2 p, uint lane, inout bool modified) {
     bool is_refl = refl_cap_mult > 0.50;
     float hue_mag = max(abs(hue.x), abs(hue.y));
     bool check_mix = is_refl && peak > 0.004 && hue_mag > 0.26;
-    [branch] if ((flags & 1u) != 0u && (peak > 0.08 || check_mix)) {
+    [branch] if ((flags & 1u) != 0u && (peak > 0.004 || check_mix)) {
         // Shift the window inward on tile edges. An ordinary clipped
         // radius-one stencil has only three neighbors at 8x8 corners, so
         // those lanes used to escape the five-neighbor test every frame.
@@ -411,7 +411,9 @@ float3 limit_isolated(float3 c, uint2 p, uint lane, inout bool modified) {
         // pair more gently than a single firefly. Scale RGB uniformly.
         if (min(extent.x, 3u) * min(extent.y, 3u) >= 6u) {
             // Preserve structure: never blur RGB or sample outside this snapshot.
-            float cap = max(0.08, max(2.15 * second, 0.45 * first));
+            // Relative floor (0.004) catches dark-interior white reflection fireflies
+            // under high auto-exposure while leaving >=2-neighbor highlights untouched.
+            float cap = max(0.004, max(2.15 * second, 0.45 * first));
             if (peak > cap) {
                 modified = true;
                 c *= cap / peak;
@@ -553,6 +555,7 @@ void guard_miss_u32(uint3 at : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
 
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
+groupshared float4 sh_probe[64];
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
 }
@@ -567,38 +570,85 @@ uint pack(float3 c) {
 }
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void raise(uint3 at : SV_DispatchThreadID) {
+void raise(uint3 at : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
     float2 size = float2(width, height);
-    if (at.x >= width || at.y >= height) return;
+    bool valid = at.x < width && at.y < height;
     int2 p = int2(at.xy);
-    float3 was = unpack(light[p]);
+    float3 was = 0.0;
     bool was_sanitized = false;
-    if (any((asuint(was) & 0x7fffffffu) >= 0x7f800000u)) {
-        was = 0.0;
-        was_sanitized = true;
-    }
-    was = max(was, 0.0);
-    // Filter corrupted/aliased probe garbage channels (ported from PascalVODKA):
-    // magenta/violet, electric-blue, acid-green, and electric-cyan spikes left by
-    // unbuilt or recently-reset screen probes.
-    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) {
-        was = 0.0;
-        was_sanitized = true;
-    }
-    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) {
-        was = 0.0;
-        was_sanitized = true;
-    }
     bool chroma_on = (flags & 1u) != 0u;
     bool whole_on = (flags & 2u) != 0u;
-    if (chroma_on) {
-        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) {
+    float center_z = 0.0;
+    if (valid) {
+        was = unpack(light[p]);
+        if (any((asuint(was) & 0x7fffffffu) >= 0x7f800000u)) {
             was = 0.0;
             was_sanitized = true;
         }
-        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) {
+        was = max(was, 0.0);
+        // Filter corrupted/aliased probe garbage channels (ported from PascalVODKA):
+        // magenta/violet, electric-blue, acid-green, and electric-cyan spikes left by
+        // unbuilt or recently-reset screen probes.
+        if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) {
             was = 0.0;
             was_sanitized = true;
+        }
+        if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) {
+            was = 0.0;
+            was_sanitized = true;
+        }
+        if (chroma_on) {
+            if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) {
+                was = 0.0;
+                was_sanitized = true;
+            }
+            if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) {
+                was = 0.0;
+                was_sanitized = true;
+            }
+        }
+        float d0 = depth.Load(int3(p, 0));
+        center_z = min(near / max(d0, 1e-7), 1000.0);
+    }
+    sh_probe[lane] = valid ? float4(was, center_z) : 0.0;
+    GroupMemoryBarrierWithGroupSync();
+    if (!valid) return;
+
+    float peak = max(was.r, max(was.g, was.b));
+    // Depth-aware 3x3 white/neutral firefly despiker for interior screen probes:
+    // removes isolated 1-pixel (and twin) bright probe dots on continuous matte
+    // surfaces under high indoor auto-exposure, while leaving real lamps, bright
+    // surfaces, and thin foreground geometry silhouettes (>=2 comparable or
+    // different-depth neighbors) completely untouched.
+    if (constant == 0.0 && peak > 0.002) {
+        uint2 local = at.xy & 7u;
+        uint2 extent = min(uint2(width, height) - (at.xy - local), 8u);
+        if (min(extent.x, 3u) * min(extent.y, 3u) >= 6u) {
+            uint2 origin = min(max(local, 1u) - 1u, max(extent, 3u) - 3u);
+            float n_first = 0.0;
+            float n_second = 0.0;
+            float z_tol = max(center_z * 0.08, 0.06);
+            uint same_depth = 0u;
+            [unroll] for (uint y = 0u; y < 3u; ++y) {
+                [unroll] for (uint x = 0u; x < 3u; ++x) {
+                    uint2 q = origin + uint2(x, y);
+                    if (all(q == local)) continue;
+                    float4 nb = sh_probe[q.y * 8u + q.x];
+                    if (nb.w <= 0.0 || abs(nb.w - center_z) > z_tol) continue;
+                    same_depth += 1u;
+                    float v = max(nb.r, max(nb.g, nb.b));
+                    n_second = max(n_second, min(n_first, v));
+                    n_first = max(n_first, v);
+                }
+            }
+            if (same_depth >= 4u) {
+                float rel_cap = max(n_second * 2.05 + 0.0012, n_first * 0.40 + 0.0012);
+                if (peak > rel_cap) {
+                    was *= rel_cap / peak;
+                    peak = rel_cap;
+                    was_sanitized = true;
+                }
+            }
         }
     }
     float ref = max(world[3].a, 0.05);
@@ -607,7 +657,6 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // the night-time chroma scrub is inactive. Keep the original soft knee.
     float soft = ref * (tile_cap_mult * 0.65);
     float top = ref * tile_cap_mult;
-    float peak = max(was.r, max(was.g, was.b));
     float min_c = min(was.r, min(was.g, was.b));
     float chroma = peak - min_c;
     // Suppress unoccluded BVH-miss outdoor blue/cyan sky leaks around moving

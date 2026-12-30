@@ -304,7 +304,10 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     // so pipelines compile into the driver cache upfront instead of mid-gameplay.
     let lazy = legacy_gpu || pascal || low || intel || !nvidia;
     let preload_no_depth = if legacy_gpu || intel || low || (ram > 0 && ram <= 20_000) { "drawn" } else { "auto" };
-    let audio_dedicated_core = cores >= 6 && threads >= 12;
+    // tequila-sound runs the engine mixer under Windows Pro Audio MMCSS with 2-3
+    // shared decoder threads, so reserving an exclusive physical core is unnecessary
+    // and freeing it returns 2 logical threads to the game on 6C+/8C+ CPUs.
+    let audio_dedicated_core = false;
     let dsp_mode = if threads <= 4 { "sync" } else { "async" };
     let driver_cache_trim = ram > 0 && ram <= 20_000;
     let mesh_scratch_mb: u64 = if vram > 0 && vram <= 6144 { 192 } else { 288 };
@@ -872,16 +875,9 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             .env("LARP_PINGPONG_SCRATCH", "1")
             .env("LARP_ASYNC_COMPUTE", if a["async_compute"] == true { "1" } else { "0" })
             .env("LARP_TITLE_PRIORITY_MAX", a["title_priority_max"].to_string())
-            .env("LARP_AUDIO_LOCK", "1")
-            .env("LARP_AUDIO_MMCSS", "0")
             .env("LARP_AUDIO_PRIORITY", "1")
-            .env("LARP_AUDIO_BUFFER_MS", "600")
-            .env("LARP_READY_PCM", "1")
-            .env("LARP_XMA_HOLD_MS", "900")
-            .env("LARP_XMA_PRIORITY", "2")
-            .env("LARP_XMA_REFILL", "1")
-            .env("LARP_DSP_MODE", text(&a["dsp_mode"]))
-            .env("LARP_DSP_PRIORITY", "15")
+            .env("LARP_AUDIO_BUFFER_MS", "150")
+            .env("LARP_PC_AUDIO_OPT", "1")
             .env("LARP_USEM_SPIN", "128")
             .env("LARP_TC_SPIN_US", "35")
             .env("LARP_TC_TARGET_SPIN_US", "25")
@@ -1062,7 +1058,7 @@ fn selected_gpu_errors_and_audio_settings_follow_the_actual_plan() {
         {"id":"nvidia","name":"GTX 1070 Ti","vendor":4318,"dx12":true,"wave":true,"sm":104,"mesh":false,"lanes":32,"max_lanes":32,"vram":8059}
     ]});
     let mut c = json!({"gpu":"nvidia","cpu":"auto","mode":"custom","mesh":"auto"});
-    for (cores,threads,xma,dedicated) in [(4,4,"2","0"),(4,8,"3","0"),(6,12,"4","1"),(8,16,"4","1")] {
+    for (cores,threads,xma,dedicated) in [(4,4,"2","0"),(4,8,"3","0"),(6,12,"4","0"),(8,16,"4","0")] {
         h["cores"]=json!(cores);
         h["threads"]=json!(threads);
         for mode in ["auto","custom"] {
@@ -1190,7 +1186,7 @@ fn profiles_by_vendor_and_capabilities() {
     let xeon_plan = derive(&xeon, &c).unwrap();
     assert_eq!(xeon_plan["world"], 2);
     assert_eq!(xeon_plan["xma_workers"], 4);
-    assert_eq!(xeon_plan["audio_dedicated_core"], true);
+    assert_eq!(xeon_plan["audio_dedicated_core"], false);
     assert_eq!(xeon_plan["heap_scatter"], 0);
     assert_eq!(xeon_plan["kept_mips_mb"], 128);
     assert_eq!(rx570_plan["kept_mips_mb"], 64);

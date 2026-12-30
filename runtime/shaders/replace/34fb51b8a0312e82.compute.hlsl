@@ -447,11 +447,91 @@ void main(uint3 dtid : SV_DispatchThreadID)
             int clampedHist = min(select(isMat1Or2, maxHistB, maxHistA), effHistCount);
             blendFactor = 1.0f - (1.0f / (float)clampedHist);
 
+            // Temporal diffuse firefly guard on established history: prevents
+            // single-frame GI ray spikes from punching white dots through
+            // accumulation while letting genuine lighting changes converge smoothly.
+            float3 curDiffSafe = curDiff;
+            if ((effHistCount >= 4) & (reprojConf > 0.5f))
+            {
+                float prevLuma = dot(prevDiff, LUMA_WEIGHTS);
+                float curLuma  = dot(curDiffSafe, LUMA_WEIGHTS);
+                float spikeCap = max(prevLuma * 3.0f, 0.008f);
+                if (curLuma > spikeCap)
+                {
+                    float excess = curLuma - spikeCap;
+                    float softLuma = spikeCap + excess / (1.0f + excess / max(spikeCap, 0.02f));
+                    curDiffSafe *= softLuma / max(curLuma, 1e-6f);
+                }
+            }
+
             // Perceptually compressed HDR temporal blend for diffuse GI.
-            float3 prevComp = select(prevDiff > 1.0f, sqrt(prevDiff), prevDiff);
-            float3 curComp  = select(curDiff  > 1.0f, sqrt(curDiff),  curDiff);
+            float3 prevComp = select(prevDiff    > 1.0f, sqrt(prevDiff),    prevDiff);
+            float3 curComp  = select(curDiffSafe > 1.0f, sqrt(curDiffSafe), curDiffSafe);
             float3 blended  = lerp(curComp, finite_or(prevComp, curComp), blendFactor);
             diffOut = select(blended > 1.0f, blended * blended, blended);
+        }
+    }
+
+    // Low-history depth-aware spatial bilateral fill on matte surfaces:
+    // eliminates mottled GI ripple/boil and disocclusion fireflies during
+    // camera motion when temporal history <= 4 frames, with zero blur on
+    // settled surfaces (effHistCount >= 5).
+    if (!isMat1Or2 & (effHistCount <= 4))
+    {
+        int2 maxPixI = int2(maxCoord);
+        int2 pI = int2(pix);
+        int2 offs[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+        float zTol = max(linearZ * 0.04f, 0.05f);
+        float invZScale = 1.0f / max(linearZ * 0.02f, 0.025f);
+        float3 sumDiff = 0.0f;
+        float  sumW = 0.0f;
+        float3 maxDiff = 0.0f;
+        float  maxW = 0.0f;
+        float  maxLuma = -1.0f;
+        uint   validNb = 0u;
+        [unroll] for (uint ni = 0u; ni < 4u; ++ni)
+        {
+            int2 np = clamp(pI + offs[ni], int2(0, 0), maxPixI);
+            float nd = depthTex.Load(int3(np, 0)).x;
+            if (nd > 0.0f)
+            {
+                float nz = cam8.x / ((cam8.y + 1.0f) - nd);
+                float dzAbs = abs(nz - linearZ);
+                if (dzAbs <= zTol)
+                {
+                    float3 nc = finite_or(curDiffTex.Load(int3(np, 0)).xyz * expCur.x, 0.0f);
+                    float w = exp(-dzAbs * invZScale);
+                    float nl = dot(nc, LUMA_WEIGHTS);
+                    sumDiff += nc * w;
+                    sumW += w;
+                    validNb += 1u;
+                    if (nl > maxLuma)
+                    {
+                        maxLuma = nl;
+                        maxDiff = nc;
+                        maxW = w;
+                    }
+                }
+            }
+        }
+        // Drop the single brightest neighbor when >= 3 valid neighbors exist so a
+        // neighboring firefly cannot bleed into this pixel.
+        if (validNb >= 3u && (sumW - maxW) > 1e-4f)
+        {
+            sumDiff -= maxDiff * maxW;
+            sumW -= maxW;
+        }
+        if (sumW > 1e-4f && validNb >= 2u)
+        {
+            float3 avgDiff = sumDiff / sumW;
+            float avgLuma = dot(avgDiff, LUMA_WEIGHTS);
+            float outLuma = dot(diffOut, LUMA_WEIGHTS);
+            float spatialBlend = saturate((5.0f - (float)effHistCount) * 0.18f);
+            if (outLuma > max(avgLuma * 2.5f, 0.004f))
+            {
+                spatialBlend = max(spatialBlend, 0.85f);
+            }
+            diffOut = lerp(diffOut, avgDiff, spatialBlend);
         }
     }
 
@@ -528,6 +608,19 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float4 gSpecG = prevSpecTex.GatherGreen(s1, gatherUV);
             float4 gSpecB = prevSpecTex.GatherBlue(s1, gatherUV);
             float3 prevSpec = weighted_gather_rgb(reprojW, gSpecR, gSpecG, gSpecB) * prevExp;
+            if ((effHistCount >= 3) & (viewAlign > 0.5f))
+            {
+                float prevSpecLuma = dot(prevSpec, LUMA_WEIGHTS);
+                float curSpecLuma  = dot(curSpec,  LUMA_WEIGHTS);
+                float specSpikeCap = max(prevSpecLuma * 4.0f, 0.015f);
+                if (curSpecLuma > specSpikeCap)
+                {
+                    float excess = curSpecLuma - specSpikeCap;
+                    float softLuma = specSpikeCap + excess / (1.0f + excess / max(specSpikeCap, 0.03f));
+                    curSpec *= softLuma / max(curSpecLuma, 1e-6f);
+                    tmSpec = tonemap_fwd(curSpec, tonemapScale);
+                }
+            }
             float3 tmPrevSpec = finite_or(tonemap_fwd(prevSpec, tonemapScale), tmSpec);
             tmSpec = lerp(tmSpec, tmPrevSpec, (blendFactor * specHistFactor) * viewAlign);
         }

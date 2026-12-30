@@ -17,6 +17,7 @@ larp-pe.workspace = true
 larp-loader.workspace = true
 larp-recomp.workspace = true
 larp-hle.workspace = true
+tequila-sound.workspace = true
 larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true
 # Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).

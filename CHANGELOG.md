@@ -2,6 +2,16 @@
 
 Windows x64 portable update (`SandyPascal-v1.1.4-win64.zip`). Free and open-source (**GPL-3.0-or-later**, see [LICENSE](LICENSE) & [ATTRIBUTION.md](ATTRIBUTION.md)). No game files or copyrighted assets included. Built with full whole-program **Fat LTO** (`lto = "fat"`, `codegen-units = 1`, `CARGO_INCREMENTAL=0`) and Sandy Bridge AVX1 compatibility (`-C target-cpu=sandybridge -C target-feature=-pclmulqdq`). **Zero changes in `larp-shader` or `shader_cache.rs`:** existing compiled GPU pipeline caches stay intact across NVIDIA, AMD, and Intel (only 1 updated GI replacement compute shader compiles in ~0.1 s).
 
+## Hotfix 3 (v1.1.4)
+
+- **Replaced Legacy Console Audio HLE with Native `tequila-sound` (`runtime/crates/tequila-sound`, `larp-hle`, `run.rs`, `portable.rs`):**
+  - Ported Tequila's standalone native PC audio engine (`XMA2`, `Opus`, convolution reverb, COM `ISpatialAudioClient`/`IAudioClient` endpoint proxy with auto-stereo fallback & hot-plug recovery, `Pro Audio` MMCSS scheduling with 1-decoder cap on `<=16T` CPUs, and engine audio mutex deadlock fix at `+0x5267747`).
+  - Added runtime **AVX2+FMA / Sandy Bridge AVX1 / SSE2** dispatch to the convolution reverb engine so non-AVX2 CPUs (Sandy Bridge / Ivy Bridge / Xeon v2) run natively at full 8-wide SIMD speed with zero illegal instructions.
+  - Removed legacy `AcpHal`/`chad`/`xapu` hardware-ring emulation (`modules/audio`, `modules/apu`, `modules/dsp`) and freed the previously reserved dedicated audio core (`LARP_AUDIO_DEDICATED_CORE=0`, `LARP_AUDIO_BUFFER_MS=150`, `LARP_PC_AUDIO_OPT=1`) back to the game's render threads.
+- **Eliminated Interior White Fireflies & Surface GI Ripple (`ambient.rs`, `34fb51b8a0312e82.compute.hlsl`):**
+  - Added a groupshared depth-aware 3×3 white/neutral firefly despiker directly to `ambient.rs` `Role::Resolve` (`raise`) and lowered the `limit_isolated` reflection firefly floor from `0.08` to `0.004` so dim dark-interior spikes under high auto-exposure are suppressed while real lights, bright surfaces, and foreground silhouettes stay untouched.
+  - Added a depth-aware trimmed 4-neighbor spatial bilateral fill for low-history (`<= 4` frames) matte diffuse GI plus temporal diffuse/specular firefly soft-clamps inside `34fb51b8a0312e82.compute.hlsl` (0 bytes changed in `larp-shader` or `shader_cache.rs`).
+
 ## Hotfix 2 (v1.1.4)
 
 - **Removed 60 Hz DWM `60 / 4 = 15 FPS` cap on MVFG + FSR (`host.rs`):**

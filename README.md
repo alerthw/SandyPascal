@@ -21,8 +21,14 @@ SandyPascal pairs a lightweight WebView2 desktop launcher with an adapted D3D12 
 
 Extract the full portable ZIP into a fresh folder (or use the launcher's built-in auto-updater). Keep the launcher, `runtime/`, and `sp-probe.exe` together. **0 bytes changed in `larp-shader` or `shader_cache.rs`:** all existing compiled GPU pipeline blobs (`cache/pipelines/blobs/`), `meshemu`, and DirectStorage caches are **preserved across NVIDIA, AMD, and Intel** (only 1 updated GI replacement compute shader compiles in ~0.1 s).
 
-### What's new in v1.1.4 (Hotfix 2)
+### What's new in v1.1.4 (Hotfix 3)
 
+- **Native PC Audio Engine (`tequila-sound`, replaces legacy `AcpHal`/`chad`/`xapu` HLE):**
+  - Full port of Tequila's native Rust XMA2 / Opus / convolution reverb subsystem with COM endpoint proxy (auto-stereo fallback, hot-plug recovery, true speaker layout detection), `Pro Audio` MMCSS on the mixer thread (1-decoder cap on `<=16T` CPUs), and the engine output-mutex deadlock fix (`+0x5267747`).
+  - Added native **AVX2+FMA / Sandy Bridge AVX1 / SSE2** runtime dispatch in the reverb convolver so Sandy Bridge / Ivy Bridge CPUs run at full SIMD speed without AVX2, and freed the previously reserved audio core back to game threads (`LARP_AUDIO_BUFFER_MS=150`).
+- **Interior White Fireflies & Surface GI Ripple Fix (`ambient.rs`, `34fb51b8a0312e82.compute.hlsl`):**
+  - Depth-aware 3×3 white firefly despiker in `ambient.rs` `Role::Resolve` + lowered `0.004` dark-interior reflection despiker threshold (preserves real lamps and thin silhouettes).
+  - Trimmed 4-neighbor bilateral spatial smoothing for low-history (`<= 4` frames) matte GI + temporal diffuse/specular firefly guards in `34fb51b8a0312e82.compute.hlsl` (0% shader cache break).
 - **Fixed 60 Hz DWM FPS Cap on MVFG 3×/4× (`host.rs`):**
   - Restored `Present(0, DXGI_PRESENT_ALLOW_TEARING)` on MVFG + FSR when `LARP_FG_NO_TEARING=auto` (keeping automatic `Present(0, 0)` strictly for Intel XeSS / Issue #17, or opt-in via `LARP_FG_NO_TEARING=1`). Fixes the `v1.1.2 HF5+` bug where forcing `Present(0, 0)` on `present_queue` quantized 4× MVFG on 60 Hz displays down to `60 / 4 = 15 FPS`.
 
