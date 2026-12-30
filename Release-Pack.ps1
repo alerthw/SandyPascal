@@ -9,7 +9,7 @@
   via streaming Windows Schannel curl.exe --http1.1 with starter-asset cleanup.
 #>
 param(
-    [string]$Version = "1.1.2",
+    [string]$Version = "1.1.3",
     [string]$Tag = "v$Version",
     [string]$Dependencies = "",
     [string]$ViceHookDll = "",

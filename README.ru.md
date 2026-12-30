@@ -1,9 +1,9 @@
 <div align="center">
 <img src="launcher/assets/sunset-mark.png" width="84" alt="SandyPascal">
 
-# SandyPascal Studio · v1.1.2 Beta (Hotfix 8)
+# SandyPascal Studio · v1.1.3 Beta
 
-[English](README.md) &nbsp; · &nbsp; **[Скачать ZIP (v1.1.2)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.2/SandyPascal-v1.1.2-win64.zip)** &nbsp; · &nbsp; [Описание релиза](https://github.com/alerthw/SandyPascal/releases/tag/v1.1.2) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
+[English](README.md) &nbsp; · &nbsp; **[Скачать ZIP (v1.1.3)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.3/SandyPascal-v1.1.3-win64.zip)** &nbsp; · &nbsp; [Описание релиза](https://github.com/alerthw/SandyPascal/releases/tag/v1.1.3) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
 </div>
 
 > **Открытый исходный код под лицензией GPL-3.0-or-later** ([LICENSE](LICENSE)). Все источники и авторы указаны в [ATTRIBUTION.md](ATTRIBUTION.md).  
@@ -11,11 +11,24 @@
 
 Неофициальный настольный лаунчер и адаптированный D3D12 / HLE runtime совместимости для Windows x64. Обеспечивает трансляцию инструкций для процессоров без AVX2 (Sandy Bridge / Ivy Bridge с AVX1 + SSE4.2), эмуляцию Mesh Shaders для видеокарт вроде NVIDIA Pascal, а также изолированный профиль Legacy D3D12/Wave64 для старых видеокарт.
 
-## Обновление до v1.1.2
+## Обновление до v1.1.3
 
-Распакуйте полный ZIP в новую папку (или воспользуйтесь автообновлением в лаунчере). Храните `SandyPascal.exe`, `runtime/` и `sp-probe.exe` вместе. На NVIDIA и Intel сохранённые скомпилированные GPU-пайплайны (`cache/pipelines/blobs/`), `meshemu` и DirectStorage подхватываются автоматически (**0% перекомпиляции драйвером**); на AMD Radeon шейдеры один раз пересоберутся с новыми RDNA-защитами.
+Распакуйте полный ZIP в новую папку (или воспользуйтесь автообновлением в лаунчере). Храните `SandyPascal.exe`, `runtime/` и `sp-probe.exe` вместе. **В `larp-shader` и `shader_cache.rs` изменено 0 байт:** ваш кэш шейдеров (`cache/pipelines/blobs/`), `meshemu` и DirectStorage сохраняются на **100% на NVIDIA, AMD и Intel (0% перетрансляции и 0% перекомпиляции)**.
 
-### Что нового в v1.1.2 (Hotfix 8)
+### Что нового в v1.1.3
+
+- **Звук без прерываний и `xma_drained` (`audio/device.rs`, `audio.rs`, `placement.rs`):**
+  - **Подтверждённый 100 мс WASAPI-буфер:** поднят дефолт `LARP_AUDIO_DEVICE_MS` с `80` до `100 мс`, добавлен динамический перехват `IMMDevice::Activate` + `IAudioClient`/`IAudioClient2`/`IAudioClient3`, проверено вживую на Windows 11 через `xaudio2_9.dll` (`XAudio2Create` + `CreateMasteringVoice` → `asked_ms=100, refused=false`).
+  - **Устранены `xma_drained` и конкуренция ядер:** выделенное аудио-ядро оставлено исключительно за `TIME_CRITICAL` микшерами игры (все 4 `HIGHEST`-воркера XMA перенесены на основную маску рабочих ядер), добавлено преддекодирование в `Xma::enable()` и безопасное экстренное додекодирование в `Xma::advance_read()` при пустом кольце.
+- **Плавнее кадры и меньше фризов (`queue.rs`, `dlssfg.rs`, `shadow.rs`):**
+  - **Асинхронный `larp-submit-release` (`LARP_SUBMIT_RELEASE_ASYNC=1`):** разгружает `larp-submit-ahead` от `release_held` (~4.4 мс/кадр) с сохранением строгого порядка FIFO (`Queue::held` + `RELEASING`), снижая задержки сабмитов и `gpu_frame gap`. Исправлено обновление `WAITING_LEN` в `wait_now()`.
+  - **Убраны `191–595 мс` паузы `dlssfg_ms` на переходах:** в ветке `aside()` вместо синхронного `Present` + 2-секундного ожидания `p.wait()` выполняется мгновенная очистка очереди и GPU-барьер без простоя CPU.
+  - **Убраны `10+ мс` паузы `OWNED_WRITERS.wait()`:** мелкие закрытия буферов (`<= 64 КиБ`) копируются сразу под `OWNED_SENDS` (~1–3 мкс), не блокируя `larp-submit-ahead` при вытеснении потока игры планировщиком Windows.
+- **Строгий лимит `Copies` для 8 ГБ VRAM и нейтральные подписи GPU (`shadow.rs`, `submitzones.rs`, `menu.rs`):**
+  - `Shadow::uploaded_copy()` теперь тоже соблюдает `cardmem::may_place()`, вынося избыточные копии в системную память `L0` вместо переполнения `384/512 МиБ` лимита VRAM.
+  - Убраны сбивающие с толку хардкодные надписи `GTX1070Ti async` в логе и `Xeon + 1070 Ti` в F10 → `gpu_frame (async)` и `Сбаланс. (8 ГБ)` / `Balanced (8 GB)` (ключ `sandypascal_pc` в INI сохранён).
+
+### Включено из v1.1.2 (Hotfix 8)
 
 - **Изолированная компиляция compute-шейдеров и RDNA-фиксы для AMD (`amd_worker.rs`, `amd_branches.rs`, `pipeline/make.rs`, `emit/mod.rs`):**
   - Удалена парковка потока `Sleep(INFINITE)` в VEH-гарде (которая держала внутренний мьютекс `amdxc64.dll` и вызывала вечное зависание на 1% CPU на драйвере `32.0.21045.35002`). Вместо неё добавлен **пул изолированных дочерних процессов** (`sp-amd-compile-worker`, только на AMD, `LARP_AMD_OUT_OF_PROCESS=0` отключает): при краше `amdxc64.dll` падает только дочерний процесс, ОС мгновенно освобождает мьютексы драйвера, битый ключ сохраняется в `warm-bad.txt`, а родитель без зависаний продолжает компиляцию в новом воркере.
@@ -64,7 +77,7 @@
 
 ## Быстрый старт
 
-1. **[Скачайте и распакуйте SandyPascal-v1.1.2-win64.zip](https://github.com/alerthw/SandyPascal/releases/download/v1.1.2/SandyPascal-v1.1.2-win64.zip)**, затем откройте `SandyPascal.exe`. Держите `runtime/` и `sp-probe.exe` рядом с лаунчером.
+1. **[Скачайте и распакуйте SandyPascal-v1.1.3-win64.zip](https://github.com/alerthw/SandyPascal/releases/download/v1.1.3/SandyPascal-v1.1.3-win64.zip)**, затем откройте `SandyPascal.exe`. Держите `runtime/` и `sp-probe.exe` рядом с лаунчером.
 2. **Подключите локальную папку.** Автопоиск найдёт совместимую установку сам, либо выберите её вручную в окне **Профиль**.
 3. **Нажмите «Играть».** Клавиша **F9** показывает счётчики производительности, **F10** открывает меню настроек. Язык интерфейса (**Системный**, **English**, **Русский**) применяется одновременно к лаунчеру и меню F10.
 

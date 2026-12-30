@@ -5,11 +5,11 @@
 
 **A Windows x64 D3D12 compatibility runtime and desktop launcher for legacy CPUs (AVX1 / SSE4.2) and GPUs (Pascal, Polaris, Arc, RTX)**
 
-Windows x64 &nbsp; · &nbsp; v1.1.2 Beta (Hotfix 8) &nbsp; · &nbsp; English / Русский
+Windows x64 &nbsp; · &nbsp; v1.1.3 Beta &nbsp; · &nbsp; English / Русский
 
-### [Download Portable ZIP (v1.1.2)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.2/SandyPascal-v1.1.2-win64.zip)
+### [Download Portable ZIP (v1.1.3)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.3/SandyPascal-v1.1.3-win64.zip)
 
-[Release notes](https://github.com/alerthw/SandyPascal/releases/tag/v1.1.2) &nbsp; · &nbsp; [Русская инструкция](README.ru.md) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
+[Release notes](https://github.com/alerthw/SandyPascal/releases/tag/v1.1.3) &nbsp; · &nbsp; [Русская инструкция](README.ru.md) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
 </div>
 
 > **Free and open-source, GPL-3.0-or-later** ([LICENSE](LICENSE)). Full upstream credits are listed in [ATTRIBUTION.md](ATTRIBUTION.md).  
@@ -17,11 +17,24 @@ Windows x64 &nbsp; · &nbsp; v1.1.2 Beta (Hotfix 8) &nbsp; · &nbsp; English / �
 
 SandyPascal pairs a lightweight WebView2 desktop launcher with an adapted D3D12 / HLE compatibility runtime (`vodka.exe`). It translates modern AVX2/FMA3/BMI instructions on older CPUs (such as Sandy Bridge / Ivy Bridge with AVX1 + SSE4.2) and provides software mesh-shader emulation plus an isolated legacy D3D12/Wave64 fallback for older GPUs.
 
-## Updating to v1.1.2
+## Updating to v1.1.3
 
-Extract the full portable ZIP into a fresh folder (or use the launcher's built-in auto-updater). Keep the launcher, `runtime/`, and `sp-probe.exe` together. Existing compiled GPU pipeline blobs (`cache/pipelines/blobs/`), `meshemu`, and DirectStorage caches are reused automatically on NVIDIA and Intel GPUs (**0% GPU pipeline recompile**); AMD Radeon hosts re-translate shaders once with the new RDNA guardrails.
+Extract the full portable ZIP into a fresh folder (or use the launcher's built-in auto-updater). Keep the launcher, `runtime/`, and `sp-probe.exe` together. **0 bytes changed in `larp-shader` or `shader_cache.rs`:** existing compiled GPU pipeline blobs (`cache/pipelines/blobs/`), `meshemu`, and DirectStorage caches are **100% preserved on NVIDIA, AMD, and Intel (0% shader re-translation, 0% pipeline recompile)**.
 
-### What's new in v1.1.2 (Hotfix 8)
+### What's new in v1.1.3
+
+- **Zero-Underrun Audio Pipeline (`audio/device.rs`, `audio.rs`, `placement.rs`):**
+  - **Live-Proven 100 ms WASAPI Buffer Floor:** Raised default `LARP_AUDIO_DEVICE_MS` from `80` to `100 ms`, hooked `IMMDevice::Activate` dynamically plus `IAudioClient` / `IAudioClient2` / `IAudioClient3`, and verified live on Windows 11 with `xaudio2_9.dll` (`XAudio2Create` + `CreateMasteringVoice` → `asked_ms=100, refused=false`).
+  - **Eliminated `xma_drained` Voice Dropouts & Core Contention:** Reserved the dedicated audio physical core exclusively for the title's `TIME_CRITICAL` audio mixer threads (moving all 4 `HIGHEST`-priority XMA decoders onto the worker mask so they never starve behind the mixer), added pre-decode on `Xma::enable()` when input packets are already valid, and added a deadlock-free inline emergency decode in `Xma::advance_read()` when a ring drains empty with valid input.
+- **Smoother Frame Pacing & Zero-Stall Submissions (`queue.rs`, `dlssfg.rs`, `shadow.rs`):**
+  - **Async `larp-submit-release` Worker (`LARP_SUBMIT_RELEASE_ASYNC=1`, default on):** Offloads `release_held` (~4.4 ms/frame) off the single-threaded `larp-submit-ahead` worker while preserving strict per-queue FIFO order (`Queue::held` + `RELEASING`), freeing `larp-submit-ahead` to advance immediately to `wait_thin` and tightening `gpu_frame gap`. Also fixed a missing `WAITING_LEN` update in `wait_now()`.
+  - **Eliminated 191–595 ms `dlssfg_ms` Transition Stalls:** Replaced the synchronous `catch_up_unlocked` + 2-second CPU `p.wait()` drain in `dlssfg::present`'s `aside()` fallback with instant queue draining + zero-CPU GPU fence ordering (`graphics_wait_fence`).
+  - **Eliminated 10+ ms `OWNED_WRITERS.wait()` Stalls:** Buffer closes `<= 64 KiB` now copy inline under `OWNED_SENDS` (~1–3 µs in L1/L2) instead of deferring off-lock where a preempted `NORMAL` title thread could stall `larp-submit-ahead`.
+- **Stricter 8 GB VRAM `Copies` Cap & Universal GPU Labels (`shadow.rs`, `submitzones.rs`, `menu.rs`):**
+  - Extended `cardmem::may_place()` enforcement to `Shadow::uploaded_copy()` so excess buffer-object copies spill cleanly to `L0` shared memory instead of overflowing the `384/512 MiB` VRAM cap.
+  - Replaced misleading hardcoded `GTX1070Ti async` log tag and `Xeon + 1070 Ti` F10 preset label with neutral `gpu_frame (async)` and `Balanced (8 GB)` / `Сбаланс. (8 ГБ)` (keeps `sandypascal_pc` INI key 100% compatible).
+
+### Included from v1.1.2 (Hotfix 8)
 
 - **AMD RDNA 1/2 Compiler Isolation & Shader Guardrails (`amd_worker.rs`, `amd_branches.rs`, `pipeline/make.rs`, `emit/mod.rs`):**
   - Replaced the in-process `Sleep(INFINITE)` VEH guard (which leaked `amdxc64.dll`'s internal driver lock and caused 1% CPU hangs on `32.0.21045.35002`) with a **crash-isolated out-of-process compute PSO compiler pool** (`sp-amd-compile-worker`, AMD-only, `LARP_AMD_OUT_OF_PROCESS=0` disables). When `amdxc64.dll` throws `0xc0000005`, only the child exits — freeing all driver locks instantly, persisting the bad key to `warm-bad.txt`, and respawning a clean worker with zero hangs.
@@ -68,7 +81,7 @@ Extract the full portable ZIP into a fresh folder (or use the launcher's built-i
 
 ## Quick start
 
-1. **[Download and extract SandyPascal-v1.1.2-win64.zip](https://github.com/alerthw/SandyPascal/releases/download/v1.1.2/SandyPascal-v1.1.2-win64.zip)**, then run `SandyPascal.exe`. Keep `runtime/` and `sp-probe.exe` beside it. No administrator rights required.
+1. **[Download and extract SandyPascal-v1.1.3-win64.zip](https://github.com/alerthw/SandyPascal/releases/download/v1.1.3/SandyPascal-v1.1.3-win64.zip)**, then run `SandyPascal.exe`. Keep `runtime/` and `sp-probe.exe` beside it. No administrator rights required.
 2. **Connect your local title folder.** Studio detects valid local installations automatically, or you can select the folder manually under **Profile**.
 3. **Click Play.** Use **F9** for the performance overlay and **F10** for the in-game settings menu. Language selection (**System**, **English**, **Русский**) applies to both the launcher and the F10 overlay.
 

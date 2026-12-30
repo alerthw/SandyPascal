@@ -746,35 +746,13 @@ pub(crate) fn audio_thread(priority: Option<i32>, role: &'static str, mmcss: boo
     let policy = AudioCores::get();
     // Lightweight `DSP` (~2-4% CPU, 24 us/job) runs UNPINNED at TIME_CRITICAL so
     // Windows schedules it immediately on any free core (0 DSP late).
-    // For `XMA` decoders (`priority=HIGHEST=2`, strictly below `TIME_CRITICAL=15`):
-    // place half of the XMA workers on the dedicated audio core (`0xc000`, which
-    // only runs ~12% mixer load and has 0 render/thin contention) and leave the
-    // other half UNPINNED (`None`, full process mask) so Windows can burst them
-    // onto ANY free core (including spare HT capacity on `0xc000`) instead of
-    // trapping them behind saturated `thin`/`subrender` workers on `0x3fff`.
-    let xma_on_audio_core = role == "XMA" && {
-        static XMA_IDX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        (XMA_IDX.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 1) == 0
-    };
+    // Keep the dedicated audio physical core (`0xc000`) 100% exclusive to the
+    // title's `TIME_CRITICAL` audio mixer threads: route ALL `XMA` workers
+    // (`priority=HIGHEST=2`, strictly above all `NORMAL=0` render/thin threads)
+    // onto `worker_mask` (`0x3fff`) via `bind_audio` so XMA workers never starve
+    // behind the 2 `TIME_CRITICAL` mixer threads on `0xc000`.
     let apply_affinity = || -> Option<usize> {
         if role == "DSP" {
-            return None;
-        }
-        if role == "XMA" {
-            if xma_on_audio_core {
-                if let Some(audio_mask) = dedicated_audio_core_mask() {
-                    if unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(thread, audio_mask) } != 0 {
-                        return Some(audio_mask);
-                    }
-                }
-            }
-            // Leave remaining XMA workers unpinned across fast cores (or all cores
-            // on uniform CPUs) rather than excluding `audio_mask` when `0x3fff` is busy.
-            if let Some(fast_mask) = policy.mask(placement()) {
-                if unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(thread, fast_mask) } != 0 {
-                    return Some(fast_mask);
-                }
-            }
             return None;
         }
         bind_audio(thread, policy)

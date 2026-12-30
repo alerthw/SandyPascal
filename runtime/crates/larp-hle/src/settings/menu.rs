@@ -172,7 +172,7 @@ impl GraphicsPreset {
                 Self::High => "High",
                 Self::Ultra => "Ultra",
                 Self::PrettyLow => "Pretty Low",
-                Self::SandyPascalPc => "Xeon + 1070 Ti",
+                Self::SandyPascalPc => "Balanced (8 GB)",
                 Self::SandyPascalBoost => "Boost FPS",
                 Self::Custom => "Custom",
             }
@@ -185,7 +185,7 @@ impl GraphicsPreset {
                 Self::High => "Высокий",
                 Self::Ultra => "Ультра",
                 Self::PrettyLow => "Красивый Low",
-                Self::SandyPascalPc => "Xeon + 1070 Ti",
+                Self::SandyPascalPc => "Сбаланс. (8 ГБ)",
                 Self::SandyPascalBoost => "Буст FPS",
                 Self::Custom => "Свои настройки",
             }
@@ -206,8 +206,8 @@ impl GraphicsPreset {
                 Self::High => "Preset: High",
                 Self::Ultra => "Preset: Ultra (Safe 8 GB)",
                 Self::PrettyLow => "Preset: Pretty Low",
-                Self::SandyPascalPc => "Preset: Xeon + GTX 1070 Ti",
-                Self::SandyPascalBoost => "Preset: SandyPascal Boost (22-25+ FPS)",
+                Self::SandyPascalPc => "Preset: Balanced (8 GB)",
+                Self::SandyPascalBoost => "Preset: SandyPascal Boost",
                 Self::Custom => "Preset: Custom",
             }
         } else {
@@ -219,8 +219,8 @@ impl GraphicsPreset {
                 Self::High => "Пресет: Высокий",
                 Self::Ultra => "Пресет: Ультра (безопасный 8 ГБ)",
                 Self::PrettyLow => "Пресет: Красивый Low",
-                Self::SandyPascalPc => "Пресет: Для Xeon + GTX 1070 Ti",
-                Self::SandyPascalBoost => "Пресет: Буст FPS (22-25+ FPS)",
+                Self::SandyPascalPc => "Пресет: Сбалансированный (8 ГБ)",
+                Self::SandyPascalBoost => "Пресет: Буст FPS",
                 Self::Custom => "Пресет: Свои настройки",
             }
         }
@@ -236,8 +236,8 @@ impl GraphicsPreset {
                 Self::High => "High quality verified settings: all shadow cascades, 80% draw, 85% crowd/traffic, high GI & shadows, 4 SSRO samples, tree tessellation, and 512x256 SSR water.",
                 Self::Ultra => "Maximum OOM-safe settings for 8 GB+ VRAM: full textures, all shadows, 100% draw/crowd/traffic, high volumetrics, 8 SSRO samples, and 1024x512 water (no unsafe RT fields).",
                 Self::PrettyLow => "Very Low CPU/draw-call footprint (10% draw distance) with crisp visuals: full sharp textures (mip -1), medium GI, soft shadows, 2 cascades, and SSR water.",
-                Self::SandyPascalPc => "Balanced signature profile for Xeon E5-2689 + GTX 1070 Ti: trims CPU-heavy distant shadows (30% draw, 2 cascades, 25% traffic) while keeping sharp textures (-1, mip -1), medium GI, and SSR water within 8 GB VRAM.",
-                Self::SandyPascalBoost => "Hybrid 37 performance profile for GTX 1060/1070/1070 Ti: 20% draw distance, 1 close shadow cascade, 10% crowd/traffic, low GI/volumetrics, sharp -1 textures (mip -0.5). Pair with FSR Performance for 22-25+ real FPS (66-75+ MVFG 3x).",
+                Self::SandyPascalPc => "Balanced 8 GB VRAM profile: trims CPU-heavy distant shadows (30% draw, 2 cascades, 25% traffic) while keeping sharp textures (-1, mip -1), medium GI, and SSR water.",
+                Self::SandyPascalBoost => "High-FPS profile for 6-8 GB GPUs: 20% draw distance, 1 close shadow cascade, 10% crowd/traffic, low GI/volumetrics, sharp -1 textures (mip -0.5). Pairs well with FSR/DLSS and Frame Generation.",
                 Self::Custom => "Your personal profile stored in settings-custom.ini. Always saved separately and never overwritten by built-in presets.",
             }
         } else {
@@ -249,8 +249,8 @@ impl GraphicsPreset {
                 Self::High => "Высокое качество проверенных настроек: все каскады теней, дальность 80%, толпа/трафик 85%, высокое GI/тени, 4 сэмпла SSRO, тесселяция деревьев и вода 512×256 SSR.",
                 Self::Ultra => "Максимум OOM-безопасных настроек для 8+ ГБ VRAM: полные текстуры, все тени, дальность/толпа/трафик 100%, высокий туман, 8 сэмплов SSRO и вода 1024×512 (без опасных RT-полей).",
                 Self::PrettyLow => "Нагрузка CPU как на «Очень низком» (дальность 10%, минимум draw calls), но красивая картинка: полные чёткие текстуры (mip -1), среднее GI, мягкие тени, 2 каскада и SSR воды.",
-                Self::SandyPascalPc => "Добротный пресет под Xeon E5-2689 + GTX 1070 Ti: режет CPU-тяжёлые дальние тени и лишние draw calls (дальность 30%, 2 каскада, трафик 25%), но держит чёткие текстуры (-1, mip -1), среднее GI, мягкие тени и SSR воды в рамках 8 ГБ VRAM.",
-                Self::SandyPascalBoost => "Гибрид 37 профиль под 22-25+ реальных FPS на GTX 1060/1070/1070 Ti: дальность 20%, 1 ближний каскад теней, толпа/трафик 10%, низкий GI/туман, но чёткие текстуры (-1, mip -0.5). В паре с FSR Производительность даёт 66-75+ FPS с MVFG 3x.",
+                Self::SandyPascalPc => "Сбалансированный профиль для 8 ГБ VRAM: режет CPU-тяжёлые дальние тени и лишние draw calls (дальность 30%, 2 каскада, трафик 25%), но держит чёткие текстуры (-1, mip -1), среднее GI, мягкие тени и SSR воды.",
+                Self::SandyPascalBoost => "Профиль повышенного FPS для 6-8 ГБ видеокарт: дальность 20%, 1 ближний каскад теней, толпа/трафик 10%, низкий GI/туман, но чёткие текстуры (-1, mip -0.5). Отлично работает с FSR/DLSS и генерацией кадров.",
                 Self::Custom => "Твой личный профиль из settings-custom.ini. Всегда сохраняется отдельно и никогда не перезаписывается другими пресетами.",
             }
         }

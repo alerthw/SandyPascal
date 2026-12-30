@@ -1038,6 +1038,17 @@ impl Xma {
             ring.partial_takes = 0;
         }
         *voice = Some(Voice::new(buffers, skip));
+        // If input packets are already valid on enable, pre-decode one urgent
+        // burst (~5 ms PCM) immediately under the canonical `voice -> ring` lock
+        // order so the mixer's very first read never drains an empty ring.
+        if split_pcm_enabled()
+            && tuning().lead_ms != 0
+            && context.field(0, 22, 5) != 0
+            && ((context.get(0) >> 20) & 3) != 0
+            && let Some(v) = voice.as_mut()
+        {
+            step_ready(context, v, &slot.ring, tuning(), true);
+        }
         self.mark_urgent(index);
         self.active_mask[index as usize / 64].fetch_or(1 << (index % 64), Ordering::Release);
         drop(voice);
@@ -1165,21 +1176,42 @@ impl Xma {
         taken.blocks += blocks as usize;
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
-        let w0 = context.get(0);
+        let takes_so_far = taken.takes;
+        let mut w0 = context.get(0);
         let ring_sz = (w0 >> 22) & 31;
-        let writable = context.field(1, 31, 1) != 0;
+        let mut writable = context.field(1, 31, 1) != 0;
+        let mut drained = blocks > 0
+            && ring_sz > 0
+            && ((w0 >> 20) & 3) != 0
+            && writable
+            && (w0 >> 27) % ring_sz == read;
+        // Release `slot.ring` BEFORE attempting any inline emergency decode so
+        // canonical lock order (`slot.voice` -> `slot.ring`) is strictly preserved.
+        drop(taken);
+        if drained && split && tuning().lead_ms != 0 {
+            if let Ok(mut voice_guard) = slot.voice.try_lock()
+                && let Some(v) = voice_guard.as_mut()
+            {
+                step_ready(context, v, &slot.ring, tuning(), true);
+            }
+            w0 = context.get(0);
+            writable = context.field(1, 31, 1) != 0;
+            drained = ring_sz > 0
+                && ((w0 >> 20) & 3) != 0
+                && writable
+                && (w0 >> 27) % ring_sz == read;
+        }
         if blocks > 0 {
             larp_gpu::hybrid16::XMA_READS.fetch_add(1, Ordering::Relaxed);
-            if ring_sz > 0 && (w0 >> 20) & 3 != 0 && writable && (w0 >> 27) % ring_sz == read {
+            if drained {
                 larp_gpu::hybrid16::XMA_DRAINED.fetch_add(1, Ordering::Relaxed);
             }
         }
         if xma_live_stats_on() && blocks > 0 {
             XMA_LIVE_READS.fetch_add(1, Ordering::Relaxed);
-            let valid_mask = (w0 >> 20) & 3;
-            if ring_sz > 0 && valid_mask != 0 && writable && (w0 >> 27) % ring_sz == read {
+            if drained {
                 XMA_LIVE_DRAINED_VALID.fetch_add(1, Ordering::Relaxed);
-                if taken.takes == 1 {
+                if takes_so_far == 1 {
                     XMA_LIVE_DRAINED_FIRST.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -1188,7 +1220,6 @@ impl Xma {
         count::record_read(context, blocks, read);
         let left = available_blocks(ring_sz, read, w0 >> 27, writable);
         let urgent = blocks > 0 && ring_sz > 0 && (writable || (left <= urgent_watermark(context, ring_sz) && left < ring_sz));
-        drop(taken);
         if urgent {
             self.mark_urgent(index);
             need_wake = true;

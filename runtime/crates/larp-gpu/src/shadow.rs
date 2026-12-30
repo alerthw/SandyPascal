@@ -2707,17 +2707,26 @@ impl Shadow {
         // `LARP_OBJECT_DIRECT=1` (opt-in, default off): in card memory the CPU
         // maps, written in place at closes ([`objdirect`]); else, or where it
         // cannot be made, as before.
-        let direct = if crate::bufobj::direct_wanted() {
+        let allow_card = crate::cardmem::may_place(size);
+        let direct = if allow_card && crate::bufobj::direct_wanted() {
             host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
         } else {
             None
         };
         let (buffer, object_direct, slab) = match direct {
             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
-            None => match crate::ownedslab::shadow_buffer(size, false) {
-                Some((buffer, placed)) => (buffer, None, Some(placed)),
-                None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
-            },
+            None => {
+                let shared = !allow_card;
+                match crate::ownedslab::shadow_buffer(size, shared) {
+                    Some((buffer, placed)) => (buffer, None, Some(placed)),
+                    None if shared => (
+                        host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?.0,
+                        None,
+                        None,
+                    ),
+                    None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
+                }
+            }
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -5069,6 +5078,16 @@ fn first_sends(
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
+/// Maximum close size copied directly under `OWNED_SENDS` (~1-3 us in L1/L2)
+/// instead of deferring off-lock through `OWNED_WRITERS`, preventing preempted
+/// `NORMAL`-priority title threads from stalling `larp-submit-ahead` for 10+ ms
+/// inside `OWNED_WRITERS.wait()` on tiny buffer closes.
+const INLINE_CLOSE_MAX: u64 = 64 * 1024;
+
+fn use_off_lock_close(len: u64, off_lock_enabled: bool, skip_unchanged: bool) -> bool {
+    off_lock_enabled && (skip_unchanged || len > INLINE_CLOSE_MAX)
+}
+
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     // `LARP_OBJECT_DIRECT`: a close's bytes written in place where the marks
     // allow it (falls through to the queued upload otherwise).
@@ -5078,7 +5097,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     let off_lock = matches!(why, Upload::Written)
         && shadow.object_direct.is_none()
         && shadow.readback.is_none()
-        && copy_off_lock();
+        && use_off_lock_close(shadow.len, copy_off_lock(), unchanged::on());
     let look = if off_lock { unchanged::look(shadow) } else { unchanged::Look::Plain };
     if matches!(look, unchanged::Look::Probe) && unchanged::same(shadow) {
         return;
@@ -7744,5 +7763,15 @@ mod offlock_writers_tests {
             assert!(copied.load(Ordering::Acquire));
             h.join().unwrap();
         });
+    }
+
+    #[test]
+    fn small_closes_inline_under_lock_unless_skip_unchanged_is_enabled() {
+        assert!(!use_off_lock_close(0, true, false));
+        assert!(!use_off_lock_close(4096, true, false));
+        assert!(!use_off_lock_close(INLINE_CLOSE_MAX, true, false));
+        assert!(use_off_lock_close(INLINE_CLOSE_MAX + 1, true, false));
+        assert!(!use_off_lock_close(INLINE_CLOSE_MAX + 1, false, false));
+        assert!(use_off_lock_close(4096, true, true));
     }
 }

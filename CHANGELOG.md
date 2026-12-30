@@ -1,4 +1,23 @@
-# SandyPascal 1.1.2 Beta (Hotfix 8) — AMD Out-of-Process Compiler Isolation, RDNA Shader Guardrails, Pascal Pacing, Proactive VRAM Cap & Unlocked F10 Upscaler
+# SandyPascal 1.1.3 Beta — Zero-Underrun Audio, Async Submit-Release, Stall Fixes & Universal GPU Labels
+
+Windows x64 portable update (`SandyPascal-v1.1.3-win64.zip`). Free and open-source (**GPL-3.0-or-later**, see [LICENSE](LICENSE) & [ATTRIBUTION.md](ATTRIBUTION.md)). No game files or copyrighted assets included. Built with full whole-program **Fat LTO** (`lto = "fat"`, `codegen-units = 1`, `CARGO_INCREMENTAL=0`) and Sandy Bridge AVX1 compatibility (`-C target-cpu=sandybridge -C target-feature=-pclmulqdq`). **Zero changes in `larp-shader` or `shader_cache.rs`:** existing compiled GPU pipeline caches stay 100% intact across NVIDIA, AMD, and Intel (0% re-translation, 0% recompile).
+
+## What's new in v1.1.3
+
+- **Zero-Underrun Audio Pipeline (`audio/device.rs`, `audio.rs`, `placement.rs`):**
+  - Raised default `LARP_AUDIO_DEVICE_MS` from `80` to `100 ms`, added dynamic `IMMDevice::Activate` hooking plus `IAudioClient` / `IAudioClient2` / `IAudioClient3`, and verified live on Windows 11 with `xaudio2_9.dll` (`XAudio2Create` + `CreateMasteringVoice` → `asked_ms=100, refused=false`).
+  - Kept the dedicated audio physical core strictly exclusive to `TIME_CRITICAL` title audio mixer threads (routing all 4 `HIGHEST`-priority XMA workers to `worker_mask`), added pre-decode on `Xma::enable()`, and added a lock-order-safe inline emergency decode in `Xma::advance_read()` when a ring drains empty with valid input.
+- **Async `larp-submit-release`, Zero-Stall `dlssfg` Transitions & Inline Small Closes (`queue.rs`, `dlssfg.rs`, `shadow.rs`):**
+  - Added dedicated `larp-submit-release` worker (`LARP_SUBMIT_RELEASE_ASYNC=1`, default on) to offload `release_held` (~4.4 ms/frame) from `larp-submit-ahead` while preserving strict FIFO order (`Queue::held` + `RELEASING`), and fixed a missing `WAITING_LEN` update in `wait_now()`.
+  - Eliminated 191–595 ms `dlssfg_ms` stalls in `dlssfg::present`'s `aside()` fallback by dropping stale queued/staged frames and using zero-CPU GPU fence ordering instead of synchronous `Present` + 2-second CPU `p.wait()`.
+  - Inlined buffer closes `<= 64 KiB` under `OWNED_SENDS` (~1–3 µs) so preempted title threads cannot stall `larp-submit-ahead` for 10+ ms inside `OWNED_WRITERS.wait()`.
+- **Stricter 8 GB VRAM `Copies` Cap & Universal GPU Labels (`shadow.rs`, `submitzones.rs`, `menu.rs`):**
+  - Enforced `cardmem::may_place()` in `Shadow::uploaded_copy()` so excess buffer-object copies spill cleanly to `L0` shared memory instead of exceeding the `384/512 MiB` VRAM cap.
+  - Replaced hardcoded `GTX1070Ti async` log tag and `Xeon + 1070 Ti` F10 preset label with neutral `gpu_frame (async)` and `Balanced (8 GB)` / `Сбаланс. (8 ГБ)` (preserving the `sandypascal_pc` INI key).
+
+---
+
+## Included from v1.1.2 Beta (Hotfix 8)
 
 Windows x64 portable update (`SandyPascal-v1.1.2-win64.zip`). Free and open-source (**GPL-3.0-or-later**, see [LICENSE](LICENSE) & [ATTRIBUTION.md](ATTRIBUTION.md)). No game files or copyrighted assets included. Built with full whole-program **Fat LTO** (`lto = "fat"`, `codegen-units = 1`, `CARGO_INCREMENTAL=0`) and Sandy Bridge AVX1 compatibility (`-C target-cpu=sandybridge -C target-feature=-pclmulqdq`). Compiled GPU pipeline blobs (`cache/pipelines/blobs/`) stay 100% compatible on NVIDIA & Intel; AMD Radeon re-translates once with RDNA guardrails.
 

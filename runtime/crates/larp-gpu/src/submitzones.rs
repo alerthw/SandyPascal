@@ -119,7 +119,7 @@ pub(crate) fn line(frames: f64) {
         let r = gpu_render as f64 / 1e3 / gpu_n as f64;
         let g = gpu_gap as f64 / 1e3 / gpu_n as f64;
         tracing::info!(
-            "gpu_frame (GTX1070Ti async, n={gpu_n}): render={r:.2} ms gap={g:.2} ms span={:.2} ms",
+            "gpu_frame (async, n={gpu_n}): render={r:.2} ms gap={g:.2} ms span={:.2} ms",
             r + g,
         );
     }

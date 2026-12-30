@@ -36,6 +36,12 @@ const IID_AUDIO_CLIENT: Guid = Guid {
     d3: 0x4C32,
     d4: [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2],
 };
+const IID_AUDIO_CLIENT2: Guid = Guid {
+    d1: 0x7267_78CD,
+    d2: 0xF60A,
+    d3: 0x4EDA,
+    d4: [0x82, 0xDE, 0xE4, 0x76, 0x10, 0xCD, 0x78, 0xAA],
+};
 // IAudioClient3 ({7ED4EE07-8E67-4CD4-8C1A-2B7A5987AD42}): Windows 10/11
 // XAudio2.9 opens shared streams via InitializeSharedAudioStream (slot 20).
 const IID_AUDIO_CLIENT3: Guid = Guid {
@@ -52,21 +58,27 @@ type ActivateFn = unsafe extern "system" fn(Obj, *const Guid, u32, *const c_void
 type InitFn = unsafe extern "system" fn(Obj, u32, u32, i64, i64, *const c_void, *const Guid) -> i32;
 type InitSharedFn = unsafe extern "system" fn(Obj, u32, u32, *const c_void, *const Guid) -> i32;
 
-// Method table slots (IUnknown 0-2, IAudioClient 3-14, IAudioClient2 15-17, IAudioClient3 18-20).
+// Method table slots (IUnknown 0-2, IMMDevice::Activate 3, IAudioClient 3-14, IAudioClient2 15-17, IAudioClient3 18-20).
 const RELEASE: usize = 2;
+const ACTIVATE: usize = 3;
 const INITIALIZE: usize = 3;
 const INITIALIZE_SHARED: usize = 20;
 
-/// Default shared-mode WASAPI buffer floor (ms) for SandyPascal: absorbs 65-85 ms
+/// Default shared-mode WASAPI buffer floor (ms) for SandyPascal: absorbs 80-100 ms
 /// frame/swap hitches at 0% CPU cost while keeping audio latency imperceptible.
-const DEFAULT_DEVICE_MS: i64 = 80;
+const DEFAULT_DEVICE_MS: i64 = 100;
 /// Maximum shared-mode WASAPI buffer floor (`LARP_AUDIO_DEVICE_MS`).
 const MAX_DEVICE_MS: i64 = 200;
 /// 100 ns REFERENCE_TIME units per millisecond.
 const HNS_PER_MS: i64 = 10_000;
 
+static MM_DEVICE: Hook = Hook::new();
 static AUDIO_CLIENT: Hook = Hook::new();
 static AUDIO_CLIENT3: Hook = Hook::new();
+static HITS_INIT: AtomicU32 = AtomicU32::new(0);
+static HITS_SHARED: AtomicU32 = AtomicU32::new(0);
+static LAST_INIT_MS: AtomicU32 = AtomicU32::new(0);
+static LAST_INIT_REFUSED: AtomicU32 = AtomicU32::new(0);
 
 /// Parses `LARP_AUDIO_DEVICE_MS` into milliseconds in `0..=200` (`0`: off).
 /// Unset/empty defaults to `80` ms (`DEFAULT_DEVICE_MS`); explicit `"off"`/`"0"`/`"default"`
@@ -127,16 +139,64 @@ unsafe extern "system" fn h_initialize(
         // SAFETY: fallback to the exact arguments asked by the title.
         hr = unsafe { f(this, mode, flags, duration, period, format, session) };
     }
+    HITS_INIT.fetch_add(1, Ordering::Relaxed);
+    LAST_INIT_MS.store((target / HNS_PER_MS).max(0) as u32, Ordering::Relaxed);
+    LAST_INIT_REFUSED.store(u32::from(refused), Ordering::Relaxed);
     static SAID: AtomicU32 = AtomicU32::new(0);
     if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
         tracing::info!(
             method = "Initialize",
             hr = format_args!("{hr:#x}"),
+            mode,
+            flags = format_args!("{flags:#x}"),
             title_ms = duration as f64 / 1e4,
             asked_ms = target as f64 / 1e4,
             refused,
             "audio WASAPI stream initialized"
         );
+    }
+    hr
+}
+
+unsafe extern "system" fn h_activate(
+    this: Obj,
+    iid: *const Guid,
+    clsctx: u32,
+    params: *const c_void,
+    out: *mut Obj,
+) -> i32 {
+    // SAFETY: installed on live IMMDevice COM objects.
+    let Some(address) = MM_DEVICE.original(unsafe { table(this) }) else {
+        return E_FAIL.0;
+    };
+    let f = unsafe { std::mem::transmute::<usize, ActivateFn>(address) };
+    let hr = unsafe { f(this, iid, clsctx, params, out) };
+    if hr >= 0 && !iid.is_null() && !out.is_null() {
+        let obj = unsafe { *out };
+        if !obj.is_null() {
+            let g = unsafe { *iid };
+            let is_client1 = g == IID_AUDIO_CLIENT || g == IID_AUDIO_CLIENT2;
+            let is_client3 = g == IID_AUDIO_CLIENT3;
+            if is_client1 || is_client3 {
+                let vtbl = unsafe { table(obj) };
+                let _ = AUDIO_CLIENT.install(vtbl, INITIALIZE, h_initialize as InitFn as usize);
+                if is_client3 {
+                    let _ = AUDIO_CLIENT3.install(
+                        vtbl,
+                        INITIALIZE_SHARED,
+                        h_initialize_shared as InitSharedFn as usize,
+                    );
+                }
+            }
+            static LOGGED_ACT: AtomicU32 = AtomicU32::new(0);
+            if LOGGED_ACT.fetch_add(1, Ordering::Relaxed) < 6 {
+                tracing::info!(
+                    iid = format_args!("{:08x}-{:04x}-{:04x}", g.d1, g.d2, g.d3),
+                    is_audio_client = is_client1 || is_client3,
+                    "audio IMMDevice::Activate observed"
+                );
+            }
+        }
     }
     hr
 }
@@ -172,6 +232,7 @@ unsafe extern "system" fn h_initialize_shared(
         let hr_orig = unsafe { orig_shared(this, flags, period_frames, format, session) };
         (hr_orig, false, false)
     };
+    HITS_SHARED.fetch_add(1, Ordering::Relaxed);
     static SAID_SHARED: AtomicU32 = AtomicU32::new(0);
     if SAID_SHARED.fetch_add(1, Ordering::Relaxed) < 8 {
         tracing::info!(
@@ -358,7 +419,23 @@ fn probe() -> Result<(), String> {
             if hr < 0 {
                 return Err(format!("no default render device ({hr:#x})"));
             }
-            let activate = std::mem::transmute::<usize, ActivateFn>(*table(device).add(3));
+            let activate = std::mem::transmute::<usize, ActivateFn>(*table(device).add(ACTIVATE));
+            let mut client1: Obj = std::ptr::null_mut();
+            let mut client2: Obj = std::ptr::null_mut();
+            let hr1 = activate(
+                device,
+                &IID_AUDIO_CLIENT,
+                CLSCTX_ALL,
+                std::ptr::null(),
+                &mut client1,
+            );
+            let hr2 = activate(
+                device,
+                &IID_AUDIO_CLIENT2,
+                CLSCTX_ALL,
+                std::ptr::null(),
+                &mut client2,
+            );
             let hr3 = activate(
                 device,
                 &IID_AUDIO_CLIENT3,
@@ -366,33 +443,27 @@ fn probe() -> Result<(), String> {
                 std::ptr::null(),
                 &mut client,
             );
-            let (hr, has_client3) = if hr3 >= 0 && !client.is_null() {
-                (hr3, true)
-            } else {
-                let hr1 = activate(
-                    device,
-                    &IID_AUDIO_CLIENT,
-                    CLSCTX_ALL,
-                    std::ptr::null(),
-                    &mut client,
-                );
-                (hr1, false)
-            };
-            let wasapi = hr >= 0
+            let mut wasapi = false;
+            for (ok, obj) in [(hr1 >= 0, client1), (hr2 >= 0, client2), (hr3 >= 0, client)] {
+                if ok && !obj.is_null() {
+                    wasapi |= AUDIO_CLIENT.install(table(obj), INITIALIZE, h_initialize as InitFn as usize);
+                }
+            }
+            let wasapi3 = hr3 >= 0
                 && !client.is_null()
-                && AUDIO_CLIENT.install(table(client), INITIALIZE, h_initialize as InitFn as usize);
-            let wasapi3 = wasapi
-                && has_client3
                 && AUDIO_CLIENT3.install(
                     table(client),
                     INITIALIZE_SHARED,
                     h_initialize_shared as InitSharedFn as usize,
                 );
+            let device_hook = MM_DEVICE.install(table(device), ACTIVATE, h_activate as ActivateFn as usize);
+            release(client1);
+            release(client2);
             if wasapi {
-                tracing::info!(wasapi, wasapi3, "audio endpoint hook installed");
+                tracing::info!(wasapi, wasapi3, device_hook, "audio endpoint hook installed");
                 Ok(())
             } else {
-                Err(format!("endpoint hook unavailable (WASAPI {hr:#x})"))
+                Err(format!("endpoint hook unavailable (WASAPI hr1={hr1:#x} hr3={hr3:#x})"))
             }
         })();
         release(client);
@@ -460,13 +531,67 @@ mod tests {
 
     #[test]
     fn live_probe_and_xaudio2_endpoint_check() {
-        // Probe on real Windows endpoint (if audio service is running) and check
-        // whether XAudio2.9's CreateMasteringVoice hits Initialize or InitializeSharedAudioStream.
+        // Probe on real Windows endpoint (if audio service is running) and verify
+        // that XAudio2.9's CreateMasteringVoice actually hits our WASAPI hook!
         if let Err(why) = probe() {
             eprintln!("audio probe skipped on headless host: {why}");
             return;
         }
         assert!(AUDIO_CLIENT.0[0].get().is_some(), "slot 3 Initialize hook must be installed");
         assert!(AUDIO_CLIENT3.0[0].get().is_some(), "slot 20 InitializeSharedAudioStream hook must be installed");
+        eprintln!(
+            "AUDIO_CLIENT tables={:?} AUDIO_CLIENT3 tables={:?}",
+            AUDIO_CLIENT.0.iter().filter_map(OnceLock::get).collect::<Vec<_>>(),
+            AUDIO_CLIENT3.0.iter().filter_map(OnceLock::get).collect::<Vec<_>>()
+        );
+        let init_before = HITS_INIT.load(Ordering::Relaxed);
+        let shared_before = HITS_SHARED.load(Ordering::Relaxed);
+        unsafe {
+            use windows_sys::Win32::System::LibraryLoader::{
+                GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+            };
+            type CoInit = unsafe extern "system" fn(*const c_void, u32) -> i32;
+            type CoUninit = unsafe extern "system" fn();
+            type XAudio2CreateFn = unsafe extern "system" fn(*mut Obj, u32, u32) -> i32;
+            type CreateMasteringVoiceFn =
+                unsafe extern "system" fn(Obj, *mut Obj, u32, u32, u32, *const u16, *const c_void, u32) -> i32;
+            let co_init: CoInit = std::mem::transmute(ole(b"CoInitializeEx\0"));
+            let co_uninit: CoUninit = std::mem::transmute(ole(b"CoUninitialize\0"));
+            let com_hr = co_init(std::ptr::null(), 0);
+            let dll: Vec<u16> = "xaudio2_9.dll".encode_utf16().chain([0]).collect();
+            let module = LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            assert!(!module.is_null(), "xaudio2_9.dll must load from System32");
+            let create_addr = GetProcAddress(module, b"XAudio2Create\0".as_ptr()).expect("XAudio2Create export");
+            let xaudio2_create: XAudio2CreateFn = std::mem::transmute(create_addr);
+            let mut xa: Obj = std::ptr::null_mut();
+            let hr_xa = xaudio2_create(&mut xa, 0, 1);
+            eprintln!("XAudio2Create hr={hr_xa:#x} xa={xa:?}");
+            assert!(hr_xa >= 0 && !xa.is_null(), "XAudio2Create failed: {hr_xa:#x}");
+            let create_mv: CreateMasteringVoiceFn = std::mem::transmute(*table(xa).add(7));
+            let mut mv: Obj = std::ptr::null_mut();
+            let hr_mv = create_mv(xa, &mut mv, 0, 0, 0, std::ptr::null(), std::ptr::null(), 6);
+            eprintln!("CreateMasteringVoice hr={hr_mv:#x} mv={mv:?}");
+            let init_after = HITS_INIT.load(Ordering::Relaxed);
+            let shared_after = HITS_SHARED.load(Ordering::Relaxed);
+            let asked_ms = LAST_INIT_MS.load(Ordering::Relaxed);
+            let refused = LAST_INIT_REFUSED.load(Ordering::Relaxed);
+            eprintln!(
+                "WASAPI hook hits: Initialize={} InitializeSharedAudioStream={} asked_ms={} refused={}",
+                init_after - init_before,
+                shared_after - shared_before,
+                asked_ms,
+                refused
+            );
+            release(xa);
+            if com_hr >= 0 {
+                co_uninit();
+            }
+            assert!(
+                (init_after - init_before) + (shared_after - shared_before) > 0,
+                "XAudio2.9 CreateMasteringVoice did NOT hit Initialize or InitializeSharedAudioStream!"
+            );
+            assert_eq!(asked_ms, DEFAULT_DEVICE_MS as u32, "WASAPI hook must request DEFAULT_DEVICE_MS");
+            assert_eq!(refused, 0, "WASAPI must accept the 100 ms shared-mode buffer floor");
+        }
     }
 }

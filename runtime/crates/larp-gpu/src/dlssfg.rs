@@ -1970,19 +1970,36 @@ fn present_inner(
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is. When stepping aside to
-    // plain present, drain any queued/staged FG frames so an old generated frame
-    // cannot flip over the upcoming plain frame.
+    // plain present, drop any unshown queued/staged FG frames so an old
+    // generated frame cannot flip over the upcoming plain frame — WITHOUT
+    // forcing a synchronous extra `SwapChain::Present` or a 2-second CPU
+    // `p.wait()` GPU drain (since `host.rs` immediately presents the newer
+    // frame on `PRESENT_QUEUE` after `SWAPCHAIN_PRESENT_LOCK`, and
+    // `p.retiring`/`p.present_retiring` keep in-flight `Pictures` alive).
     let aside = |mut guard: MutexGuard<'static, Option<Presenting>>, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
-        if gpu_paced {
-            (guard, _) = catch_up_unlocked(guard, host);
-        }
         if let Some(p) = guard.as_mut() {
+            let dropped_waiting = p.drain_waiting_for_catch_up().is_some();
+            let mut dropped_staged = false;
+            while let Some(b) = p.staged_batches.pop_front() {
+                dropped_staged = true;
+                if b.each != 0 {
+                    DROPPED.fetch_add(u64::from(b.each), Relaxed);
+                    crate::hybrid18::DROPS.fetch_add(u64::from(b.each), Relaxed);
+                }
+            }
+            if dropped_waiting || dropped_staged {
+                wake_pacer();
+            }
             p.anew = true;
             p.earlier = None;
             if gpu_paced {
                 p.gpu_last_ready = None;
-                p.wait();
+                // GPU-side fence wait (0.00 ms CPU) if `host.rs` ever falls back
+                // to `GRAPHICS` while a `PRESENT_QUEUE` list is still finishing.
+                if p.present_sent > p.reap_present() {
+                    host.graphics_wait_fence(&p.present_fence, p.present_sent);
+                }
             }
         }
         false
