@@ -375,6 +375,7 @@ impl Pending {
             notify_done();
             return;
         }
+        let _compile = Compile::begin(&self.key, &self.shaders);
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
@@ -2343,7 +2344,6 @@ fn spawn_worker_slot(worker_idx: usize, steady: usize) -> bool {
     let spawned = std::thread::Builder::new()
         .name(format!("larp-pipelines-{slot}"))
         .spawn(move || {
-            WORKER_SLOT.set(slot);
             crate::host::disable_thread_power_throttling();
             // Its blobs wait for room in the writers' queue; a
             // title thread's do not (`super::blobs::queue`).
@@ -2371,9 +2371,7 @@ fn spawn_worker_slot(worker_idx: usize, steady: usize) -> bool {
                 };
                 let began = Instant::now();
                 BUSY.fetch_add(1, Ordering::Relaxed);
-                let _compile = Compile::begin(slot, worker_idx, steady, &p);
                 p.make(prebind::enabled());
-                drop(_compile);
                 BUSY.fetch_sub(1, Ordering::Relaxed);
                 let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                 WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
@@ -2405,28 +2403,40 @@ fn workers() -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// AMD `amdxc64.dll` compiler crash guard (VEH + `warm-bad.txt`, adapted from
-// LarpCity/Larp-Navi #208). Inactive on NVIDIA/Intel/Wine (`amdxc64.dll` absent).
+// AMD `amdxc64.dll` bad-pipeline persistence (`warm-bad.txt`) + fail-fast VEH
+// recorder (never parks threads with `Sleep(INFINITE)`, which leaks amdxc64's
+// internal driver lock and causes a 1% CPU deadlock). Compute pipelines on AMD
+// compile out-of-process via `amd_worker.rs` so crashes recover live with zero
+// lock leaks; this VEH recorder only provides fail-fast `warm-bad.txt` logging
+// for rare in-process graphics/mesh driver faults.
 // ---------------------------------------------------------------------------
 
-const MAX_GUARD_SLOTS: usize = 64;
-const STUCK_AFTER_CRASH: Duration = Duration::from_secs(120);
+const MAX_KEY_BYTES: usize = 96;
 
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
 static AMDXC_BASE: AtomicU64 = AtomicU64::new(0);
 static AMDXC_END: AtomicU64 = AtomicU64::new(0);
-static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
-static GUARD_CAUGHT: AtomicU64 = AtomicU64::new(0);
+static WARM_BAD_HANDLE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
-static CRASHED: [AtomicBool; MAX_GUARD_SLOTS] = [const { AtomicBool::new(false) }; MAX_GUARD_SLOTS];
-static FAULT_ADDR: [AtomicU64; MAX_GUARD_SLOTS] = [const { AtomicU64::new(0) }; MAX_GUARD_SLOTS];
-static FAULT_RIP: [AtomicU64; MAX_GUARD_SLOTS] = [const { AtomicU64::new(0) }; MAX_GUARD_SLOTS];
-static ACTIVE_JOBS: Mutex<Vec<Option<(usize, usize, Arc<Pending>)>>> = Mutex::new(Vec::new());
 static BAD_KEYS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
+#[derive(Clone, Copy)]
+struct VehKeyBuf {
+    len: usize,
+    bytes: [u8; MAX_KEY_BYTES],
+}
+
+impl VehKeyBuf {
+    const EMPTY: Self = Self {
+        len: 0,
+        bytes: [0u8; MAX_KEY_BYTES],
+    };
+}
+
 thread_local! {
-    static WORKER_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     static COMPILING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CURRENT_JOB: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+    static VEH_KEY: std::cell::Cell<VehKeyBuf> = const { std::cell::Cell::new(VehKeyBuf::EMPTY) };
 }
 
 fn guard_on() -> bool {
@@ -2484,42 +2494,75 @@ fn persist_bad_key(key: &str) {
     }
     if let Some(dir) = super::blobs::dir() {
         use std::io::Write;
+        let _ = std::fs::create_dir_all(dir);
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(dir.join("warm-bad.txt"))
         {
             let _ = writeln!(f, "{key}");
+            let _ = f.sync_data();
         }
     }
 }
 
+/// Called by `amd_worker.rs` when the out-of-process AMD compiler child crashes
+/// while compiling the current thread's pipeline: blacklists the key immediately
+/// in memory and on disk (`warm-bad.txt`) with zero lock leak.
+pub(crate) fn record_current_pipeline_bad(exit_code: u32) {
+    let info = CURRENT_JOB.with(|j| j.borrow().clone());
+    if let Some((key, shaders)) = info {
+        tracing::error!(
+            key = %key,
+            shaders = %shaders,
+            exit_code = format_args!("{exit_code:#x}"),
+            "AMD out-of-process compiler crashed compiling compute pipeline: skipping it and recording in warm-bad.txt (clean worker will respawn)"
+        );
+        let newly_bad = bad_keys(|keys| keys.insert(key.clone()));
+        if newly_bad {
+            persist_bad_key(&key);
+        }
+    } else {
+        tracing::error!(
+            exit_code = format_args!("{exit_code:#x}"),
+            "AMD out-of-process compiler crashed compiling compute pipeline: skipped (clean worker will respawn)"
+        );
+    }
+}
+
 struct Compile {
-    slot: usize,
+    prev_compiling: bool,
+    prev_job: Option<(String, String)>,
+    prev_veh_key: VehKeyBuf,
 }
 
 impl Compile {
-    fn begin(slot: usize, worker_idx: usize, steady: usize, p: &Arc<Pending>) -> Self {
-        if slot < MAX_GUARD_SLOTS && guard_on() && AMDXC_END.load(Ordering::Acquire) != 0 {
-            let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-            if jobs.len() < MAX_GUARD_SLOTS {
-                jobs.resize(MAX_GUARD_SLOTS, None);
-            }
-            jobs[slot] = Some((worker_idx, steady, p.clone()));
-            COMPILING.set(true);
+    fn begin(key: &str, shaders: &[Arc<super::Shader>]) -> Self {
+        let mut buf = VehKeyBuf::EMPTY;
+        let kb = key.as_bytes();
+        if !kb.is_empty() && kb.len() + 1 <= MAX_KEY_BYTES {
+            buf.bytes[..kb.len()].copy_from_slice(kb);
+            buf.bytes[kb.len()] = b'\n';
+            buf.len = kb.len() + 1;
         }
-        Self { slot }
+        let prev_compiling = COMPILING.replace(true);
+        let prev_veh_key = VEH_KEY.replace(buf);
+        let prev_job = CURRENT_JOB.with(|j| j.replace(Some((key.to_owned(), format!("{shaders:?}")))));
+        Self {
+            prev_compiling,
+            prev_job,
+            prev_veh_key,
+        }
     }
 }
 
 impl Drop for Compile {
     fn drop(&mut self) {
-        if COMPILING.replace(false) && self.slot < MAX_GUARD_SLOTS {
-            let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(job) = jobs.get_mut(self.slot) {
-                *job = None;
-            }
-        }
+        COMPILING.set(self.prev_compiling);
+        VEH_KEY.set(self.prev_veh_key);
+        CURRENT_JOB.with(|j| {
+            *j.borrow_mut() = self.prev_job.take();
+        });
     }
 }
 
@@ -2554,19 +2597,30 @@ fn amdxc_range() -> Option<(u64, u64)> {
     }
 }
 
+/// Fail-fast, lock-free VEH recorder for rare in-process `amdxc64.dll` faults:
+/// writes the active pipeline key synchronously via raw Win32 `WriteFile` +
+/// `FlushFileBuffers` and returns `EXCEPTION_CONTINUE_SEARCH` so the process
+/// never hangs at 1% CPU holding a leaked driver lock.
 #[cfg(windows)]
 unsafe extern "system" fn compiler_crashed(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
-    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, HANDLE, NTSTATUS};
+    use windows_sys::Win32::Storage::FileSystem::FlushFileBuffers;
     use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH;
-    use windows_sys::Win32::System::Threading::{SetEvent, Sleep};
-    // SAFETY: Windows passes a valid exception pointer.
+    unsafe extern "system" {
+        fn WriteFile(
+            file: HANDLE,
+            buffer: *const u8,
+            bytes_to_write: u32,
+            bytes_written: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    // SAFETY: Windows passes a valid exception pointer; only async-safe raw Win32 file I/O is used.
     unsafe {
         let record = &*(*info).ExceptionRecord;
-        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
-            || record.NumberParameters < 2
-        {
+        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         if !COMPILING.try_with(|c| c.get()).unwrap_or(false) {
@@ -2581,28 +2635,38 @@ unsafe extern "system" fn compiler_crashed(
         if !is_amdxc_fault_rip(rip, base, end) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        let slot = WORKER_SLOT.try_with(|s| s.get()).unwrap_or(usize::MAX);
-        if slot >= MAX_GUARD_SLOTS {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
         let _ = COMPILING.try_with(|c| c.set(false));
-        FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
-        FAULT_RIP[slot].store(rip, Ordering::Relaxed);
-        CRASHED[slot].store(true, Ordering::Release);
-        let event = CRASH_EVENT.load(Ordering::Acquire);
-        if event != 0 {
-            SetEvent(event as windows_sys::Win32::Foundation::HANDLE);
+        let raw_handle = WARM_BAD_HANDLE.load(Ordering::Acquire);
+        if raw_handle != 0 && raw_handle != -1 {
+            if let Ok(key) = VEH_KEY.try_with(|k| k.get())
+                && key.len > 0
+                && key.len <= MAX_KEY_BYTES
+            {
+                let mut written = 0u32;
+                let handle = raw_handle as HANDLE;
+                WriteFile(
+                    handle,
+                    key.bytes.as_ptr(),
+                    key.len as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                );
+                FlushFileBuffers(handle);
+            }
         }
-        loop {
-            Sleep(u32::MAX - 1);
-        }
+        EXCEPTION_CONTINUE_SEARCH
     }
 }
 
 #[cfg(windows)]
 fn guard_start() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_ALWAYS,
+    };
     use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
-    use windows_sys::Win32::System::Threading::CreateEventW;
     static ONCE: std::sync::Once = std::sync::Once::new();
     if !guard_on() {
         return;
@@ -2613,103 +2677,40 @@ fn guard_start() {
         };
         AMDXC_BASE.store(base, Ordering::Relaxed);
         AMDXC_END.store(end, Ordering::Release);
-        // SAFETY: unnamed auto-reset event.
-        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
-        if event.is_null() {
-            tracing::warn!("AMD compiler guard: CreateEventW failed; disabled");
-            AMDXC_END.store(0, Ordering::Release);
-            return;
-        }
-        CRASH_EVENT.store(event as usize, Ordering::Release);
-        if let Err(e) = std::thread::Builder::new()
-            .name("larp-pipeline-watch".into())
-            .spawn(watch_crashes)
+        if warm_bad_on()
+            && let Some(dir) = super::blobs::dir()
         {
-            tracing::warn!(error = %e, "AMD compiler guard: watcher thread failed; disabled");
-            AMDXC_END.store(0, Ordering::Release);
-            return;
+            let _ = std::fs::create_dir_all(dir);
+            let path = dir.join("warm-bad.txt");
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: NUL-terminated path; handle stays valid for process lifetime.
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    FILE_APPEND_DATA,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
+                WARM_BAD_HANDLE.store(handle as isize, Ordering::Release);
+            }
         }
-        // SAFETY: handler lives for process lifetime.
+        // SAFETY: handler lives for process lifetime and never parks threads.
         unsafe {
             AddVectoredExceptionHandler(1, Some(compiler_crashed));
         }
-        tracing::info!("AMD compiler guard active for amdxc64.dll (LARP_COMPILER_GUARD=0 disables)");
+        tracing::info!(
+            "AMD compiler protection active: compute pipelines isolated out-of-process, fail-fast warm-bad recorder armed (LARP_AMD_OUT_OF_PROCESS=0 / LARP_COMPILER_GUARD=0 disable)"
+        );
     });
 }
 
 #[cfg(not(windows))]
 fn guard_start() {}
-
-#[cfg(windows)]
-fn watch_crashes() {
-    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
-    let created = || {
-        super::blobs::MADE.load(Ordering::Relaxed) + super::blobs::LOADED.load(Ordering::Relaxed)
-    };
-    let mut since: Option<(Instant, u64)> = None;
-    loop {
-        let event = CRASH_EVENT.load(Ordering::Acquire);
-        let wait = if since.is_some() { 5_000 } else { INFINITE };
-        // SAFETY: event lives for process lifetime.
-        unsafe { WaitForSingleObject(event as windows_sys::Win32::Foundation::HANDLE, wait) };
-        for slot in 0..MAX_GUARD_SLOTS {
-            if CRASHED[slot].swap(false, Ordering::AcqRel) {
-                lost_worker(slot);
-                since = Some((Instant::now(), created()));
-            }
-        }
-        if let Some((at, then)) = since {
-            if created() != then {
-                since = None;
-            } else if making_now() == 0 {
-                since = Some((Instant::now(), then));
-            } else if at.elapsed() >= STUCK_AFTER_CRASH {
-                crate::host::fail(format_args!(
-                    "pipelines: none created in {} s since amdxc64.dll crashed, with {} in flight; \
-                     the bad pipeline was saved to warm-bad.txt and will be skipped on next launch \
-                     (LARP_COMPILER_GUARD=0 disables guard)",
-                    STUCK_AFTER_CRASH.as_secs(),
-                    making_now()
-                ));
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn lost_worker(slot: usize) {
-    let job = {
-        let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-        jobs.get_mut(slot).and_then(Option::take)
-    };
-    let Some((worker_idx, steady, p)) = job else {
-        return;
-    };
-    GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed);
-    let rip = FAULT_RIP[slot].load(Ordering::Relaxed);
-    let base = AMDXC_BASE.load(Ordering::Relaxed);
-    tracing::error!(
-        key = p.key,
-        shaders = ?p.shaders,
-        amdxc_offset = format_args!("+{:#x}", rip.saturating_sub(base)),
-        address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
-        "AMD amdxc64.dll crashed compiling pipeline: skipping it, recording in warm-bad.txt, and replacing worker (LARP_COMPILER_GUARD=0 disables)"
-    );
-    let newly_bad = bad_keys(|keys| keys.insert(p.key.clone()));
-    if newly_bad {
-        persist_bad_key(&p.key);
-    }
-    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(worker_idx);
-    let _ = p.made.set(None);
-    std::sync::atomic::fence(Ordering::SeqCst);
-    notify_done();
-    BUSY.fetch_sub(1, Ordering::Relaxed);
-    WORKERS.fetch_sub(1, Ordering::Relaxed);
-    finished();
-    if NEXT_SLOT.load(Ordering::Relaxed) < MAX_GUARD_SLOTS {
-        let _ = spawn_worker_slot(worker_idx, steady);
-    }
-}
 
 /// The workers' time since the start, in ns: waiting for a pipeline to
 /// make, and making them (of which the translations' and the host's are

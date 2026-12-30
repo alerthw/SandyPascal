@@ -195,6 +195,14 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MESH_CORNER",
     "LARP_PASCAL_HANGS",
     "LARP_RAGE_WORKERS",
+    // HF6–HF8 runtime-only compatibility and VRAM pacing switches (0% shader cache impact).
+    "LARP_DEDICATED_PRESENT_QUEUE",
+    "LARP_COPIES_CAP_MB",
+    "LARP_AMD_OUT_OF_PROCESS",
+    "LARP_COMPILER_GUARD",
+    "LARP_WARM_BAD",
+    "LARP_AMD_GLASS_PREPASS",
+    "LARP_NVIDIA_SHADOW_REPLACE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];

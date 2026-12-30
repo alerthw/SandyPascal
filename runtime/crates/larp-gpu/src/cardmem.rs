@@ -580,6 +580,49 @@ fn may_grow_after(
 /// fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
+/// Optional `LARP_COPIES_CAP_MB` override for VRAM `Pool::Copies` ceiling on
+/// tight (`< 10 GiB` budget) GPUs. `0` / `off` disables the proactive cap.
+fn copies_cap_override_mb() -> Option<u64> {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var("LARP_COPIES_CAP_MB").ok()?;
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("no") {
+            return Some(0);
+        }
+        t.parse::<u64>().ok()
+    })
+}
+
+/// Proactive VRAM cap for `Pool::Copies` on cards under [`SHARE_UNDER`] so
+/// shadow copies cannot bloat to 1+ GiB and push `AliasPool` bursts into
+/// `level = 2` / `no_room > 0` (stutters and render-target allocation failures).
+fn copies_cap_bytes(budget: u64, override_mb: Option<u64>) -> Option<u64> {
+    if let Some(mb) = override_mb {
+        return (mb > 0).then_some(mb << 20);
+    }
+    if budget >= SHARE_UNDER {
+        return None;
+    }
+    // 6 GB class cards (<= ~6.5 GiB budget): 384 MiB; 8 GB class cards (< 10 GiB): 512 MiB.
+    if budget <= (6656 << 20) {
+        Some(384 << 20)
+    } else {
+        Some(512 << 20)
+    }
+}
+
+/// True when `Pool::Copies` currently exceeds its proactive VRAM cap on a
+/// tight-VRAM GPU (used by `memory::ready` to trim idle copies before
+/// `pressure_level` climbs to `level >= 1`).
+pub(crate) fn copies_over_cap() -> bool {
+    let Some(f) = figures() else { return false };
+    let Some(cap) = copies_cap_bytes(f.budget, copies_cap_override_mb()) else {
+        return false;
+    };
+    crate::hostmem::card_bytes(Pool::Copies) > cap
+}
+
 pub(crate) fn may_place(bytes: u64) -> bool {
     if pressure_level() >= 1 {
         return false;
@@ -587,6 +630,11 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
     let Some(f) = look.figures else { return true };
+    if let Some(cap) = copies_cap_bytes(f.budget, copies_cap_override_mb())
+        && crate::hostmem::card_bytes(Pool::Copies).saturating_add(bytes) > cap
+    {
+        return false;
+    }
     if bytes > placement_room_since(f, look.placed, upscaler_on()) {
         return false;
     }
@@ -775,7 +823,12 @@ mod tests {
         for budget in [SHARE_UNDER, 15 * GIB, 16 * GIB, 22 * GIB, 24 * GIB] {
             assert_eq!(placement_cap(budget, true), budget / 10 * 8, "budget {} MB", budget >> 20);
             assert_eq!(placement_cap(budget, false), budget / 10 * 8);
+            assert_eq!(copies_cap_bytes(budget, None), None);
         }
+        assert_eq!(copies_cap_bytes(5200 << 20, None), Some(384 << 20));
+        assert_eq!(copies_cap_bytes(7121 << 20, None), Some(512 << 20));
+        assert_eq!(copies_cap_bytes(7121 << 20, Some(0)), None);
+        assert_eq!(copies_cap_bytes(16 * GIB, Some(256)), Some(256 << 20));
     }
 
     #[test]

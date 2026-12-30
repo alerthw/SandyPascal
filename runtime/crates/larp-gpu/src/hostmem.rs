@@ -179,6 +179,11 @@ fn sub(pool: usize, place: usize, bytes: u64) {
     BYTES[pool][place].fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// Live bytes currently accounted to `pool` in host card VRAM.
+pub(crate) fn card_bytes(pool: Pool) -> u64 {
+    BYTES[pool as usize][Place::Card as usize].load(Ordering::Relaxed)
+}
+
 /// `resource`, made committed in a heap of `heap`'s properties, is counted
 /// into `pool` until the host destroys it.
 pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3D12Resource) {

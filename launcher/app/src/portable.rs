@@ -132,6 +132,41 @@ fn scale_env(scale: &str) -> &'static str {
         _ => "0.667",
     }
 }
+fn scale_mode_name(scale: &str) -> &'static str {
+    match scale {
+        "native" => "native",
+        "ultra quality" => "ultra quality",
+        "quality" => "quality",
+        "balanced" => "balanced",
+        "performance" => "performance",
+        "ultra performance" => "ultra performance",
+        _ => "quality",
+    }
+}
+
+/// Seeds the launcher's recommended `upscaler_mode` into `settings.ini` only
+/// when absent/default, instead of exporting `LARP_UPSCALER` / `LARP_UPSCALER_SCALE`
+/// env vars that permanently lock F10's Upscaler rows (Issue #20).
+/// Leaving `upscaler` unset lets the runtime auto-pick DLSS on RTX or FSR elsewhere
+/// while keeping both F10 rows 100% editable live.
+fn seed_upscaler_defaults(settings_ini: &Path, scale: &str) {
+    let mode = scale_mode_name(scale);
+    if !settings_ini.is_file() {
+        if let Some(parent) = settings_ini.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(settings_ini, ini::DEFAULTS);
+    }
+    let rows = ini::parse_settings_ini(settings_ini);
+    let has_mode = rows
+        .iter()
+        .any(|r| r.key == "upscaler_mode" && !r.value.eq_ignore_ascii_case("default"));
+    if !has_mode {
+        let mut updates = std::collections::HashMap::new();
+        updates.insert("upscaler_mode".to_owned(), mode.to_owned());
+        let _ = ini::update_ini_keys(settings_ini, &updates);
+    }
+}
 fn tune_threads(cores: u64, threads: u64, _emulated_cpu: bool) -> (u64, u64) {
     // `vodka::subrender` clamps values below native BUILT=5; keep 5 on <=12T
     // CPUs (no warning, zero extra recording thread overhead) and 6 on 16T
@@ -880,12 +915,7 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             cmd.env("LARP_RESOLUTION", text(&a["resolution"]));
         }
         if p.vodka_dir.join("fsr").is_dir() {
-            if ini_val("upscaler").is_none() {
-                cmd.env("LARP_UPSCALER", "fsr");
-            }
-            if ini_val("upscaler_mode").is_none() {
-                cmd.env("LARP_UPSCALER_SCALE", scale_env(text(&a["scale"])));
-            }
+            seed_upscaler_defaults(&p.settings_ini, text(&a["scale"]));
         }
     }
     Ok(())
@@ -1221,4 +1251,24 @@ fn v109_sync_meshemu_cache_links_warm_and_records_hint() {
     assert!(local.join("meshemu-cache.path").is_file(), "hint file must be written");
     let _ = Command::new("powershell").args(["-NoProfile", "-Command", "if (Test-Path -LiteralPath $env:SP_LINK) { (Get-Item -LiteralPath $env:SP_LINK -Force).Delete() }"]).env("SP_LINK", &linked).creation_flags(CREATE_NO_WINDOW).output();
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v112_seed_upscaler_defaults_unlocks_f10_and_preserves_user_choices() {
+    let dir = std::env::temp_dir().join(format!("sp_seed_upscaler_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let ini_path = dir.join("data/7952987A/settings.ini");
+
+    // Fresh install: seeds `upscaler_mode` from plan without locking `upscaler`.
+    seed_upscaler_defaults(&ini_path, "balanced");
+    let rows = ini::parse_settings_ini(&ini_path);
+    assert_eq!(rows.iter().find(|r| r.key == "upscaler_mode").unwrap().value, "balanced");
+    assert_eq!(rows.iter().find(|r| r.key == "upscaler").unwrap().value, "default");
+
+    // Subsequent launch must NEVER overwrite an explicit user choice.
+    seed_upscaler_defaults(&ini_path, "performance");
+    let rows2 = ini::parse_settings_ini(&ini_path);
+    assert_eq!(rows2.iter().find(|r| r.key == "upscaler_mode").unwrap().value, "balanced");
+
+    let _ = fs::remove_dir_all(&dir);
 }

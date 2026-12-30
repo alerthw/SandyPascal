@@ -62,6 +62,9 @@ use crate::emit::shader::{
     SLOT_TABLES, USER_DATA_SPACE,
 };
 
+mod amd_branches;
+use amd_branches::AmdBranches;
+
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
 /// Constants folded, identities removed.
@@ -677,16 +680,34 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        let branches = AmdBranches::for_host(
+            crate::emit::amd_branches_enabled(),
+            crate::emit::host_amd(),
+            crate::emit::by_hash::current_hash(),
+        );
+        self.optimise_with_branches(passes, branches);
+    }
+
+    fn optimise_with_branches(&mut self, passes: u32, branches: AmdBranches) {
+        let mut ped_search = branches.ped_search && passes & FACTS != 0;
+        let plain_branches = branches.plain_branches && passes & FOLD != 0;
         if passes & (MODULE & !DEAD & !WIDE) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..6 {
                 let mut changed = self.merge(passes);
+                if ped_search && self.fold_ped_search() {
+                    ped_search = false;
+                    changed = true;
+                }
                 if passes & FOLD != 0 {
                     changed |= self.simplify_select_trees();
                     changed |= self.narrow_guarded_selects();
                     changed |= self.prune();
+                    if plain_branches {
+                        changed |= self.branch_on_plain_conditions();
+                    }
                     let reached = if passes & DEAD != 0 {
                         let effects = self.effects();
                         Some(self.drop_dead_insts(&effects))
@@ -715,6 +736,9 @@ impl Module {
             }
         } else if passes & WIDE != 0 {
             self.coalesce_raw_loads();
+        }
+        if plain_branches && self.branch_on_plain_conditions() {
+            self.prune();
         }
         if passes & (GUARDS | DEAD) == (GUARDS | DEAD) && !self.blocks.is_empty() {
             self.drop_dead();

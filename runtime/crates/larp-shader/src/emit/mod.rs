@@ -130,7 +130,10 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia, set_host_nvidia};
+pub use lower::{
+    host_amd, host_float_bits, host_max_wave, host_nvidia, host_uses_wave32, set_host_amd,
+    set_host_max_wave, set_host_nvidia,
+};
 pub use rect::rect_list_gs;
 pub use mesh_expand::{MeshExpansion, SLOT_MESH_DATA};
 pub use triangle::{needs_barycentrics, triangle_inputs_gs, with_triangle_inputs};
@@ -225,16 +228,61 @@ pub(crate) const FAST_FP: u32 = 512;
 ///   interval scan loop rewriting.
 ///   8192 raw SRV load reuse across write-free dominated blocks (`DOM_LOADS`).
 ///
-/// Part of the translation: the shader cache keys on it (`larp-gpu`'s
-/// does).
-pub fn shader_opt() -> u32 {
-    static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+fn parse_bool_override(value: Option<&str>) -> Option<bool> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    }
 }
 
-/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
-/// unreadable.
+/// Whether AMD branch normalization (`amd_branches::branch_on_plain_conditions`)
+/// runs on translated modules: on by default on AMD hosts (`LARP_AMD_BRANCHES=0`
+/// disables; `LARP_AMD_BRANCHES=1` forces), strictly off on NVIDIA/Intel by default.
+pub fn amd_branches_enabled() -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let over = *OVERRIDE.get_or_init(|| {
+        parse_bool_override(std::env::var("LARP_AMD_BRANCHES").ok().as_deref())
+    });
+    over.unwrap_or_else(host_amd)
+}
+
+#[derive(Clone, Copy)]
+struct ShaderPasses {
+    amd: u32,
+    other: u32,
+}
+
+impl ShaderPasses {
+    fn new(mask: Option<&str>, amd_fast: Option<&str>) -> Self {
+        Self {
+            amd: resolve_shader_opt(mask, amd_fast, true),
+            other: resolve_shader_opt(mask, amd_fast, false),
+        }
+    }
+}
+
+/// Part of the translation: the shader cache keys on it (`larp-gpu`'s
+/// does). On AMD hosts (`host_amd()`), fast-math (`FAST_FP | FAST_MUL_LEGACY`)
+/// is disabled by default to avoid `amdxc64` compiler crashes and NaN lighting
+/// leaks unless `LARP_AMD_FAST_FP=1` or an explicit `LARP_SHADER_OPT` mask is set.
+pub fn shader_opt() -> u32 {
+    static PASSES: std::sync::OnceLock<ShaderPasses> = std::sync::OnceLock::new();
+    let passes = PASSES.get_or_init(|| {
+        let mask = std::env::var("LARP_SHADER_OPT").ok();
+        let fast = std::env::var("LARP_AMD_FAST_FP").ok();
+        ShaderPasses::new(mask.as_deref(), fast.as_deref())
+    });
+    if host_amd() { passes.amd } else { passes.other }
+}
+
+/// `LARP_SHADER_OPT`'s value; every pass on non-AMD when unset or unreadable.
+#[cfg(test)]
 fn parse_shader_opt(value: Option<&str>) -> u32 {
+    resolve_shader_opt(value, None, false)
+}
+
+fn resolve_shader_opt(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 {
     let parsed = value
         .map(str::trim)
         .and_then(|v| match v.strip_prefix("0x") {
@@ -242,7 +290,25 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
-    parsed.map_or(all, |n| n & all)
+    let default = if amd && parse_bool_override(amd_fast) != Some(true) {
+        all & !(FAST_FP | FAST_MUL_LEGACY)
+    } else {
+        all
+    };
+    parsed.map_or(default, |n| n & all)
+}
+
+#[cfg(test)]
+#[test]
+fn amd_shader_opt_disables_fast_fp_unless_opted_in() {
+    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
+    assert_eq!(resolve_shader_opt(None, None, false), all);
+    assert_eq!(
+        resolve_shader_opt(None, None, true),
+        all & !(FAST_FP | FAST_MUL_LEGACY)
+    );
+    assert_eq!(resolve_shader_opt(None, Some("1"), true), all);
+    assert_eq!(resolve_shader_opt(Some("0x200"), None, true), FAST_FP);
 }
 
 #[cfg(test)]

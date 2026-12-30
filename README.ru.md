@@ -1,7 +1,7 @@
 <div align="center">
 <img src="launcher/assets/sunset-mark.png" width="84" alt="SandyPascal">
 
-# SandyPascal Studio · v1.1.2 Beta (Hotfix 5)
+# SandyPascal Studio · v1.1.2 Beta (Hotfix 8)
 
 [English](README.md) &nbsp; · &nbsp; **[Скачать ZIP (v1.1.2)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.2/SandyPascal-v1.1.2-win64.zip)** &nbsp; · &nbsp; [Описание релиза](https://github.com/alerthw/SandyPascal/releases/tag/v1.1.2) &nbsp; · &nbsp; [Discord](https://discord.gg/47FNPnnfDa)
 </div>
@@ -13,9 +13,22 @@
 
 ## Обновление до v1.1.2
 
-Распакуйте полный ZIP в новую папку (или воспользуйтесь автообновлением в лаунчере). Храните `SandyPascal.exe`, `runtime/` и `sp-probe.exe` вместе. Существующие кэши шейдеров, `meshemu` и DirectStorage подхватываются автоматически с **0% перекомпиляции** (`0 байт` изменений в `larp-shader`).
+Распакуйте полный ZIP в новую папку (или воспользуйтесь автообновлением в лаунчере). Храните `SandyPascal.exe`, `runtime/` и `sp-probe.exe` вместе. На NVIDIA и Intel сохранённые скомпилированные GPU-пайплайны (`cache/pipelines/blobs/`), `meshemu` и DirectStorage подхватываются автоматически (**0% перекомпиляции драйвером**); на AMD Radeon шейдеры один раз пересоберутся с новыми RDNA-защитами.
 
-### Что нового в v1.1.2 (Hotfix 5)
+### Что нового в v1.1.2 (Hotfix 8)
+
+- **Изолированная компиляция compute-шейдеров и RDNA-фиксы для AMD (`amd_worker.rs`, `amd_branches.rs`, `pipeline/make.rs`, `emit/mod.rs`):**
+  - Удалена парковка потока `Sleep(INFINITE)` в VEH-гарде (которая держала внутренний мьютекс `amdxc64.dll` и вызывала вечное зависание на 1% CPU на драйвере `32.0.21045.35002`). Вместо неё добавлен **пул изолированных дочерних процессов** (`sp-amd-compile-worker`, только на AMD, `LARP_AMD_OUT_OF_PROCESS=0` отключает): при краше `amdxc64.dll` падает только дочерний процесс, ОС мгновенно освобождает мьютексы драйвера, битый ключ сохраняется в `warm-bad.txt`, а родитель без зависаний продолжает компиляцию в новом воркере.
+  - Портированы `amd_branches.rs` (`branch_on_plain_conditions` + `fold_ped_search` для `dd24ff46af3ae6ee`) и отключение `FAST_FP | FAST_MUL_LEGACY` по умолчанию **только на AMD** (`LARP_AMD_FAST_FP=1` возвращает) из `kazin1898/Larp-Navi` (GPL-3.0-or-later) — **0 изменений в DXIL на NVIDIA и Intel**.
+  - Вторая `DIRECT`-очередь `present_queue` отключена по умолчанию на AMD (`LARP_DEDICATED_PRESENT_QUEUE=1` включает) для защиты RDNA 1/2 от TDR `0x887A0006` на первом кадре при сохранении `Present(0, 0)` без разрывов для MVFG.
+- **Оптимизация Pascal GPU и упреждающий лимит `Copies` в VRAM (`host.rs`, `cardmem.rs`, `memory.rs`):**
+  - Приоритет `present_queue` снижен с `HIGH` до **`NORMAL`** на Pascal / non-DXR GPU — MVFG остаётся плавным (`drops = 0, tardy = 0`), но больше не прерывает `GRAPHICS` посреди кадра (на RTX / Arc сохранён `HIGH`).
+  - Добавлен упреждающий лимит VRAM для `Pool::Copies` на картах с бюджетом `< 10 ГБ` (`384 МиБ` для 6 ГБ / `512 МиБ` для 8 ГБ, `LARP_COPIES_CAP_MB` переопределяет) и ранняя очистка простаивающих копий — убирает рост `Copies` до `1+ ГБ`, `level = 2` и `no_room > 0`.
+- **Разблокирован выбор апскейлера в F10 (`launcher/app/src/portable.rs`):**
+  - Лаунчер больше не передаёт `LARP_UPSCALER` и `LARP_UPSCALER_SCALE` через переменные окружения (которые намертво блокировали F10 на свежих установках). Режим масштабирования аккуратно записывается в `settings.ini` только при отсутствии, а сам апскейлер остаётся разблокированным (автовыбор DLSS на RTX и FSR на остальных GPU).
+- **Включено из Hotfix 6–7:** полноценный **Fat LTO** (`lto = "fat"`, `codegen-units = 1`, `CARGO_INCREMENTAL=0`), лимит мипов `20 МиБ/кадр`, `LARP_XMA_HOLD_MS=900`, исправленный пресет `PrettyLow` для 8 ГБ, портативный 1M descriptor heap на AMD и пропуск NVIDIA `191ecaed` / RDNA 3/4 glass prepass на AMD.
+
+### Включено из v1.1.2 (Hotfix 1–5)
 
 - **Выделенная высокоприоритетная D3D12-очередь показа (`PRESENT_QUEUE`) и честный GPU-пейсер для MVFG / FSR FG (`host.rs`, `dlssfg.rs`):**
   - Исправлен баг одной очереди, из-за которого на загруженных на 95% видеокартах все сгенерированные кадры MVFG 3×/4× копились за 50-мс рендером и вылетали пачкой за ~0.4 мс (счётчик показывал 50+ FPS, а монитор успевал показать только 1 кадр из 3, при `tardy = 51–117`).

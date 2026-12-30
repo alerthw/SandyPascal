@@ -1544,7 +1544,7 @@ impl HostPipeline {
         let has_inputs =
             compute.is_none() && mesh.is_none() && !zero_gs_rect && g.is_some_and(|g| !g.inputs.is_empty());
         let flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
+        let (root, raw_root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
             Ok(root) => root,
             Err(e) if can_fallback => {
                 tracing::warn!(
@@ -1561,10 +1561,10 @@ impl HostPipeline {
         };
         // Only names the cached blobs from here on.
         let root_blob: Cow<'_, [u8]> = if places.is_empty() {
-            Cow::Borrowed(&root_blob)
+            Cow::Borrowed(&raw_root_blob)
         } else {
-            let mut combined = Vec::with_capacity(root_blob.len() + places.len());
-            combined.extend_from_slice(&root_blob);
+            let mut combined = Vec::with_capacity(raw_root_blob.len() + places.len());
+            combined.extend_from_slice(&raw_root_blob);
             combined.extend_from_slice(&places);
             Cow::Owned(combined)
         };
@@ -1584,7 +1584,8 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[code_bytes(&code(0))], "");
+            let cs_bytes = dxils.first().and_then(|o| o.as_deref()).unwrap_or(&[]);
+            let name = super::blobs::name("compute", &root_blob, &[cs_bytes], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -1594,6 +1595,14 @@ impl HostPipeline {
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
+                    if cached.is_none() && super::amd_worker::enabled(host) {
+                        return super::amd_worker::create_compute_isolated(
+                            host,
+                            &raw_root_blob,
+                            cs_bytes,
+                            &desc,
+                        );
+                    }
                     host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
                 },
             );

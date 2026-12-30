@@ -5,7 +5,7 @@
 
 **A Windows x64 D3D12 compatibility runtime and desktop launcher for legacy CPUs (AVX1 / SSE4.2) and GPUs (Pascal, Polaris, Arc, RTX)**
 
-Windows x64 &nbsp; · &nbsp; v1.1.2 Beta (Hotfix 5) &nbsp; · &nbsp; English / Русский
+Windows x64 &nbsp; · &nbsp; v1.1.2 Beta (Hotfix 8) &nbsp; · &nbsp; English / Русский
 
 ### [Download Portable ZIP (v1.1.2)](https://github.com/alerthw/SandyPascal/releases/download/v1.1.2/SandyPascal-v1.1.2-win64.zip)
 
@@ -19,9 +19,22 @@ SandyPascal pairs a lightweight WebView2 desktop launcher with an adapted D3D12 
 
 ## Updating to v1.1.2
 
-Extract the full portable ZIP into a fresh folder (or use the launcher's built-in auto-updater). Keep the launcher, `runtime/`, and `sp-probe.exe` together. Existing shader, `meshemu`, and DirectStorage caches are reused automatically with **0% shader rebuild** (`0 bytes` changed in `larp-shader`).
+Extract the full portable ZIP into a fresh folder (or use the launcher's built-in auto-updater). Keep the launcher, `runtime/`, and `sp-probe.exe` together. Existing compiled GPU pipeline blobs (`cache/pipelines/blobs/`), `meshemu`, and DirectStorage caches are reused automatically on NVIDIA and Intel GPUs (**0% GPU pipeline recompile**); AMD Radeon hosts re-translate shaders once with the new RDNA guardrails.
 
-### What's new in v1.1.2 (Hotfix 5)
+### What's new in v1.1.2 (Hotfix 8)
+
+- **AMD RDNA 1/2 Compiler Isolation & Shader Guardrails (`amd_worker.rs`, `amd_branches.rs`, `pipeline/make.rs`, `emit/mod.rs`):**
+  - Replaced the in-process `Sleep(INFINITE)` VEH guard (which leaked `amdxc64.dll`'s internal driver lock and caused 1% CPU hangs on `32.0.21045.35002`) with a **crash-isolated out-of-process compute PSO compiler pool** (`sp-amd-compile-worker`, AMD-only, `LARP_AMD_OUT_OF_PROCESS=0` disables). When `amdxc64.dll` throws `0xc0000005`, only the child exits — freeing all driver locks instantly, persisting the bad key to `warm-bad.txt`, and respawning a clean worker with zero hangs.
+  - Ported `amd_branches.rs` (`branch_on_plain_conditions` + `fold_ped_search` for `dd24ff46af3ae6ee`) and AMD-only safe float opts (`FAST_FP | FAST_MUL_LEGACY` off by default on Radeon; `LARP_AMD_FAST_FP=1` opts back in) from `kazin1898/Larp-Navi` (GPL-3.0-or-later) with **bit-exact zero change on NVIDIA and Intel**.
+  - Disabled the second `DIRECT` `present_queue` by default on AMD (`LARP_DEDICATED_PRESENT_QUEUE=1` opts in) to prevent first-frame RDNA 1/2 cross-queue `0x887A0006` TDRs while keeping MVFG tear-free (`Present(0, 0)`).
+- **Pascal GPU Frame Pacing & Proactive 8 GB VRAM `Copies` Cap (`host.rs`, `cardmem.rs`, `memory.rs`):**
+  - Lowered `present_queue` priority from `HIGH` to **`NORMAL`** on non-DXR / Pascal GPUs so MVFG stays decoupled (`drops = 0, tardy = 0`) without triggering mid-draw GPU preemption stalls against `GRAPHICS` (Turing/RTX/Arc keep `HIGH`).
+  - Added a proactive VRAM ceiling for `Pool::Copies` on `< 10 GiB` budget GPUs (`384 MiB` on 6 GB class / `512 MiB` on 8 GB class, `LARP_COPIES_CAP_MB` overrides) and early idle trimming so shadow copies never swell to `1+ GiB` and push `AliasPool` bursts into `level = 2` / `no_room > 0`.
+- **Unlocked F10 Upscaler Selection in Launcher (`launcher/app/src/portable.rs`):**
+  - Stopped exporting `LARP_UPSCALER` / `LARP_UPSCALER_SCALE` environment variables on fresh installs (which locked F10's Upscaler rows on RTX/GTX/AMD); now seeds `upscaler_mode` losslessly into `settings.ini` only when absent and leaves `upscaler` unlocked (auto-selecting DLSS on RTX or FSR elsewhere).
+- **Included from Hotfix 6–7:** Full whole-program **Fat LTO** (`lto = "fat"`, `codegen-units = 1`, `CARGO_INCREMENTAL=0`), `20 MiB/frame` mip pacing, `900 ms` XMA hold, fixed 8 GB `PrettyLow` preset, AMD 1M portable descriptor heap, and skipping NVIDIA `191ecaed` / RDNA 3/4 glass prepass on AMD.
+
+### Included from v1.1.2 (Hotfix 1–5)
 
 - **Dedicated High-Priority Present Queue & True GPU-Anchored MVFG / FSR Frame Generation (`host.rs`, `dlssfg.rs`):**
   - Decoupled swap-chain presentation onto a dedicated **`D3D12_COMMAND_QUEUE_PRIORITY_HIGH`** `DIRECT` queue (`LARP_DEDICATED_PRESENT_QUEUE=0` disables; automatically bypassed for Streamline DLSS-G, Intel XeSS FG, and `LARP_ONE_QUEUE=1`) with tear-free `Present(0, 0)` flips.

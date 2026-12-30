@@ -188,9 +188,10 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
-        // And whether the host is NVIDIA's, whose graphics stages read user
-        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
+        // And whether the host is NVIDIA's (USER_ZERO) or AMD's (RDNA branch/float guardrails).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        hash.update(&[u8::from(larp_shader::emit::host_amd())]);
+        hash.update(&[u8::from(larp_shader::emit::amd_branches_enabled())]);
         hash.update(&[u8::from(larp_shader::emit::sites::host_without_inline_rays())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an

@@ -2011,51 +2011,75 @@ fn create() -> windows::core::Result<Host> {
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let present_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let one_queue = std::env::var("LARP_ONE_QUEUE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
-        let present_queue_enabled = !one_queue
-            && !std::env::var("LARP_DEDICATED_PRESENT_QUEUE")
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-        let present_queue = if present_queue_enabled {
-            let mut high = D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
-                ..Default::default()
-            };
-            let made = device.CreateCommandQueue(&high).ok().or_else(|| {
-                high.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0;
-                device.CreateCommandQueue(&high).ok()
-            });
-            if made.is_some() {
-                tracing::info!(
-                    priority_high = high.Priority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
-                    "host device: dedicated D3D12 present queue ready (LARP_DEDICATED_PRESENT_QUEUE=0 disables)"
-                );
-            }
-            made
-        } else {
-            None
-        };
-        let event = CreateEventW(None, false, false, None)?;
-        let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let nvidia = adapter
+        let vendor_id = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+            .map(|d| d.VendorId);
+        let nvidia = vendor_id == Some(0x10de);
+        let amd = vendor_id == Some(0x1002);
         HOST_IS_NVIDIA.store(nvidia, Ordering::Relaxed);
+        HOST_IS_AMD.store(amd, Ordering::Relaxed);
         larp_shader::emit::set_host_nvidia(nvidia);
+        larp_shader::emit::set_host_amd(amd);
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),
                 "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
             );
         }
+        if amd {
+            tracing::info!(
+                amd_branches = larp_shader::emit::amd_branches_enabled(),
+                shader_opt = format_args!("{:#x}", larp_shader::emit::shader_opt()),
+                "AMD RDNA shader guardrails active (amd_branches + safe float opt; LARP_AMD_FAST_FP=1 restores fast-fp)"
+            );
+        }
+        let one_queue = std::env::var("LARP_ONE_QUEUE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        let pq_env = std::env::var("LARP_DEDICATED_PRESENT_QUEUE").ok();
+        let (present_queue_enabled, want_high_priority) =
+            resolve_present_queue(one_queue, pq_env.as_deref(), amd, inline_rays);
+        let present_queue = if present_queue_enabled {
+            let mut desc = D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                Priority: if want_high_priority {
+                    D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0
+                } else {
+                    D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0
+                },
+                ..Default::default()
+            };
+            let made = device.CreateCommandQueue(&desc).ok().or_else(|| {
+                if want_high_priority {
+                    desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0;
+                    device.CreateCommandQueue(&desc).ok()
+                } else {
+                    None
+                }
+            });
+            if made.is_some() {
+                tracing::info!(
+                    priority_high = desc.Priority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                    inline_rays,
+                    "host device: dedicated D3D12 present queue ready (LARP_DEDICATED_PRESENT_QUEUE=0 disables)"
+                );
+            }
+            made
+        } else {
+            if amd && !one_queue && pq_env.is_none() {
+                tracing::info!(
+                    "host device: dedicated D3D12 present queue disabled by default on AMD for RDNA stability (LARP_DEDICATED_PRESENT_QUEUE=1 enables)"
+                );
+            }
+            None
+        };
+        let event = CreateEventW(None, false, false, None)?;
+        let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
         tracing::info!("host device: D3D12 device made");
         // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
         crate::pipeline::samplers::prime(&device);
@@ -6491,6 +6515,7 @@ pub(crate) fn settle_now(why: usize) {
 }
 
 static HOST_IS_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn is_nvidia() -> bool {
     HOST_IS_NVIDIA.load(Ordering::Relaxed)
@@ -6499,7 +6524,43 @@ pub(crate) fn is_nvidia() -> bool {
 /// True when the host D3D12 device has already been initialized on an AMD GPU
 /// (VendorId `0x1002`), without lazily creating the device.
 pub(crate) fn is_amd_host() -> bool {
-    HOST.get().and_then(|h| h.as_ref()).is_some_and(Host::is_amd)
+    HOST_IS_AMD.load(Ordering::Relaxed)
+        || HOST.get().and_then(|h| h.as_ref()).is_some_and(Host::is_amd)
+}
+
+/// Resolves `(enabled, priority_high)` for the dedicated swap-chain present queue:
+/// - `one_queue` or explicit `0/off/false/no`: disabled.
+/// - explicit `high`: enabled with `PRIORITY_HIGH`.
+/// - explicit `normal`: enabled with `PRIORITY_NORMAL`.
+/// - explicit `1/on/true/yes`: enabled with `PRIORITY_HIGH` on DXR 1.1 GPUs, else `PRIORITY_NORMAL`.
+/// - unset / `auto`: disabled on AMD (prevents RDNA1/2 cross-queue `0x887A0006` TDR);
+///   enabled with `PRIORITY_HIGH` on DXR 1.1 GPUs (Turing/RTX/Arc) and `PRIORITY_NORMAL`
+///   on Pascal / non-DXR GPUs so MVFG pacing stays decoupled without mid-draw GPU preemption.
+fn resolve_present_queue(
+    one_queue: bool,
+    env: Option<&str>,
+    is_amd: bool,
+    inline_rays: bool,
+) -> (bool, bool) {
+    if one_queue {
+        return (false, false);
+    }
+    if let Some(raw) = env {
+        let v = raw.trim().to_ascii_lowercase();
+        match v.as_str() {
+            "0" | "off" | "false" | "no" => return (false, false),
+            "high" => return (true, true),
+            "normal" => return (true, false),
+            "1" | "on" | "true" | "yes" => return (true, inline_rays),
+            "" | "auto" => {}
+            _ => {}
+        }
+    }
+    if is_amd {
+        (false, false)
+    } else {
+        (true, inline_rays)
+    }
 }
 
 /// [`settle_now`] for a fence the title blocks on.
@@ -15582,7 +15643,7 @@ fn fg_no_tearing() -> bool {
         FgNoTearing::Off => false,
         FgNoTearing::Always => true,
         FgNoTearing::AutoXeSS => {
-            crate::xess::loaded() || host().is_some_and(Host::has_present_queue)
+            crate::xess::loaded() || host().is_some_and(|h| h.has_present_queue() || h.is_amd())
         }
     }
 }
@@ -19282,6 +19343,24 @@ mod mips_retire_batch_tests {
         *full.lock().unwrap_or_else(|e| e.into_inner()) = false;
         cv.notify_all();
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn present_queue_policy_matches_gpu_architecture() {
+        // AMD disables dedicated present queue by default (RDNA1/2 TDR safety), opt-in via env.
+        assert_eq!(super::resolve_present_queue(false, None, true, true), (false, false));
+        assert_eq!(super::resolve_present_queue(false, None, true, false), (false, false));
+        assert_eq!(super::resolve_present_queue(false, Some("1"), true, true), (true, true));
+        assert_eq!(super::resolve_present_queue(false, Some("normal"), true, true), (true, false));
+
+        // NVIDIA/Intel with DXR 1.1 keeps PRIORITY_HIGH; Pascal (!inline_rays) uses PRIORITY_NORMAL.
+        assert_eq!(super::resolve_present_queue(false, None, false, true), (true, true));
+        assert_eq!(super::resolve_present_queue(false, None, false, false), (true, false));
+        assert_eq!(super::resolve_present_queue(false, Some("high"), false, false), (true, true));
+        assert_eq!(super::resolve_present_queue(false, Some("0"), false, true), (false, false));
+
+        // Single-queue mode always disables dedicated present queue.
+        assert_eq!(super::resolve_present_queue(true, Some("1"), false, true), (false, false));
     }
 }
 

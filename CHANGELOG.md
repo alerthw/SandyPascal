@@ -1,8 +1,30 @@
-# SandyPascal 1.1.2 Beta (Hotfix 5) — Dedicated High-Priority D3D12 Present Queue & True GPU-Anchored MVFG / FSR Frame Generation Pacing
+# SandyPascal 1.1.2 Beta (Hotfix 8) — AMD Out-of-Process Compiler Isolation, RDNA Shader Guardrails, Pascal Pacing, Proactive VRAM Cap & Unlocked F10 Upscaler
 
-Windows x64 portable update (`SandyPascal-v1.1.2-win64.zip`). Free and open-source (**GPL-3.0-or-later**, see [LICENSE](LICENSE) & [ATTRIBUTION.md](ATTRIBUTION.md)). No game files or copyrighted assets included. Keeps **100% compatibility** with existing shader and DirectStorage caches (`0 bytes` changed in `larp-shader`).
+Windows x64 portable update (`SandyPascal-v1.1.2-win64.zip`). Free and open-source (**GPL-3.0-or-later**, see [LICENSE](LICENSE) & [ATTRIBUTION.md](ATTRIBUTION.md)). No game files or copyrighted assets included. Built with full whole-program **Fat LTO** (`lto = "fat"`, `codegen-units = 1`, `CARGO_INCREMENTAL=0`) and Sandy Bridge AVX1 compatibility (`-C target-cpu=sandybridge -C target-feature=-pclmulqdq`). Compiled GPU pipeline blobs (`cache/pipelines/blobs/`) stay 100% compatible on NVIDIA & Intel; AMD Radeon re-translates once with RDNA guardrails.
 
-## What's new in v1.1.2 Hotfix 5
+## What's new in v1.1.2 Hotfix 8
+
+- **Out-of-Process AMD Compute PSO Compiler Pool (`pipeline/amd_worker.rs`, `pipeline/host.rs`, `pipeline/make.rs`, `apps/larp/src/main.rs`):**
+  - Replaced the HF6 in-process `Sleep(INFINITE)` VEH thread park (which leaked `amdxc64.dll`'s internal driver lock and caused 1% CPU hangs on driver `32.0.21045.35002`) with a crash-isolated child compiler pool (`sp-amd-compile-worker`, active only on AMD, `LARP_AMD_OUT_OF_PROCESS=0` disables).
+  - Uncached AMD compute PSOs compile in a silent worker child (`SEM_NOGPFAULTERRORBOX`), return `GetCachedBlob()` over a pipe, and materialize via `D3D12_CACHED_PIPELINE_STATE`. If `amdxc64.dll` throws `0xc0000005`, only the child exits — freeing 100% of driver locks immediately, recording the bad key to `warm-bad.txt`, and respawning a clean child with zero hangs.
+  - Replaced the in-process VEH handler with a lock-free fail-fast Win32 `WriteFile` + `FlushFileBuffers` recorder (returns `EXCEPTION_CONTINUE_SEARCH`, never deadlocks).
+- **AMD RDNA Shader Guardrails (`larp-shader`: `amd_branches.rs`, `emit/mod.rs`, `emit/lower.rs`, `shader_cache.rs`):**
+  - Ported `branch_on_plain_conditions` (`LARP_AMD_BRANCHES`, default on for AMD) and `fold_ped_search` (scoped to `dd24ff46af3ae6ee` on AMD) plus safe AMD float opts (`FAST_FP | FAST_MUL_LEGACY` disabled by default on AMD; `LARP_AMD_FAST_FP=1` opts back in) from `kazin1898/Larp-Navi` (GPL-3.0-or-later). Strictly gated to `host_amd()` — zero DXIL changes on NVIDIA/Intel.
+- **GPU-Aware `present_queue` Policy (`host.rs`):**
+  - Disabled the dedicated second `DIRECT` `present_queue` by default on AMD (`LARP_DEDICATED_PRESENT_QUEUE=1` opts in) to prevent RDNA 1/2 first-frame cross-queue `0x887A0006` TDRs while keeping MVFG tear-free (`Present(0, 0)`).
+  - Lowered `present_queue` priority from `HIGH` to `NORMAL` on non-DXR / Pascal GPUs so MVFG stays decoupled (`drops = 0, tardy = 0`) without mid-draw GPU preemption stalls against `GRAPHICS` (DXR 1.1 Turing/RTX/Arc keep `HIGH`).
+- **Proactive VRAM `Copies` Ceiling on ≤ 8 GB GPUs (`hostmem.rs`, `cardmem.rs`, `memory.rs`):**
+  - Capped `Pool::Copies` VRAM residency at `384 MiB` (6 GB class) / `512 MiB` (8 GB class, `< 10 GiB` budget; `LARP_COPIES_CAP_MB` overrides) and enabled early idle copy trimming before `pressure_level` reaches `1`, preventing `1+ GiB` `Copies` bloat from colliding with `AliasPool` bursts (`level = 2` / `no_room > 0`).
+- **Unlocked F10 Upscaler in Launcher (`launcher/app/src/portable.rs`):**
+  - Stopped setting `LARP_UPSCALER` and `LARP_UPSCALER_SCALE` env vars on fresh installs (which locked F10's Upscaler & Upscaler Mode rows). Now seeds `upscaler_mode` into `settings.ini` only when missing and leaves `upscaler` unlocked (auto-selecting DLSS on RTX or FSR elsewhere).
+
+## Included from v1.1.2 Hotfix 6–7
+
+- Restored full whole-program **Fat LTO** (`lto = "fat"`, `codegen-units = 1`, `CARGO_INCREMENTAL=0`), recovering full CPU draw/bind speed (`thin_draw_ms` -40%, `bind_tables_us` -43%).
+- Lowered default mip pacing to `20 MiB/frame` (`mips.rs`), raised `LARP_XMA_HOLD_MS` to `900 ms`, kept `PICTURES_RING = 3` (`drops = 0, tardy = 0`), and fixed 8 GB `PrettyLow` preset (`menu.rs`).
+- Enabled portable 1M view heap (`descriptor/host.rs`) and auto-skipped NVIDIA `191ecaed` shadow replacement & RDNA 3/4 breakable-glass prepass (`cad3ecfdcdcf2a7d`) on AMD.
+
+## Included from v1.1.2 Hotfix 5
 
 - **Fixed MVFG / FSR Frame Generation Bunching on GPU-Bound Cards (`host.rs`, `dlssfg.rs`):**
   - **Root cause fixed:** Previously, both the title's 50+ ms 3D frame render and `dlssfg`'s generated frame flips (`Gen(0)`, `Gen(1)`, `Kept`) shared the exact same D3D12 `GRAPHICS` queue and fired on a CPU submit timer before the frame even finished on GPU — causing all 2–4 `Present(0, ALLOW_TEARING)` flips to queue behind the 50 ms render and burst out within ~0.4 ms so a 60 Hz monitor only scanned out 1 frame while the FPS counter reported 3× (`tardy = 51–117/5s`).

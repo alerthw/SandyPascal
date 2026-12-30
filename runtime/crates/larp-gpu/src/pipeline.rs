@@ -1277,6 +1277,7 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+mod amd_worker;
 mod blobs;
 mod created;
 pub(crate) mod host;
@@ -1284,6 +1285,11 @@ pub(crate) mod samplers;
 mod make;
 mod manifest;
 mod precompile;
+
+/// Runs the hidden AMD out-of-process compute PSO compiler worker.
+pub fn run_amd_compile_worker(luid_low: u32, luid_high: i32) -> i32 {
+    amd_worker::run_worker(luid_low, luid_high)
+}
 
 pub use precompile::prepare_pipelines;
 
@@ -1372,6 +1378,7 @@ pub(crate) fn prepare_host() {
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
+    amd_worker::shutdown();
     blobs::end();
     blobs::save_created();
 }

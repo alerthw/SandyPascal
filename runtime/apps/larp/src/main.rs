@@ -238,6 +238,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sp-protocol")) { println!("sp-runtime-1"); return Ok(()); }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sp-amd-compile-worker")) {
+        let luid_low = std::env::args().nth(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        let luid_high = std::env::args().nth(3).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+        larp_gpu::preload_mesh_proxy();
+        std::process::exit(larp_gpu::pipeline::run_amd_compile_worker(luid_low, luid_high));
+    }
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();

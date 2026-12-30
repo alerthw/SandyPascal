@@ -130,11 +130,12 @@ struct HeapRun {
 /// a fault, and it gets a number again).
 const IDLE_FRAMES: u64 = 8;
 
-/// Adaptive idle window for numbered title-memory copies under VRAM pressure:
-/// trims idle `Copies` slots sooner when `cardmem` enters `level >= 1` so they
-/// do not hold hundreds of MiB while active world textures spill to RAM.
-fn idle_frames_for_pressure(level: u32) -> u64 {
+/// Adaptive idle window for numbered title-memory copies under VRAM pressure
+/// or proactive `Copies` cap: trims idle `Copies` slots sooner so they do not
+/// hold ~1 GiB while `AliasPool` bursts or world textures spill to RAM.
+fn idle_frames_for_pressure(level: u32, copies_over_cap: bool) -> u64 {
     match level {
+        0 if copies_over_cap => 4,
         0 => IDLE_FRAMES,
         1 => 3,
         _ => 2,
@@ -595,8 +596,9 @@ pub(crate) fn ready(
         m.refused.clear();
         m.take_faults();
         let level = crate::cardmem::pressure_level();
-        if level >= 1 {
-            let idle = idle_frames_for_pressure(level);
+        let over_cap = crate::cardmem::copies_over_cap();
+        if level >= 1 || over_cap {
+            let idle = idle_frames_for_pressure(level, over_cap);
             let stale: Vec<usize> = m
                 .copies
                 .iter()
