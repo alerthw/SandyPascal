@@ -2,6 +2,11 @@
 
 Windows x64 portable update (`SandyPascal-v1.1.4-win64.zip`). Free and open-source (**GPL-3.0-or-later**, see [LICENSE](LICENSE) & [ATTRIBUTION.md](ATTRIBUTION.md)). No game files or copyrighted assets included. Built with full whole-program **Fat LTO** (`lto = "fat"`, `codegen-units = 1`, `CARGO_INCREMENTAL=0`) and Sandy Bridge AVX1 compatibility (`-C target-cpu=sandybridge -C target-feature=-pclmulqdq`). **Zero changes in `larp-shader` or `shader_cache.rs`:** existing compiled GPU pipeline caches stay intact across NVIDIA, AMD, and Intel (only 1 updated GI replacement compute shader compiles in ~0.1 s).
 
+## Hotfix 5 (v1.1.4)
+
+- **Restored Smooth MVFG 3×/4× Pacing (`present_queue` on Pascal) While Keeping All Hotfix 4 FPS Gains (`host.rs`):**
+  - Re-enabled the dedicated `PRIORITY_NORMAL` `present_queue` on Pascal / non-DXR GPUs (`tardy` returns from `21–41/window` back to `~0/window` so MVFG 3×/4× frames flip evenly instead of bursting behind `GRAPHICS`), while preserving all three proven Hotfix 4 FPS boosts (+10% FPS & -17.5 ms p99 from uncapped 8 GB `Copies` VRAM, 6 GB-only `85%/stream6`, and `48 MiB` mip pacing).
+
 ## Hotfix 4 (v1.1.4)
 
 - **Restored Full `v1.1.1` GPU FPS & Frame Pacing on 8 GB / Pascal GPUs (`host.rs`, `cardmem.rs`, `stream6.rs`, `mips.rs`):**

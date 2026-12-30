@@ -6533,11 +6533,10 @@ pub(crate) fn is_amd_host() -> bool {
 /// - explicit `high`: enabled with `PRIORITY_HIGH`.
 /// - explicit `normal`: enabled with `PRIORITY_NORMAL`.
 /// - explicit `1/on/true/yes`: enabled with `PRIORITY_HIGH` on DXR 1.1 GPUs, else `PRIORITY_NORMAL`.
-/// - unset / `auto`: enabled with `PRIORITY_HIGH` ONLY on non-AMD DXR 1.1 GPUs
-///   (Turing/RTX/Arc). Disabled by default on AMD (prevents RDNA1/2 cross-queue
-///   `0x887A0006` TDR) AND on non-DXR / Pascal GPUs (eliminates per-frame
-///   cross-queue context-switch overhead, lowers `fg_ms`, and saves ~150-170 MB
-///   of 8 GB GDDR5 VRAM by using single-slot `FrameGen` instead of 3-slot ring).
+/// - unset / `auto`: disabled on AMD (prevents RDNA1/2 cross-queue `0x887A0006` TDR);
+///   enabled with `PRIORITY_HIGH` on DXR 1.1 GPUs (Turing/RTX/Arc) and `PRIORITY_NORMAL`
+///   on Pascal / non-DXR GPUs so MVFG 3x/4x frames pace evenly (`tardy ~= 0`) instead
+///   of queuing behind the `GRAPHICS` render pass.
 fn resolve_present_queue(
     one_queue: bool,
     env: Option<&str>,
@@ -6558,10 +6557,10 @@ fn resolve_present_queue(
             _ => {}
         }
     }
-    if is_amd || !inline_rays {
+    if is_amd {
         (false, false)
     } else {
-        (true, true)
+        (true, inline_rays)
     }
 }
 
@@ -19356,11 +19355,10 @@ mod mips_retire_batch_tests {
         assert_eq!(super::resolve_present_queue(false, Some("1"), true, true), (true, true));
         assert_eq!(super::resolve_present_queue(false, Some("normal"), true, true), (true, false));
 
-        // NVIDIA/Intel with DXR 1.1 keeps PRIORITY_HIGH; Pascal (!inline_rays) disables by default
-        // (saves ~150-170 MB VRAM and removes cross-queue GPU context switches; opt-in via env).
+        // NVIDIA/Intel with DXR 1.1 keeps PRIORITY_HIGH; Pascal (!inline_rays) keeps PRIORITY_NORMAL
+        // so MVFG 3x/4x frames pace evenly (`tardy ~= 0`) without mid-draw GPU preemption.
         assert_eq!(super::resolve_present_queue(false, None, false, true), (true, true));
-        assert_eq!(super::resolve_present_queue(false, None, false, false), (false, false));
-        assert_eq!(super::resolve_present_queue(false, Some("1"), false, false), (true, false));
+        assert_eq!(super::resolve_present_queue(false, None, false, false), (true, false));
         assert_eq!(super::resolve_present_queue(false, Some("high"), false, false), (true, true));
         assert_eq!(super::resolve_present_queue(false, Some("0"), false, true), (false, false));
 
