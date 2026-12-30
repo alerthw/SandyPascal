@@ -438,25 +438,15 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
     if physical >= (10 << 30) {
         return 0;
     }
-    // Ported from recompdev/tequila `19913c57` / VODKA 0.9.2 (GPL-3.0-or-later):
-    // cards under 7 GiB get half of their budget (instead of a third) so roads/objects
-    // stream reliably; 8-10 GB cards get 3/5 up to 4000 MiB (floor 2400 MiB or half).
-    if physical < TINY_CARD || process_budget == 0 {
-        return (avail / 2) & !0xFFFF;
-    }
-    let floor = AUTO_FLOOR.min(process_budget / 2);
-    let target = (avail * 3 / 5).min(EIGHT_GB_AUTO_CEIL).max(floor);
-    (target.min(avail)) & !0xFFFF
+    // Keep `< 10 GiB` auto category scaling at `avail / 3` (~2430 MiB on 8 GB)
+    // so the target actually stays below the 3977 MiB native pool (4000 MiB
+    // disabled scaling completely and exhausted 8 GB VRAM / 16 GB RAM), while
+    // `CATEGORY_FLOOR = 16 MiB` protects small categories from shrinking too far.
+    third
 }
 
 /// [`auto_category_target`]'s most on a discrete NVIDIA card under Wine.
 const NVIDIA_WINE_MOST: u64 = 3000 << 20;
-/// Below this much dedicated memory a card gets half the available budget.
-const TINY_CARD: u64 = 7 << 30;
-/// [`auto_category_target`]'s least on an 8-10 GB card (capped at half the process budget).
-const AUTO_FLOOR: u64 = 2400 << 20;
-/// [`auto_category_target`]'s most on an 8-10 GB card.
-const EIGHT_GB_AUTO_CEIL: u64 = 4000 << 20;
 /// Small-category protection (recompdev/tequila `19913c57` / LMB v0.6.3):
 /// categories <= 16 MiB keep their full native budget, and larger ones never drop below 16 MiB.
 const CATEGORY_FLOOR: u64 = 16 << 20;
@@ -2422,12 +2412,12 @@ mod tests {
         const MIB: u64 = 1 << 20;
         assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
         assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
-        // 8-10 GB cards get 3/5 capped at 4000 MiB (floor 2400 MiB or half budget).
-        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), 4000 * MIB);
-        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30, false), ((6u64 << 30) * 3 / 5) & !0xFFFF);
-        // Under 7 GiB cards get half of their available budget instead of a third.
-        assert_eq!(auto_category_target(0, 6 << 30, 6 << 30, false), 3 << 30);
-        assert_eq!(auto_category_target(0, 4 << 30, 6 << 30, false), 2 << 30);
+        // Cards under 10 GiB scale to a third of min(process_budget, physical)
+        // so 8 GB GPUs stay well below the 3977 MiB native pool (avoiding RAM/VRAM thrashing).
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), ((8u64 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30, false), 2 << 30);
+        assert_eq!(auto_category_target(0, 6 << 30, 6 << 30, false), 2 << 30);
+        assert_eq!(auto_category_target(0, 4 << 30, 6 << 30, false), ((4u64 << 30) / 3) & !0xFFFF);
         assert_eq!(auto_category_target(0, 8 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 10 << 30, 10 << 30, false), 0);

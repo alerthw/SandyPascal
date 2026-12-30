@@ -2,6 +2,13 @@
 
 Windows x64 portable update (`SandyPascal-v1.1.4-win64.zip`). Free and open-source (**GPL-3.0-or-later**, see [LICENSE](LICENSE) & [ATTRIBUTION.md](ATTRIBUTION.md)). No game files or copyrighted assets included. Built with full whole-program **Fat LTO** (`lto = "fat"`, `codegen-units = 1`, `CARGO_INCREMENTAL=0`) and Sandy Bridge AVX1 compatibility (`-C target-cpu=sandybridge -C target-feature=-pclmulqdq`). **Zero changes in `larp-shader` or `shader_cache.rs`:** existing compiled GPU pipeline caches stay intact across NVIDIA, AMD, and Intel (only 1 updated GI replacement compute shader compiles in ~0.1 s).
 
+## Hotfix 1 (v1.1.4)
+
+- **Fixed FPS drop, p99 frame spikes, MVFG tardy flips, and audio stutters observed on 8C/16T + 8 GB GPUs (`run.rs`, `hooks.rs`, `pager.rs`, `audio.rs`):**
+  - Changed `LARP_PC_PROCESS_PRIORITY` (`ABOVE_NORMAL`) and `LARP_JOB_FUTEX` (`SysDependency` LIFO futex) to **opt-in** (default off) so saturated 8C/16T CPUs never starve Windows `audiodg.exe` (audio), `dwm.exe` (MVFG flips), or `thin` draw translation workers (`Hybrid38 rage_worker_cap` stays active).
+  - Restored proven `budget / 3` (`~2430 MiB`) auto streaming target on `< 10 GiB` GPUs while keeping the `16 MiB` small-category protection (the `4000 MiB` cap exceeded `title_mb=3977 MiB` and disabled 8 GB streaming scaling).
+  - Shortened `Xma::advance_read()` drained `try_lock` retry from `120 µs` to `15 µs` so the `TIME_CRITICAL` audio mixer thread never delays WASAPI callbacks.
+
 ## What's new in v1.1.4
 
 - **Unified `SysDependency` User-Space LIFO Job Futex & CPU Priority (`hooks.rs`, `run.rs`):**

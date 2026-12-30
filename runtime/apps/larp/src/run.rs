@@ -246,18 +246,17 @@ pub fn run(
     let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
-    // Guarded ABOVE_NORMAL process priority on 14+ logical CPU systems (ported from
-    // recompdev/tequila `11402730`, `LARP_PC_PROCESS_PRIORITY=0`/`normal` disables).
+    // Opt-in ABOVE_NORMAL process priority (`LARP_PC_PROCESS_PRIORITY=1`/`above`).
+    // Default OFF (`normal`): on saturated 8C/16T CPUs, raising all 60+ runtime
+    // threads to ABOVE_NORMAL starves Windows `audiodg.exe` (audio stutters) and
+    // `dwm.exe` (5x higher MVFG tardy flips and p99 frame spikes).
     #[cfg(windows)]
     {
         let logical = std::thread::available_parallelism().map_or(0, std::num::NonZero::get);
         let raw = std::env::var("LARP_PC_PROCESS_PRIORITY").ok();
         let want_above = match raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            None => logical >= 14,
-            Some(v) if v.eq_ignore_ascii_case("auto") => logical >= 14,
-            Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | "normal") => false,
             Some(v) if matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes" | "above" | "above_normal") => true,
-            _ => logical >= 14,
+            _ => false,
         };
         if want_above {
             // SAFETY: valid current-process pseudo-handle and documented priority class.

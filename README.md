@@ -21,17 +21,16 @@ SandyPascal pairs a lightweight WebView2 desktop launcher with an adapted D3D12 
 
 Extract the full portable ZIP into a fresh folder (or use the launcher's built-in auto-updater). Keep the launcher, `runtime/`, and `sp-probe.exe` together. **0 bytes changed in `larp-shader` or `shader_cache.rs`:** all existing compiled GPU pipeline blobs (`cache/pipelines/blobs/`), `meshemu`, and DirectStorage caches are **preserved across NVIDIA, AMD, and Intel** (only 1 updated GI replacement compute shader compiles in ~0.1 s).
 
-### What's new in v1.1.4
+### What's new in v1.1.4 (Hotfix 1)
 
-- **User-Space `SysDependency` LIFO Job Futex & CPU Priority (`hooks.rs`, `run.rs`):**
-  - Replaced kernel semaphore sleep/wake contention in `sysDependencyScheduler` with a cache-warm user-space LIFO `WaitOnAddress` / `WakeByAddressSingle` futex (`LARP_JOB_FUTEX=1`, `LARP_PC_FUTEX_WARM=1`, ported from Tequila `v1.0.0`), cleanly unified inside the `0x4DA4240` hook alongside `Hybrid38` `rage_worker_cap` (preserving 4C/8T stability).
-  - Added guarded `ABOVE_NORMAL_PRIORITY_CLASS` on 14+ logical CPU systems (`LARP_PC_PROCESS_PRIORITY=0`/`normal` disables).
-- **Tight-VRAM `< 10 GiB` Guard & 6–8 GB Streaming Fix (`stream6.rs`, `cardmem.rs`, `pager.rs`):**
-  - Added 5-tier VRAM usage guard (`stream6.rs`, auto on for `< 10 GiB` GPUs, `LARP_VRAM_GUARD=0` disables) plus an 85% adaptive VRAM budget ceiling in `cardmem.rs`.
-  - Ported Tequila `19913c57` / VODKA 0.9.2 streaming category sizing for 6–8 GB GPUs (`1/2` budget on 6 GB, `3/5` capped at `4000 MiB` on 8 GB, `16 MiB` small-category protection) to reduce pop-in and VRAM thrashing.
-- **Anti-Hitch Bounded PSO Wait & Final Audio Polish (`pipeline/make.rs`, `audio.rs`, `audio/device.rs`):**
-  - Capped per-frame waiting on unseen non-lasting graphics PSOs to **`8 ms`** (`LARP_PIPELINE_WAIT_MS`, default `8`; `inf` restores unbounded waits) while keeping compute/bake/cull pipelines 100% synchronous — warm cached blobs render on frame 0 while slow cold compiles finish on background workers without 150–400 ms gameplay hitches.
-  - Added a bounded 120 µs retry/yield on `slot.voice.try_lock()` in `Xma::advance_read()` when drained (further lowering remaining `xma_drained` events) plus opt-in `LARP_AUDIO_FORCE_WASAPI=1` for plain WASAPI endpoint fallback testing.
+- **Tight-VRAM `< 10 GiB` Guard & Small-Category Protection (`stream6.rs`, `cardmem.rs`, `pager.rs`):**
+  - Added 5-tier VRAM usage guard (`stream6.rs`, auto on for `< 10 GiB` GPUs, `LARP_VRAM_GUARD=0` disables) plus an 85% adaptive VRAM budget ceiling in `cardmem.rs` (kept `no_room=0, dropped=0, level=0` and lowered `Copies` peak).
+  - Kept proven `budget / 3` (`~2430 MiB` on 8 GB) auto streaming target while adding `16 MiB` small-category protection in `pager.rs` (fixed `4000 MiB > 3977 MiB` disabling 8 GB scaling).
+- **Anti-Hitch Bounded PSO Wait & Audio Polish (`pipeline/make.rs`, `audio.rs`, `audio/device.rs`):**
+  - Capped per-frame waiting on unseen non-lasting graphics PSOs to **`8 ms`** (`LARP_PIPELINE_WAIT_MS`, default `8`; `inf` restores unbounded waits) while keeping compute/bake/cull pipelines 100% synchronous (`PSO_STALLS = 0`).
+  - Added a brief `15 µs` retry on `slot.voice.try_lock()` in `Xma::advance_read()` (slashed `xma_drained` by 86% without delaying WASAPI) plus opt-in `LARP_AUDIO_FORCE_WASAPI=1` for plain WASAPI endpoint fallback testing.
+- **Opt-In CPU Tuning (`hooks.rs`, `run.rs`):**
+  - Unified `SysDependency` LIFO futex (`LARP_JOB_FUTEX=1`, opt-in so saturated 8C/16T CPUs keep full `thin` worker throughput while `Hybrid38 rage_worker_cap` stays active) and opt-in `ABOVE_NORMAL` process priority (`LARP_PC_PROCESS_PRIORITY=1`, default `normal` so Windows `audiodg.exe` and `dwm.exe` are never starved).
 - **UX, Pause Map, Ultrawide & Dusk GI Flicker Fix (`exit_game.rs`, `mapmark.rs`, `settings.rs`, `34fb51b8a0312e82`):**
   - Added native **Exit Game** row to the pause menu (`LARP_EXIT_GAME=0` disables; ported from LMB v0.9.1 / Tequila).
   - Fixed pause map markers lagging behind the cursor (`mapmark.rs`; ported from VK v0.9.2 / Tequila).

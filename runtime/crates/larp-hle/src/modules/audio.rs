@@ -1189,10 +1189,10 @@ impl Xma {
         // canonical lock order (`slot.voice` -> `slot.ring`) is strictly preserved.
         drop(taken);
         if drained && split && tuning().lead_ms != 0 {
-            // Bounded (< 120 us) retry if an XMA worker is mid-block on this exact
-            // voice: either we acquire `slot.voice` and decode inline, or the worker
-            // finishes its block and refills the ring right before our eyes.
-            let deadline = Instant::now() + Duration::from_micros(120);
+            // Brief (< 15 us) retry if an XMA worker is mid-block on this exact
+            // voice so the TIME_CRITICAL mixer thread never stalls WASAPI/Spatial
+            // audio callbacks while still catching fast lock handoffs.
+            let deadline = Instant::now() + Duration::from_micros(15);
             loop {
                 match slot.voice.try_lock() {
                     Ok(mut voice_guard) => {

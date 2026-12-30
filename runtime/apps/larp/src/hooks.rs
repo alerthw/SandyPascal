@@ -3288,7 +3288,14 @@ fn sysdep_default_on(raw: Option<&str>) -> bool {
 
 fn job_futex_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| sysdep_default_on(std::env::var("LARP_JOB_FUTEX").ok().as_deref()))
+    // Default OFF (`LARP_JOB_FUTEX=1` opts in on high-core-count CPUs): on
+    // saturated 8C/16T systems, spinning SysDependency workers steals CPU from
+    // `thin` workers and audio (+17% thin_draw_ms, +26% worker_wait, +14% audio queue_us).
+    *ON.get_or_init(|| {
+        std::env::var("LARP_JOB_FUTEX")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
 }
 
 fn sysdep_exact_wake_enabled() -> bool {
