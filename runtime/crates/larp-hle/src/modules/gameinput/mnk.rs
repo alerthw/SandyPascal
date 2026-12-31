@@ -2483,6 +2483,7 @@ struct AnalogTriggers {
     pressure: [Option<f32>; 2],
     last: Option<Instant>,
     held_over: [bool; 2],
+    workout_since: [Option<Instant>; 2],
 }
 
 impl AnalogTriggers {
@@ -2491,6 +2492,7 @@ impl AnalogTriggers {
             self.mode = mode;
             self.pressure = [None; 2];
             self.level = [0.0; 2];
+            self.workout_since = [None; 2];
             self.last = None;
         }
         if !mode.paired() {
@@ -2513,6 +2515,25 @@ impl AnalogTriggers {
                 None => 0.5,
                 Some(p) => (p + f32::from(dir) * dt / 0.8).clamp(0.0, 1.0),
             });
+            // A deliberate workout hold has an analog release. Short taps and
+            // manual trim remain digital, and the two sides release independently.
+            if mode == TriggerMode::Digital {
+                if self.pressure[i].is_some() {
+                    self.workout_since[i] = None;
+                    self.level[i] = 0.0;
+                } else if held[i] {
+                    self.workout_since[i].get_or_insert(now);
+                    self.level[i] = 1.0;
+                } else if self.workout_since[i].is_some_and(|start| now.duration_since(start) >= Duration::from_millis(180)) {
+                    self.level[i] = (self.level[i] - dt / 0.85).max(0.0);
+                    if self.level[i] == 0.0 {
+                        self.workout_since[i] = None;
+                    }
+                } else {
+                    self.workout_since[i] = None;
+                    self.level[i] = 0.0;
+                }
+            }
             if self.pressure[i].is_some() {
                 // Never build up a hidden mouse squeeze behind a hold.
                 self.level[i] = 0.0;
@@ -2527,6 +2548,8 @@ impl AnalogTriggers {
         for (i, trigger) in [&mut pad.left_trigger, &mut pad.right_trigger].into_iter().enumerate() {
             if self.mode == TriggerMode::Scripted {
                 *trigger = self.pressure[i].unwrap_or(self.level[i]);
+            } else if self.mode == TriggerMode::Digital && self.pressure[i].is_none() {
+                *trigger = trigger.max(self.level[i]);
             } else if let Some(p) = self.pressure[i] {
                 // Digital clicks take priority over explicit light holds.
                 *trigger = trigger.max(p);
@@ -2603,6 +2626,8 @@ struct Mouse {
     pos_stick: [f32; 2],
     /// 0 = inactive, 1 = radial wheel, 2 = Alt right-stick, 3 = locked-camera minigame.
     pos_mode: u8,
+    minigame_left: [f32; 2],
+    minigame_left_last: Option<Instant>,
     last: Option<Instant>,
     last_motion: Option<Instant>,
     centered: bool,
@@ -3309,9 +3334,35 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     );
     walk_stick(&mut pad, b, foot_gameplay, context, rs_mouse_held, walk_held);
     if mouse_left {
+        m.minigame_left = [0.0; 2];
+        m.minigame_left_last = None;
         [pad.left_x, pad.left_y] = m.pos_stick;
         pad.right_x = 0.0;
         pad.right_y = 0.0;
+    } else if in_world && !unlocked && !radial_wheel && context == StickContext::Minigame {
+        let fine = held(0x10);
+        let dt = m
+            .minigame_left_last
+            .replace(now)
+            .map_or(0.008, |t| now.duration_since(t).as_secs_f32().clamp(0.001, 0.1));
+        let target = [pad.left_x, pad.left_y];
+        let pressed = target[0] != 0.0 || target[1] != 0.0;
+        let rate = if !pressed { 2.6 } else if fine { 0.6 } else { 1.8 };
+        let step = rate * dt;
+        for i in 0..2 {
+            let diff = target[i] - m.minigame_left[i];
+            if diff.abs() <= step {
+                m.minigame_left[i] = target[i];
+            } else {
+                m.minigame_left[i] += diff.signum() * step;
+            }
+        }
+        let (x, y) = normalize_unit_circle(m.minigame_left[0], m.minigame_left[1]);
+        pad.left_x = x;
+        pad.left_y = y;
+    } else {
+        m.minigame_left = [0.0; 2];
+        m.minigame_left_last = None;
     }
     Some(m.triggers.finish(pad, on_foot && !unlocked))
 }
@@ -4503,6 +4554,26 @@ pub(crate) mod tests {
         );
         // Exercise the final retention guard even if the caller would enable it.
         mouse.triggers.finish(pad, true)
+    }
+
+    #[test]
+    fn workout_long_hold_releases_smoothly_and_can_be_interrupted() {
+        let mut state = AnalogTriggers::default();
+        let t = Instant::now();
+        let mut step = |ms, keys| {
+            state.step(t + Duration::from_millis(ms), TriggerMode::Digital, keys, [None; 2]);
+            let p = state.finish(PadState::default(), true).pad;
+            [p.left_trigger, p.right_trigger]
+        };
+        assert_eq!(step(0, [true; 2]), [1.0; 2]);
+        step(300, [true; 2]);
+        let [l, r] = step(375, [false, true]);
+        assert!(l > 0.8 && l < 1.0 && r == 1.0);
+        assert_eq!(step(400, [true; 2]), [1.0; 2]);
+        for ms in (500..1400).step_by(100) {
+            step(ms, [false; 2]);
+        }
+        assert_eq!(step(1400, [false; 2]), [0.0; 2]);
     }
 
     #[test]

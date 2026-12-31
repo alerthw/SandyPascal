@@ -400,6 +400,66 @@ impl TickLock {
     }
 }
 
+/// Optional low-FPS camera smoothing (`LARP_MOUSE_SMOOTH_MS`, default 12 ms,
+/// cap 30 ms, 0 disables). Distributes burst raw counts smoothly across slow
+/// frames while preserving 100% of total angle via exact fractional carry.
+struct LookSmooth {
+    pending: [f32; 2],
+    carry: [f32; 2],
+}
+
+static SMOOTH: std::sync::Mutex<LookSmooth> = std::sync::Mutex::new(LookSmooth {
+    pending: [0.0; 2],
+    carry: [0.0; 2],
+});
+
+fn smooth_ms() -> f32 {
+    static MS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("LARP_MOUSE_SMOOTH_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(12.0)
+            .min(30.0)
+    })
+}
+
+impl LookSmooth {
+    fn reset(&mut self) {
+        self.pending = [0.0; 2];
+        self.carry = [0.0; 2];
+    }
+
+    fn step(&mut self, dx: i32, dy: i32, dt_us: u64, tau_ms: f32) -> (i32, i32) {
+        if tau_ms <= 0.0 {
+            self.reset();
+            return (dx, dy);
+        }
+        self.pending[0] += dx as f32;
+        self.pending[1] += dy as f32;
+        let dt_ms = (dt_us as f32 * 0.001).clamp(1.0, 200.0);
+        let alpha = 1.0 - (-dt_ms / tau_ms).exp();
+        let mut out = [0i32; 2];
+        for i in 0..2 {
+            let take = if self.pending[i].abs() < 0.25 {
+                let all = self.pending[i];
+                self.pending[i] = 0.0;
+                all
+            } else {
+                let part = self.pending[i] * alpha;
+                self.pending[i] -= part;
+                part
+            };
+            let total = take + self.carry[i];
+            let whole = total.trunc();
+            self.carry[i] = total - whole;
+            out[i] = whole as i32;
+        }
+        (out[0], out[1])
+    }
+}
+
 /// The counts for one run of the look on `block`.
 fn take_delta(block: usize, engine_ms: u32, scale: [f32; 2]) -> (i32, i32) {
     let now = now_us();
@@ -417,10 +477,18 @@ fn take_delta(block: usize, engine_ms: u32, scale: [f32; 2]) -> (i32, i32) {
     if share_latched(last_block, block, last_us, now, last_ms, engine_ms) {
         return (last_dx, last_dy);
     }
-    let Some((dx, dy)) = RAW_DELTA.take(last, now) else {
+    let Some((raw_dx, raw_dy)) = RAW_DELTA.take(last, now) else {
         *latch = (0, 0, 0, 0, 0);
+        SMOOTH.lock().unwrap_or_else(|e| e.into_inner()).reset();
         larp_gpu::framewarp::discard_mouse();
         return (0, 0);
+    };
+    let tau = smooth_ms();
+    let dt_us = if last == 0 { 16_000 } else { now.saturating_sub(last) };
+    let (dx, dy) = if tau > 0.0 {
+        SMOOTH.lock().unwrap_or_else(|e| e.into_inner()).step(raw_dx, raw_dy, dt_us, tau)
+    } else {
+        (raw_dx, raw_dy)
     };
     // Only a fresh drain advances the watermark. A second camera can reuse
     // this latch while new raw packets are already queued for the next tick.
@@ -469,6 +537,7 @@ fn discard_raw() {
     let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
     *latch = (0, 0, 0, 0, 0);
     RAW_DELTA.clear();
+    SMOOTH.lock().unwrap_or_else(|e| e.into_inner()).reset();
     larp_gpu::framewarp::discard_mouse();
 }
 

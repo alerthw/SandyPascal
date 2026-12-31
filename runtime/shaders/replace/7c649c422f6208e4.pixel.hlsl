@@ -529,7 +529,7 @@ float4 main(PSInput inp) : SV_Target0
     }
     else
     {
-        float triNoise = (1.0f - sqrt(1.0f - abs(noiseA))) * sign(noiseA);
+        float triNoise = (1.0f - sqrt(max(0.0f, 1.0f - abs(noiseA)))) * sign(noiseA);
         return float4(mad(r180, triNoise, color), outLuma);
     }
 }

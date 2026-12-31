@@ -1,3 +1,12 @@
+# SandyPascal 2.0.0 Beta 3
+
+Local validation build on PascalVice 0.9.22.
+
+- Fixed flickering black NaN blotches on characters, buildings, and HDR dither (`940c2635dc1312f4`, `2dc364df5d3278b8`, `7c649c422f6208e4`) with `safe_norm`, `safe_pow01`, `sqrt(max(0, 1 - abs))`, and finite output guards; updated `shaders.sha256`.
+- Restored smooth analog LMB/RMB workout release (`workout_since`, independent per side) and smooth minigame left-stick ramping in `mnk.rs`.
+- Restored low-FPS raw camera smoothing (`LARP_MOUSE_SMOOTH_MS`, default 12 ms, exact carry conservation) in `mouselook.rs`.
+- Fixed `LARP_ASYNC_COMPUTE` Custom-mode override in `portable.rs:944`.
+
 # SandyPascal 2.0.0 Beta 2
 
 Local validation build on PascalVice 0.9.22.

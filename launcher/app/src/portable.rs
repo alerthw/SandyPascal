@@ -941,7 +941,6 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan, playing: bool) -> Re
             .env("LARP_DESCRIPTOR_COARSE_STRIPES", "1")
             .env("LARP_SEND_AS_PREPARED", "0")
             .env("LARP_OPT_RELEASE_HELD", "1")
-            .env("LARP_ASYNC_COMPUTE", if a["async_compute"] == true { "1" } else { "0" })
             .env("LARP_TITLE_PRIORITY_MAX", a["title_priority_max"].to_string())
             .env("LARP_AUDIO_PRIORITY", "1")
             .env("LARP_AUDIO_BUFFER_MS", "150")
