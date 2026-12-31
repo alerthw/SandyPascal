@@ -297,12 +297,10 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     let intel = number(&g["vendor"]) == 0x8086;
     let async_compute = false;
     let pascal = !legacy_gpu && nvidia && mesh == "emulated" && g["mesh"] == false;
-    // Selective startup compilation (~2,000-2,500 essential compute/drawn PSOs)
-    // prevents multi-hour stalls on Intel Arc, AMD, <=6 GB VRAM, and legacy GPUs.
-    // On >=8 GB NVIDIA GPUs (including Pascal GTX 1070 Ti/1080 with precompiled
-    // meshemu shaders), keep full warm-manifest startup enabled so pipelines
-    // record once into `warm-manifest-v2` and skip undescribed on every launch after.
-    let lazy = legacy_gpu || low || intel || !nvidia;
+    // Selective startup compilation (~7,130 drawn PSOs via LARP_LAZY_DRAWN_REPLAY)
+    // prevents 121k-PSO multi-hour stalls on Intel Arc, AMD, Pascal software mesh-emu,
+    // <=6 GB VRAM, and legacy GPUs, while `warm-manifest-v2` records & skips blobs across launches.
+    let lazy = legacy_gpu || pascal || low || intel || !nvidia;
     let preload_no_depth = if legacy_gpu || intel || low || (ram > 0 && ram <= 20_000) { "drawn" } else { "auto" };
     let preload_drawn_floor_mb: u64 = if ram > 0 && ram <= 20_000 { 1152 } else { 2048 };
     // tequila-sound runs the engine mixer under Windows Pro Audio MMCSS with 2-3
@@ -912,6 +910,9 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
         cmd.env("LARP_KEPT_MIPS_MB", a["kept_mips_mb"].to_string());
         if a["lazy"] == true {
             cmd.env("LARP_LAZY_PIPELINES", "1");
+            if !legacy_gpu && a["low_pascal"] != true && a["arc_safe"] != true {
+                cmd.env("LARP_LAZY_DRAWN_REPLAY", "1");
+            }
         }
         cmd.env("LARP_PRELOAD_NO_DEPTH", text(&a["preload_no_depth"]));
         cmd.env("LARP_SKIP_SHADOW_MESH", "off");
