@@ -298,12 +298,13 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     let async_compute = false;
     let pascal = !legacy_gpu && nvidia && mesh == "emulated" && g["mesh"] == false;
     // Selective startup compilation (~2,000-2,500 essential compute/drawn PSOs)
-    // prevents multi-hour stalls on Intel Arc, AMD, Pascal software mesh-emu,
-    // <=6 GB VRAM, and legacy GPUs. On native hardware-mesh NVIDIA RTX (>=8 GB VRAM),
-    // keep full startup precompilation enabled (with `drawn` RAM preload on <=20 GB RAM)
-    // so pipelines compile into the driver cache upfront instead of mid-gameplay.
-    let lazy = legacy_gpu || pascal || low || intel || !nvidia;
+    // prevents multi-hour stalls on Intel Arc, AMD, <=6 GB VRAM, and legacy GPUs.
+    // On >=8 GB NVIDIA GPUs (including Pascal GTX 1070 Ti/1080 with precompiled
+    // meshemu shaders), keep full warm-manifest startup enabled so pipelines
+    // record once into `warm-manifest-v2` and skip undescribed on every launch after.
+    let lazy = legacy_gpu || low || intel || !nvidia;
     let preload_no_depth = if legacy_gpu || intel || low || (ram > 0 && ram <= 20_000) { "drawn" } else { "auto" };
+    let preload_drawn_floor_mb: u64 = if ram > 0 && ram <= 20_000 { 1152 } else { 2048 };
     // tequila-sound runs the engine mixer under Windows Pro Audio MMCSS with 2-3
     // shared decoder threads, so reserving an exclusive physical core is unnecessary
     // and freeing it returns 2 logical threads to the game on 6C+/8C+ CPUs.
@@ -399,6 +400,7 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
         "kept_mips_mb": kept_mips_mb,
         "lazy": lazy,
         "preload_no_depth": preload_no_depth,
+        "preload_drawn_floor_mb": preload_drawn_floor_mb,
         "audio_dedicated_core": audio_dedicated_core,
         "xma_workers": xma_workers,
         "title_priority_max": title_priority_max,
@@ -826,18 +828,42 @@ fn apply_audio_plan(cmd: &mut Command, a: &Value) {
         .env("LARP_AUDIO_DEDICATED_CORE", if a["audio_dedicated_core"] == true { "1" } else { "0" });
 }
 
-pub fn configure_prepare(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
-    let a = &plan.0;
-    let use_meshemu = check_mesh_files(&p.vodka_dir, a)?;
-    sync_meshemu_cache(&p.vodka_dir, &p.local_root, &p.game_root, use_meshemu);
-    let legacy_gpu = a["legacy"] == true;
+fn apply_shader_env(cmd: &mut Command, p: &Paths, a: &Value, use_meshemu: bool, legacy_gpu: bool) -> Res<()> {
+    let ambient_live = p.vodka_dir.join("ambient-live.txt");
+    if ambient_live.is_file() {
+        cmd.env("LARP_AMBIENT_LIVE", &ambient_live);
+    }
     cmd.env("LARP_SHADER_REPLACE", shader_pack(p.vodka_dir.join("shader-replace"), &p.local_root)?)
         .env("SP_CPU", text(&a["cpu"]))
         .env("SP_MESH", text(&a["mesh"]))
         .env("SP_LUID", text(&a["gpu"]["luid"]))
         .env("LARP_LEGACY_BARRIERS", if legacy_gpu { "1" } else { "0" })
-        .env("LARP_MESHEMU", if use_meshemu { "1" } else { "0" });
+        .env("LARP_MESHEMU", if use_meshemu { "1" } else { "0" })
+        .env("LARP_AMBIENT_CHROMA_SCRUB", "1")
+        .env("LARP_AMBIENT_WHOLE", "1")
+        .env("LARP_ADAPTIVE_MIP_LIMITS", "1")
+        .env("LARP_ALIAS_TILED_KINDS", "1")
+        .env("LARP_MESH_INDEXED", "1")
+        .env("LARP_COMPUTE_CONST_TABLES", "1")
+        .env("LARP_ASYNC_COMPUTE", if a["async_compute"] == true { "1" } else { "0" });
+    if use_meshemu {
+        cmd.env("LARP_MESH_CORNER", "1");
+    }
+    if a["scale"] != "F10" && (a["arc_safe"] == true || legacy_gpu) {
+        // Async compute off alone still creates two direct queues.
+        cmd.env("LARP_ONE_QUEUE", "1");
+    } else if a["scale"] == "F10" && legacy_gpu {
+        cmd.env("LARP_ONE_QUEUE", "1");
+    }
     Ok(())
+}
+
+pub fn configure_prepare(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
+    let a = &plan.0;
+    let use_meshemu = check_mesh_files(&p.vodka_dir, a)?;
+    sync_meshemu_cache(&p.vodka_dir, &p.local_root, &p.game_root, use_meshemu);
+    let legacy_gpu = a["legacy"] == true;
+    apply_shader_env(cmd, p, a, use_meshemu, legacy_gpu)
 }
 
 pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
@@ -847,43 +873,24 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
     sync_meshemu_shadows(&p.vodka_dir, &p.settings_ini, use_meshemu);
     sync_meshemu_cache(&p.vodka_dir, &p.local_root, &p.game_root, use_meshemu);
     let legacy_gpu = a["legacy"] == true;
-    let ambient_live = p.vodka_dir.join("ambient-live.txt");
-    if ambient_live.is_file() {
-        cmd.env("LARP_AMBIENT_LIVE", &ambient_live);
-    }
-    cmd.env("LARP_SHADER_REPLACE", shader_pack(p.vodka_dir.join("shader-replace"), &p.local_root)?)
-        .env("SP_CPU", text(&a["cpu"]))
-        .env("SP_MESH", text(&a["mesh"]))
-        .env("SP_LUID", text(&a["gpu"]["luid"]))
-        .env("SP_TELEMETRY", p.local_root.join("status.json"))
-        // Isolated legacy D3D12 / Wave64 fallback (0 on all modern GPUs).
-        .env("LARP_LEGACY_BARRIERS", if legacy_gpu { "1" } else { "0" })
-        // Universal MeshEmu routing: enable meshemu v1.5.1 ONLY for
-        // non-mesh Wave32 GPUs (Pascal/RDNA1) when d3d12.dll proxy is present;
-        // strictly disable on native mesh GPUs and isolated legacy Wave64 GPUs.
-        .env("LARP_MESHEMU", if use_meshemu { "1" } else { "0" })
+    apply_shader_env(cmd, p, a, use_meshemu, legacy_gpu)?;
+    let drawn_floor_mb = number(&a["preload_drawn_floor_mb"]).max(512);
+    cmd.env("SP_TELEMETRY", p.local_root.join("status.json"))
         // Universal v2.0.0 (PascalVice 0.9.22 + SandyPascal) active runtime flags
         .env("LARP_SWAP_BUFFERS", "3")
         .env("LARP_PRESENT_QUEUE", "1")
         .env("LARP_FG_NO_TEARING", "auto")
         .env("LARP_PIPELINE_WAIT_MS", "8")
+        .env("LARP_PIPELINE_BANNER", "startup")
+        .env("LARP_PRELOAD_DRAWN_FLOOR_MB", drawn_floor_mb.to_string())
         .env("LARP_TEXTURE_AT_CACHE", "1")
-        .env("LARP_ADAPTIVE_MIP_LIMITS", "1")
         .env("LARP_PSO_PREBIND", "1")
-        .env("LARP_AMBIENT_CHROMA_SCRUB", "1")
-        .env("LARP_AMBIENT_WHOLE", "1")
         .env("LARP_RAGE_WORKERS", "auto")
         .env("LARP_STREAM_SPEED_RULE", "soft")
         .env("LARP_SHED_DXIL", "1")
         .env("LARP_DSTORAGE_ZLIB_RECLAIM", "1")
         .env("LARP_DSTORAGE_STORE_ZLIB", "0")
-        .env("LARP_SMOOTH_PRESENTS", "1")
-        .env("LARP_ALIAS_TILED_KINDS", "1")
-        .env("LARP_MESH_INDEXED", "1")
-        .env("LARP_COMPUTE_CONST_TABLES", "1");
-    if use_meshemu {
-        cmd.env("LARP_MESH_CORNER", "1");
-    }
+        .env("LARP_SMOOTH_PRESENTS", "1");
     if a["scale"] == "F10" {
         if legacy_gpu {
             cmd.env("LARP_ONE_QUEUE", "1")

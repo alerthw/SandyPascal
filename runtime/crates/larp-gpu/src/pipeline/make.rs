@@ -325,12 +325,26 @@ pub(crate) fn resample_drawn_preloads() {
     PRELOAD_CHECKS.resample_drawn();
 }
 
+fn drawn_floor_bytes() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("LARP_PRELOAD_DRAWN_FLOOR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb >= 512)
+            .map(|mb| mb.min(8192) << 20)
+            .unwrap_or(PRELOAD_DRAWN_FLOOR_BYTES)
+    })
+}
+
 pub(crate) fn drawn_preload_floor() -> Option<u64> {
-    preload_floor_for(preload_no_depth_mode(), TIER_DRAWN)
+    preload_floor_for(preload_no_depth_mode(), TIER_DRAWN).map(|_| drawn_floor_bytes())
 }
 
 fn preload_allowed_for(tier: u8) -> bool {
-    let Some(floor) = preload_floor_for(preload_no_depth_mode(), tier) else {
+    let Some(floor) = preload_floor_for(preload_no_depth_mode(), tier).map(|f| {
+        if tier == TIER_DRAWN { drawn_floor_bytes() } else { f }
+    }) else {
         return false;
     };
     static CLOCK: OnceLock<Instant> = OnceLock::new();
@@ -2112,10 +2126,10 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
         let _listing = listing;
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names with a blob on
-        // disk are passed over undescribed (`Pending::make`).
-        if !lazy {
-            super::manifest::load();
-        }
+        // disk are passed over undescribed (`Pending::make`). Load the warm
+        // manifest even in lazy mode so previously compiled blobs stay recorded
+        // and skipped across launches.
+        super::manifest::load();
         let predict = (plan.cuts || plan.siblings)
             && prediction_room(avail_memory_headroom(), crate::cardmem::fresh_figures());
         if lazy && !replay_drawn && !predict {
@@ -2393,8 +2407,16 @@ impl CacheCheck {
 
 fn cache_check_panel(s: u64) -> larp_overlay::Notice {
     larp_overlay::Notice::Progress {
-        headline: "Checking the driver's shader cache".into(),
-        detail: Some(format!("{}:{:02}, this can take over a minute", s / 60, s % 60)),
+        headline: larp_overlay::tr(
+            "Checking the driver's shader cache",
+            "Проверка кэша шейдеров драйвера",
+        )
+        .into(),
+        detail: Some(if larp_overlay::is_ru() {
+            format!("{}:{:02}, это может занять больше минуты", s / 60, s % 60)
+        } else {
+            format!("{}:{:02}, this can take over a minute", s / 60, s % 60)
+        }),
         done: None,
         warning: None,
     }
@@ -2689,24 +2711,40 @@ impl ProgressWindow {
         if waiting == 0 {
             self.last = Activity::default();
             if of == 0 || listing {
-                return ProgressText { headline: "Checking the shader cache", detail: None, meter: false };
+                return ProgressText {
+                    headline: larp_overlay::tr("Checking the shader cache", "Проверка кэша шейдеров"),
+                    detail: None,
+                    meter: false,
+                };
             }
-            return ProgressText { headline: "Finishing up", detail: None, meter: true };
+            return ProgressText {
+                headline: larp_overlay::tr("Finishing up", "Завершение"),
+                detail: None,
+                meter: true,
+            };
         }
         let loading = current.loading || self.last.loading;
         let work = current.work.max(self.last.work);
         self.last = current;
         let (headline, detail) = if loading {
             let detail = match work {
-                ProgressWork::Compiling => Some("Compiling missing shaders"),
-                ProgressWork::Building => Some("Preparing shaders"),
+                ProgressWork::Compiling => Some(larp_overlay::tr(
+                    "Compiling missing shaders",
+                    "Компиляция недостающих шейдеров",
+                )),
+                ProgressWork::Building => Some(larp_overlay::tr("Preparing shaders", "Подготовка шейдеров")),
                 _ => None,
             };
-            ("Loading shaders from the cache", detail)
+            (
+                larp_overlay::tr("Loading shaders from the cache", "Загрузка шейдеров из кэша"),
+                detail,
+            )
         } else {
             let headline = match work {
-                ProgressWork::Compiling => "Compiling shaders",
-                ProgressWork::Building | ProgressWork::Preparing | ProgressWork::Unknown => "Preparing shaders",
+                ProgressWork::Compiling => larp_overlay::tr("Compiling shaders", "Компиляция шейдеров"),
+                ProgressWork::Building | ProgressWork::Preparing | ProgressWork::Unknown => {
+                    larp_overlay::tr("Preparing shaders", "Подготовка шейдеров")
+                }
             };
             (headline, None)
         };
@@ -2853,6 +2891,16 @@ fn progress(baseline: ProgressCounts) {
 
 fn progress_panel(text: ProgressText, made: u64, of: u64, pressure: Option<Pressure>) -> larp_overlay::Notice {
     let warning = pressure.map(|Pressure { resource, slots, ceiling, reclaiming }| {
+        if larp_overlay::is_ru() {
+            let resource = match resource {
+                super::MemoryLimit::Commit => "виртуальной памяти",
+                super::MemoryLimit::Ram if reclaiming => {
+                    return format!("Очистка кэша шейдеров, пока {slots} из {ceiling} потоков");
+                }
+                super::MemoryLimit::Ram => "свободной ОЗУ",
+            };
+            return format!("Мало {resource}, {slots} из {ceiling} потоков");
+        }
         let resource = match resource {
             // Trimming file-backed pages cannot return commit.
             super::MemoryLimit::Commit => "virtual memory",
@@ -4523,7 +4571,7 @@ mod tests {
     #[test]
     fn world_wait_is_bounded_and_marks_slow() {
         let p = Arc::new(Pending::new(vec![test_shader("pixel", "0123456789abcdef")], None));
-        assert_eq!(worker_wait_limit(&p, false), Some(Duration::from_secs(4)));
+        assert_eq!(worker_wait_limit(&p, false), Some(Duration::from_millis(DEFAULT_PIPELINE_WAIT_MS)));
         let bound = Duration::from_millis(50);
         let started = Instant::now();
         wait_for_worker(&p, 42, started, Some(bound));
