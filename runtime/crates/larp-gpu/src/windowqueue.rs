@@ -43,10 +43,9 @@ use crate::host::{Host, transition};
 /// The size and format of the swap chain's buffers.
 pub(crate) type Window = ([u32; 2], DXGI_FORMAT);
 
-/// The most pictures. A frame with a generated one has two until its own is
-/// shown (`crate::dlssfg`), and with the card a frame behind two or three
-/// frames wait.
-const MOST: usize = 10;
+/// The most pictures. Up to 4x MVFG needs four pictures per frame (three
+/// generated plus one real) while two to four frames wait in the line.
+const MOST: usize = 20;
 
 /// A picture as the window shows it. It is in the state
 /// `D3D12_RESOURCE_STATE_PRESENT` between the lists that use it, as a

@@ -3,7 +3,7 @@
 use crate::canvas::Canvas;
 use crate::geometry::Point;
 use crate::theme::Rgb;
-use ab_glyph::{Font, FontRef, GlyphId, point};
+use ab_glyph::{Font, FontRef, FontVec, GlyphId, point};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::LazyLock;
@@ -57,10 +57,43 @@ impl Face {
         });
         &FONTS[self as usize]
     }
+
+    /// System Segoe UI fallback for glyphs missing from embedded Archivo (e.g. Cyrillic).
+    fn fallback(self) -> Option<&'static FontVec> {
+        static FALLBACK: LazyLock<[Option<FontVec>; 6]> = LazyLock::new(|| {
+            let load = |names: &[&str]| -> Option<FontVec> {
+                #[cfg(windows)]
+                {
+                    let windir = std::env::var_os("WINDIR")
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+                    let dir = windir.join("Fonts");
+                    for name in names {
+                        if let Ok(bytes) = std::fs::read(dir.join(name))
+                            && let Ok(font) = FontVec::try_from_vec(bytes)
+                        {
+                            return Some(font);
+                        }
+                    }
+                }
+                let _ = names;
+                None
+            };
+            [
+                load(&["segoeui.ttf", "arial.ttf"]),
+                load(&["seguisb.ttf", "segoeuib.ttf", "segoeui.ttf", "arialbd.ttf"]),
+                load(&["segoeuib.ttf", "arialbd.ttf"]),
+                load(&["segoeuib.ttf", "arialbd.ttf"]),
+                load(&["segoeuiz.ttf", "segoeuib.ttf", "arialbi.ttf"]),
+                load(&["segoeuiz.ttf", "segoeuib.ttf", "arialbi.ttf"]),
+            ]
+        });
+        FALLBACK[self as usize].as_ref()
+    }
 }
 
 enum Mark {
-    Glyph(GlyphId),
+    Glyph(GlyphId, bool),
     Arrow { left: bool },
 }
 
@@ -69,9 +102,10 @@ enum Mark {
 #[derive(Clone, Copy)]
 struct Pen {
     font: &'static FontRef<'static>,
+    fallback: Option<&'static FontVec>,
     unit: f32,
     tracking: f32,
-    previous: Option<GlyphId>,
+    previous: Option<(GlyphId, bool)>,
     advance: f32,
 }
 
@@ -79,6 +113,7 @@ impl Pen {
     fn new(style: TextStyle) -> Self {
         Self {
             font: style.face.font(),
+            fallback: style.face.fallback(),
             unit: style.size.max(0.0) / EM,
             tracking: if style.face == Face::ItalicBlack { -0.01 * EM } else { 0.0 },
             previous: None,
@@ -97,16 +132,34 @@ impl Pen {
             self.advance += EM;
             return (Mark::Arrow { left: c == '←' }, x);
         }
-        let mut id = self.font.glyph_id(c);
-        if id.0 == 0 {
-            id = self.font.glyph_id('?');
+        let id = self.font.glyph_id(c);
+        if id.0 != 0 {
+            if let Some((previous, false)) = self.previous.replace((id, false)) {
+                self.advance += self.font.kern_unscaled(previous, id) + self.tracking;
+            }
+            let x = self.width();
+            self.advance += self.font.h_advance_unscaled(id);
+            return (Mark::Glyph(id, false), x);
         }
-        if let Some(previous) = self.previous.replace(id) {
-            self.advance += self.font.kern_unscaled(previous, id) + self.tracking;
+        if let Some(fb) = self.fallback {
+            let fid = fb.glyph_id(c);
+            if fid.0 != 0 {
+                let ratio = EM / fb.units_per_em().unwrap_or(2048.0);
+                if let Some((previous, true)) = self.previous.replace((fid, true)) {
+                    self.advance += fb.kern_unscaled(previous, fid) * ratio + self.tracking;
+                }
+                let x = self.width();
+                self.advance += fb.h_advance_unscaled(fid) * ratio;
+                return (Mark::Glyph(fid, true), x);
+            }
+        }
+        let q = self.font.glyph_id('?');
+        if let Some((previous, false)) = self.previous.replace((q, false)) {
+            self.advance += self.font.kern_unscaled(previous, q) + self.tracking;
         }
         let x = self.width();
-        self.advance += self.font.h_advance_unscaled(id);
-        (Mark::Glyph(id), x)
+        self.advance += self.font.h_advance_unscaled(q);
+        (Mark::Glyph(q, false), x)
     }
 }
 
@@ -187,6 +240,7 @@ pub fn baseline(middle: f32, style: TextStyle) -> f32 {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
     face: Face,
+    fallback: bool,
     size_bits: u32,
     glyph: GlyphId,
     quarter: u8,
@@ -202,11 +256,21 @@ struct Mask {
 
 impl Mask {
     fn rasterize(key: Key) -> Self {
-        let font = key.face.font();
-        // ab_glyph's scale is ascent minus descent, not the em size.
-        let scale = f32::from_bits(key.size_bits) * font.height_unscaled() / EM;
-        let glyph = key.glyph.with_scale_and_position(scale, point(f32::from(key.quarter) * 0.25, 0.0));
-        let Some(outline) = font.outline_glyph(glyph) else {
+        let outline = if key.fallback
+            && let Some(fb) = key.face.fallback()
+        {
+            let upem = fb.units_per_em().unwrap_or(2048.0);
+            let scale = f32::from_bits(key.size_bits) * fb.height_unscaled() / upem;
+            let glyph = key.glyph.with_scale_and_position(scale, point(f32::from(key.quarter) * 0.25, 0.0));
+            fb.outline_glyph(glyph)
+        } else {
+            let font = key.face.font();
+            // ab_glyph's scale is ascent minus descent, not the em size.
+            let scale = f32::from_bits(key.size_bits) * font.height_unscaled() / EM;
+            let glyph = key.glyph.with_scale_and_position(scale, point(f32::from(key.quarter) * 0.25, 0.0));
+            font.outline_glyph(glyph)
+        };
+        let Some(outline) = outline else {
             return Self::default(); // Spaces.
         };
         let bounds = outline.px_bounds();
@@ -300,10 +364,11 @@ pub(crate) fn draw(canvas: &mut Canvas, at: Point, text: &str, style: TextStyle,
             let (mark, offset) = pen.push(c);
             let x = at.x + offset;
             match mark {
-                Mark::Glyph(glyph) => {
+                Mark::Glyph(glyph, fallback) => {
                     let quarters = (x * scale * 4.0).round() as i32;
                     let key = Key {
                         face: style.face,
+                        fallback,
                         size_bits: pixels.to_bits(),
                         glyph,
                         quarter: quarters.rem_euclid(4) as u8,

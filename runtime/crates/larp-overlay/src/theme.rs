@@ -89,6 +89,25 @@ impl Theme {
         }
     }
 
+    /// SandyPascal Studio Sunset — deep twilight indigo with coral-pink sunset accent.
+    pub const SUNSET: Self = Self {
+        bg: Rgb::hex(0x100c20),
+        panel: Rgb::hex(0x161329),
+        surface: Rgb::hex(0x211b38),
+        hover: Rgb::hex(0x2d244b),
+        line: Rgb::hex(0x372d54),
+        line_strong: Rgb::hex(0x5d4c82),
+        fg: Rgb::hex(0xfcfbff),
+        muted: Rgb::hex(0xcbc3da),
+        subtle: Rgb::hex(0x9489ad),
+        accent: Rgb::hex(0xfc5069),
+        on_accent: Rgb::hex(0x140610),
+        ok: Rgb::hex(0x32edbc),
+        warn: Rgb::hex(0xffc995),
+        on_warn: Rgb::hex(0x1a0c04),
+        danger: Rgb::hex(0xff5c6c),
+    };
+
     pub const EMBER: Self = Self {
         bg: Rgb::hex(0x0c0b0a),
         panel: Rgb::hex(0x141210),
@@ -251,16 +270,17 @@ impl Theme {
         danger: Rgb::hex(0xffffff),
     };
 
-    /// The launcher sends `ember;accent=#f97316;...`. A named preset resets
+    /// The launcher sends `sunset;accent=#fc5069;...`. A named preset resets
     /// the palette. Apply overrides before choosing text for the coloured fills.
     pub fn parse(spec: &str) -> Self {
-        let mut theme = Self::EMBER;
+        let mut theme = Self::SUNSET;
         for part in spec.split(';') {
             let (key, value) = part.split_once('=').unwrap_or(("preset", part));
             let value = value.trim();
             let key = key.trim().to_ascii_lowercase();
             if key == "preset" {
                 theme = match value.to_ascii_lowercase().as_str() {
+                    "sunset" | "sandypascal" => Self::SUNSET,
                     "ember" => Self::EMBER,
                     "obsidian" => Self::OBSIDIAN,
                     "paper" => Self::PAPER,
@@ -302,8 +322,8 @@ impl Theme {
 mod tests {
     use super::*;
 
-    const PRESETS: [&str; 9] = [
-        "ember", "obsidian", "paper", "vice", "ocean", "leonida", "zinc", "chalk", "ink",
+    const PRESETS: [&str; 10] = [
+        "sunset", "ember", "obsidian", "paper", "vice", "ocean", "leonida", "zinc", "chalk", "ink",
     ];
 
     #[test]
@@ -380,7 +400,7 @@ mod tests {
 
     #[test]
     fn ignores_unknown_and_malformed_values() {
-        assert_eq!(Theme::parse("unknown"), Theme::EMBER);
+        assert_eq!(Theme::parse("unknown"), Theme::SUNSET);
         let spec = "ink;;junk;fg=#abc;bg=1€23;warn=+00123;foo=#123456;preset=missing;ok=#000000ff";
         assert_eq!(Theme::parse(spec), Theme::INK);
     }

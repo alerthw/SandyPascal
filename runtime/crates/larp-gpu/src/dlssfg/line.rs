@@ -28,7 +28,7 @@ const NOW: Duration = Duration::from_micros(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Which {
-    Generated,
+    Generated(usize),
     Own,
 }
 
@@ -49,9 +49,9 @@ pub(super) enum Next {
 struct Frame<P> {
     of: P,
     made: u64,
-    generates: bool,
+    generates: usize,
     ready: Option<Instant>,
-    generated: Option<Instant>,
+    generated: VecDeque<(usize, Instant)>,
     own: Option<Instant>,
 }
 
@@ -67,11 +67,21 @@ pub(super) struct Line<P> {
     last: Option<Instant>,
     /// No picture before this: one that was shown late keeps its place.
     soonest: Option<Instant>,
+    /// Total pictures (generated + real) in the last frame shown, for `soonest`.
+    last_total: usize,
 }
 
 impl<P> Default for Line<P> {
     fn default() -> Self {
-        Self { frames: VecDeque::new(), arrival: None, done: None, every: None, last: None, soonest: None }
+        Self {
+            frames: VecDeque::new(),
+            arrival: None,
+            done: None,
+            every: None,
+            last: None,
+            soonest: None,
+            last_total: 2,
+        }
     }
 }
 
@@ -88,8 +98,15 @@ impl<P> Line<P> {
     }
 
     /// A frame whose pictures are made once the card has passed `made`.
-    pub(super) fn push(&mut self, of: P, made: u64, generates: bool) {
-        self.frames.push_back(Frame { of, made, generates, ready: None, generated: None, own: None });
+    pub(super) fn push(&mut self, of: P, made: u64, generates: usize) {
+        self.frames.push_back(Frame {
+            of,
+            made,
+            generates,
+            ready: None,
+            generated: VecDeque::new(),
+            own: None,
+        });
     }
 
     /// The card has passed `done`: the frames it made since get their times.
@@ -100,51 +117,67 @@ impl<P> Line<P> {
             if self.frames[i].made > done {
                 break;
             }
-            let (generated, own) = self.times(now);
+            let count = self.frames[i].generates;
+            let (generated, own) = self.times(now, count);
             let frame = &mut self.frames[i];
             frame.ready = Some(now);
-            frame.generated = generated.filter(|_| frame.generates);
+            let dropped = count.saturating_sub(generated.len());
+            frame.generated = generated;
             frame.own = Some(own);
-            left_out += u64::from(frame.generates && frame.generated.is_none());
+            left_out += dropped as u64;
         }
         left_out
     }
 
     /// The times of the pictures of a frame the card is done with now; no
-    /// time for the generated one where there is no room for it.
-    fn times(&mut self, now: Instant) -> (Option<Instant>, Instant) {
+    /// times for generated pictures where there is no room for them.
+    fn times(&mut self, now: Instant, count: usize) -> (VecDeque<(usize, Instant)>, Instant) {
         let step = self.done.replace(now).map(|before| now.saturating_duration_since(before));
         let Some(step) = step.filter(|step| *step <= PAUSE) else {
             self.every = None;
             let own = self.last.map_or(now, |last| now.max(last));
             self.last = Some(own);
-            return (None, own);
+            return (VecDeque::new(), own);
         };
         let step = step.max(SHORTEST);
         let every = self.every.map_or(step, |mean| (mean * 4 + step) / 5);
         self.every = Some(every);
-        let (half, faster, slack) = (every / 2, every * 2 / 5, every / 5);
-        // Half a frame behind the last picture, or sooner where that is late.
+        let total = if count > 0 {
+            let t = count + 1;
+            self.last_total = t;
+            t as u32
+        } else {
+            self.last_total.max(2) as u32
+        };
+        let slot = every / total;
+        let faster = slot * 4 / 5;
+        let slack = every / 5;
+        // One slice behind the last picture, or sooner where that is late.
         let behind = |last: Instant| {
-            let even = last + half;
+            let even = last + slot;
             if even.saturating_duration_since(now) <= slack { even } else { last + faster }
         };
         let at = self.last.map_or(now, |last| now.max(behind(last)));
         let late = at.saturating_duration_since(now);
-        let times = if late > every * 3 / 4 {
-            (None, at)
-        } else {
-            (Some(at), at + if late <= slack { half } else { faster })
-        };
-        self.last = Some(times.1);
-        times
+        if late > every * 3 / 4 {
+            self.last = Some(at);
+            return (VecDeque::new(), at);
+        }
+        let gap = if late <= slack { slot } else { faster };
+        let mut generated = VecDeque::with_capacity(count);
+        for idx in 0..count {
+            generated.push_back((idx, at + gap * idx as u32));
+        }
+        let own = at + gap * (total - 1);
+        self.last = Some(own);
+        (generated, own)
     }
 
     pub(super) fn next(&self, now: Instant) -> Next {
         let Some(first) = self.frames.front() else { return Next::Nothing };
         let card = self.frames.iter().find(|f| f.ready.is_none()).map(|f| f.made);
-        let (which, due) = match (first.generated, first.own) {
-            (Some(due), _) => (Which::Generated, due),
+        let (which, due) = match (first.generated.front().copied(), first.own) {
+            (Some((idx, due)), _) => (Which::Generated(idx), due),
             (None, Some(due)) => (Which::Own, due),
             (None, None) => return Next::Wait { card, until: None },
         };
@@ -160,10 +193,14 @@ impl<P> Line<P> {
     /// The first frame's picture `which` was shown (or could not be) at
     /// `at`; the frame, once that was its last.
     pub(super) fn shown(&mut self, which: Which, at: Instant) -> Option<P> {
-        self.soonest = self.every.map(|every| at + every * 3 / 10);
+        if let Some(front) = self.frames.front() {
+            self.last_total = (front.generates + 1).max(2);
+        }
+        let denom = (5 * self.last_total) as u32;
+        self.soonest = self.every.map(|every| at + every * 3 / denom);
         match which {
-            Which::Generated => {
-                self.frames.front_mut()?.generated = None;
+            Which::Generated(_) => {
+                self.frames.front_mut()?.generated.pop_front();
                 None
             }
             Which::Own => self.frames.pop_front().map(|f| f.of),
@@ -194,6 +231,10 @@ mod tests {
     /// Plays frames the card is done with at these times (in ms) and shows
     /// each picture when it is due: what was shown and when.
     fn play(done: &[f64]) -> Vec<(usize, Which, f64)> {
+        play_each(done, 1)
+    }
+
+    fn play_each(done: &[f64], each: usize) -> Vec<(usize, Which, f64)> {
         let start = Instant::now();
         let at = |t: f64| start + Duration::from_secs_f64(t / 1000.0);
         let mut line = Line::default();
@@ -216,7 +257,7 @@ mod tests {
         };
         for (n, &t) in done.iter().enumerate() {
             show_until(&mut line, Some(at(t)));
-            line.push(n, n as u64 + 1, true);
+            line.push(n, n as u64 + 1, each);
             line.look(at(t), n as u64 + 1);
         }
         show_until(&mut line, None);
@@ -232,11 +273,26 @@ mod tests {
         let done: Vec<f64> = (0..12).map(|n| n as f64 * 50.0).collect();
         let shown = play(&done);
         assert_eq!(shown[0], (0, Which::Own, 0.0));
-        assert_eq!(shown[1].1, Which::Generated);
+        assert_eq!(shown[1].1, Which::Generated(0));
         // Every frame but the first has both its pictures, 25 ms apart.
         assert_eq!(shown.len(), 1 + 2 * 11);
         for step in &steps(&shown)[1..] {
             assert!((step - 25.0).abs() < 0.01, "{step}");
+        }
+    }
+
+    #[test]
+    fn mvfg_3x_and_4x_are_shown_at_even_thirds_and_quarters() {
+        let done: Vec<f64> = (0..10).map(|n| n as f64 * 60.0).collect();
+        let shown3 = play_each(&done, 2);
+        assert_eq!(shown3.len(), 1 + 3 * 9);
+        for step in &steps(&shown3)[1..] {
+            assert!((step - 20.0).abs() < 0.05, "3x step {step}");
+        }
+        let shown4 = play_each(&done, 3);
+        assert_eq!(shown4.len(), 1 + 4 * 9);
+        for step in &steps(&shown4)[1..] {
+            assert!((step - 15.0).abs() < 0.05, "4x step {step}");
         }
     }
 
@@ -266,7 +322,7 @@ mod tests {
         let of = |n| shown.iter().filter(|s| s.0 == n).map(|s| (s.1, s.2.round() as i64)).collect::<Vec<_>>();
         // At once, with nothing generated across the stop.
         assert_eq!(of(3), [(Which::Own, 700)]);
-        assert_eq!(of(4), [(Which::Generated, 750), (Which::Own, 775)]);
+        assert_eq!(of(4), [(Which::Generated(0), 750), (Which::Own, 775)]);
     }
 
     #[test]
@@ -287,7 +343,7 @@ mod tests {
             })
             .collect();
         let shown = play(&done);
-        let generated = shown.iter().filter(|s| s.1 == Which::Generated).count();
+        let generated = shown.iter().filter(|s| matches!(s.1, Which::Generated(_))).count();
         assert!(generated > 1960, "{generated} of 1999");
         assert_eq!(shown.len() - generated, 2000, "every frame's own picture is shown");
         let mut steps = steps(&shown);
@@ -307,8 +363,8 @@ mod tests {
         let start = Instant::now();
         let mut line = Line::default();
         assert_eq!(line.next(start), Next::Nothing);
-        line.push("a", 4, true);
-        line.push("b", 6, true);
+        line.push("a", 4, 1);
+        line.push("b", 6, 1);
         assert_eq!(line.look(start, 3), 0);
         assert_eq!(line.next(start), Next::Wait { card: Some(4), until: None });
         // (The first of a line has nothing before it to be generated from.)
@@ -317,11 +373,11 @@ mod tests {
         assert_eq!(line.shown(Which::Own, start), Some("a"));
         assert_eq!(line.next(start), Next::Wait { card: Some(6), until: None });
         assert_eq!(line.look(start + ms(40), 9), 0);
-        assert_eq!(line.next(start + ms(40)), Next::Show(Which::Generated, start + ms(40)));
-        assert_eq!(line.shown(Which::Generated, start + ms(40)), None);
+        assert_eq!(line.next(start + ms(40)), Next::Show(Which::Generated(0), start + ms(40)));
+        assert_eq!(line.shown(Which::Generated(0), start + ms(40)), None);
         assert_eq!(line.next(start + ms(41)), Next::Wait { card: None, until: Some(start + ms(60)) });
         // A picture shown late does not have the next at its heels.
-        line.push("c", 7, true);
+        line.push("c", 7, 1);
         line.look(start + ms(80), 9);
         assert_eq!(line.shown(Which::Own, start + ms(79)), Some("b"));
         assert_eq!(line.next(start + ms(80)), Next::Wait { card: None, until: Some(start + ms(91)) });
@@ -334,7 +390,7 @@ mod tests {
         let mut shown = Vec::new();
         for n in 0..4 {
             let now = start + ms(50) * n;
-            line.push(n, u64::from(n), n != 2);
+            line.push(n, u64::from(n), usize::from(n != 2));
             line.look(now, u64::from(n));
             for _ in 0..2 {
                 let (Next::Show(_, due) | Next::Wait { until: Some(due), .. }) = line.next(now) else { break };
@@ -344,7 +400,7 @@ mod tests {
             }
         }
         use Which::*;
-        assert_eq!(shown, [(0, Own, 0), (1, Generated, 50), (1, Own, 75), (2, Own, 125), (3, Generated, 150), (3, Own, 175)]);
+        assert_eq!(shown, [(0, Own, 0), (1, Generated(0), 50), (1, Own, 75), (2, Own, 125), (3, Generated(0), 150), (3, Own, 175)]);
     }
 
     #[test]
@@ -352,8 +408,8 @@ mod tests {
         let start = Instant::now();
         let mut line = Line::default();
         assert_eq!(line.arrived(start, true), None);
-        line.push(1, 1, true);
-        line.push(2, 2, true);
+        line.push(1, 1, 1);
+        line.push(2, 2, 1);
         line.look(start, 1);
         assert_eq!(line.clear(), [1, 2]);
         assert!(line.is_empty());

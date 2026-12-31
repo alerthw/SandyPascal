@@ -317,9 +317,14 @@ fn main() -> Result<()> {
     agility::choose();
     #[cfg(windows)]
     tune_allocator();
-    larp_gpu::overlay::set_version(
-        env!("VODKA_BUILD_ID").strip_prefix("pascalvodka-").unwrap_or(env!("CARGO_PKG_VERSION")),
-    );
+    larp_gpu::overlay::set_version({
+        let raw = env!("VODKA_BUILD_ID");
+        let stripped = raw
+            .strip_prefix("SandyPascal-")
+            .or_else(|| raw.strip_prefix("pascalvodka-"))
+            .unwrap_or(env!("CARGO_PKG_VERSION"));
+        stripped.split('-').next().unwrap_or(stripped)
+    });
     larp_core::logging::init();
     struct LogFlushGuard;
     impl Drop for LogFlushGuard {

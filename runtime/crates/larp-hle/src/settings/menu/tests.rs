@@ -400,8 +400,7 @@ fn waits_for_restart(key: &str, at: usize) {
         assert_eq!(s.opts[i].queued, Some(Some(1)));
         assert!(QUEUED.swap(false, Ordering::AcqRel));
     }
-    std::fs::remove_file(path).unwrap();
-    std::fs::remove_dir(root).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -513,7 +512,7 @@ fn a_frame_pacing_variable_wins_over_the_file_and_locks_the_row() {
     let v = s.menu.shown.as_ref().unwrap();
     let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
     assert_eq!(row.control, Control::Fixed("Off".into()));
-    assert_eq!(row.tag.as_ref().unwrap().text, "vice.exe");
+    assert_eq!(row.tag.as_ref().unwrap().text, "SandyPascal");
     std::fs::remove_file(path).unwrap();
 }
 
@@ -657,7 +656,7 @@ fn pad_settings_and_f7_still_work_without_mouse_and_keyboard() {
     let v = s.menu.shown.as_ref().unwrap();
     let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
     assert_eq!(row.control, Control::Fixed("PlayStation".into()));
-    assert_eq!(row.tag, Some("vice.exe".into()));
+    assert_eq!(row.tag, Some("SandyPascal".into()));
     assert!(!v.info.reset && v.info.about.contains("LARP_PROMPTS"));
     for action in [Action::Step(-1), Action::Reset] {
         assert!(!act(&mut s, action, Instant::now()));
@@ -712,7 +711,7 @@ fn dependent_rows_follow_the_preview_and_environment_pins_block_edits() {
     s.opts.iter_mut().find(|o| o.def.key == "hdr").unwrap().env = Some(("on".into(), 1.0));
     let v = view::build(&mut s);
     let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
-    assert_eq!(row.tag, Some("vice.exe".into()));
+    assert_eq!(row.tag, Some("SandyPascal".into()));
     assert_eq!(row.control, Control::Fixed("On".into()));
     assert!(!v.info.reset && v.info.about.contains("LARP_HDR"));
     for key in [CONFIRM, LEFT, RESET] {

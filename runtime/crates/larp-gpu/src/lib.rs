@@ -262,6 +262,8 @@ pub use watch::{
 
 /// Loads the mesh shader proxy (`d3d12.dll` beside the exe) before mods or
 /// the title start (#76). See `meshemu::preload`.
+pub use draw::{set_live_shadow_rendering, shadow_rendering_status};
+
 pub fn preload_mesh_proxy() {
     meshemu::preload();
 }

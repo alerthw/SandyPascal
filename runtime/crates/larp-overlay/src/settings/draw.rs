@@ -16,6 +16,7 @@ pub(super) fn panel(view: &SettingsView, theme: &Theme, scale: f32, opacity: u32
         info(&mut canvas, theme, view);
     }
     footer(&mut canvas, theme, view);
+    canvas.fill(Rect::new(10.0, 0.0, (SIZE.width - 20.0).max(0.0), 2.0), theme.accent);
     canvas.outline(PANEL, 10.0, 1.0, theme.line);
     canvas.finish(10.0)
 }
@@ -49,7 +50,7 @@ fn header(c: &mut Canvas, t: &Theme, view: &SettingsView) {
     let style = TextStyle::new(Face::SemiBold, 15.0);
     let y = CLOSE.center().y;
     let x = CLOSE.x + 10.0;
-    let width = text(c, x, y, "Close", style, if hover { t.fg } else { t.muted });
+    let width = text(c, x, y, crate::tr("Close", "Закрыть"), style, if hover { t.fg } else { t.muted });
     widgets::key_cap(c, t, Point::new(x + width + 8.0, y), "Esc");
 }
 
@@ -185,8 +186,8 @@ fn card(c: &mut Canvas, t: &Theme, rect: Rect) {
 
 fn vram_suffix(target: Option<u64>, budget: u64) -> String {
     let (limit, label) = match target {
-        Some(n) if n > 0 => (n, "target"),
-        _ if budget > 0 => (budget, "budget"),
+        Some(n) if n > 0 => (n, crate::tr("target", "цель")),
+        _ if budget > 0 => (budget, crate::tr("budget", "лимит")),
         _ => return " GiB".into(),
     };
     format!(" / {:.1} GiB {label}", limit as f64 / 1_073_741_824.0)
@@ -211,7 +212,7 @@ fn vram(c: &mut Canvas, t: &Theme, memory: &Vram) {
     card(c, t, VRAM);
     let y = VRAM.y + 24.0;
     let bold = TextStyle::new(Face::Bold, BODY.size);
-    text(c, BAR.x, y, "VRAM used", bold, t.fg);
+    text(c, BAR.x, y, crate::tr("VRAM used", "Видеопамять"), bold, t.fg);
     let gb = |bytes: u64| bytes as f64 / 1_073_741_824.0;
     let suffix = vram_suffix(memory.target, memory.budget);
     let x = BAR.right() - measure(&suffix, BODY);
@@ -250,7 +251,15 @@ fn info(c: &mut Canvas, t: &Theme, view: &SettingsView) {
         y += FACT_HEIGHT;
     }
     if let Some(rect) = layout.reset {
-        widgets::button(c, t, rect, RESET, ButtonLook::Plain, view.hover == Some(Target::Reset), false);
+        widgets::button(
+            c,
+            t,
+            rect,
+            crate::tr(RESET, "Сбросить по умолчанию"),
+            ButtonLook::Plain,
+            view.hover == Some(Target::Reset),
+            false,
+        );
     }
 }
 
@@ -259,7 +268,7 @@ fn footer(c: &mut Canvas, t: &Theme, view: &SettingsView) {
     c.fill(rule(FOOT.x, FOOT.y, FOOT.right()), t.line);
     let style = TextStyle::new(Face::SemiBold, 14.0);
     let y = FOOT.center().y;
-    let version = fit(&format!("PascalVODKA {}", view.version), style, 240.0);
+    let version = fit(&format!("SandyPascal Studio {}", view.version), style, 240.0);
     let left = EDGE + text(c, EDGE, y, &version, style, t.muted) + 22.0;
     let mut x = FOOT.right() - EDGE;
     for hint in view.hints.iter().rev() {

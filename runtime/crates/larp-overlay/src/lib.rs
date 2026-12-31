@@ -26,6 +26,21 @@ pub use perf::PerfView;
 pub use settings::SettingsView;
 pub use theme::{Rgb, Theme};
 
+/// Whether Russian localization is active (`LARP_LANG=ru`).
+pub fn is_ru() -> bool {
+    static RU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RU.get_or_init(|| {
+        std::env::var("LARP_LANG").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "ru" | "ru-ru" | "ru_ru" | "russian")
+        })
+    })
+}
+
+/// Returns `ru` when `LARP_LANG=ru`, otherwise `en`.
+pub fn tr(en: &'static str, ru: &'static str) -> &'static str {
+    if is_ru() { ru } else { en }
+}
+
 /// A number with its thousands separated: "3,798".
 pub fn count(value: u64) -> String {
     let mut digits = value.to_string();

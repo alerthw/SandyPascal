@@ -680,6 +680,8 @@ fn create_junction(link: &Path, target: &Path) -> bool {
 }
 /// Preserves converted `meshemu` shader caches across updates and fresh-folder
 /// extractions without requiring admin rights or copying 80k+ files.
+/// Always prefers `AppData\Local` (typically the OS NVMe SSD) over legacy
+/// sibling folders beside the game (which may sit on a mechanical HDD).
 fn sync_meshemu_cache(vodka_dir: &Path, local_root: &Path, game_root: &Path, use_meshemu: bool) {
     let me = vodka_dir.join("meshemu");
     if !use_meshemu || !me.is_dir() {
@@ -692,36 +694,65 @@ fn sync_meshemu_cache(vodka_dir: &Path, local_root: &Path, game_root: &Path, use
         .join("dist")
         .join("v0.5.5-sandypascal")
         .join("meshemu");
+    let same_drive = |p: &Path| -> bool {
+        let a = p.components().next();
+        let b = local_root.components().next();
+        a.is_some() && a == b
+    };
     for name in ["cache", "dump"] {
         let dst = me.join(name);
         let hint_file = local_root.join(format!("meshemu-{name}.path"));
-        let dst_count = dir_entry_sample(&dst, 256);
         let persistent = persistent_root.join(format!("meshemu-{name}"));
-        let mut candidates: Vec<PathBuf> = Vec::new();
+        let legacy_ssd = legacy_root.join(format!("meshemu-{name}"));
+        // Priority order: AppData\Local\Vodka-SandyPascal\cache (NVMe SSD),
+        // AppData\Local\SandyPascalEdition\cache (NVMe SSD), saved hint,
+        // and only as a last resort the old v0.5.5 sibling folder.
+        let mut candidates: Vec<(u8, PathBuf)> = Vec::new();
+        candidates.push((3, legacy_ssd.clone()));
+        candidates.push((2, persistent.clone()));
         if let Ok(saved) = fs::read_to_string(&hint_file) {
             let p = PathBuf::from(saved.trim());
             if p.is_dir() && p != dst {
-                candidates.push(p);
+                let prio = if same_drive(&p) { 2 } else { 0 };
+                candidates.push((prio, p));
             }
         }
-        candidates.push(persistent.clone());
-        candidates.push(legacy_root.join(format!("meshemu-{name}")));
-        candidates.push(sibling_me.join(name));
+        candidates.push((0, sibling_me.join(name)));
 
         let best = candidates
             .into_iter()
-            .filter(|p| p != &dst && p.is_dir())
-            .map(|p| (dir_entry_sample(&p, 256), p))
-            .max_by_key(|(c, _)| *c);
+            .filter_map(|(prio, p)| {
+                if p == dst || !p.is_dir() {
+                    return None;
+                }
+                let canon = strip_verbatim(&fs::canonicalize(&p).unwrap_or(p));
+                let eff_prio = if same_drive(&canon) { prio.max(2) } else { prio };
+                let count = dir_entry_sample(&canon, 256);
+                Some((count > 0, eff_prio, count, canon))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
 
-        if dst_count >= 256 {
-            let save_target = strip_verbatim(&fs::canonicalize(&dst).unwrap_or(dst));
+        let dst_count = dir_entry_sample(&dst, 256);
+        let dst_canon = strip_verbatim(&fs::canonicalize(&dst).unwrap_or_else(|_| dst.clone()));
+        let dst_on_ssd = same_drive(&dst_canon);
+        let dst_has_double_hop = is_reparse_point(&dst)
+            && fs::read_link(&dst)
+                .ok()
+                .is_some_and(|hop| strip_verbatim(&hop) != dst_canon);
+
+        // If dst already has >=256 entries on the SSD drive without a double-hop
+        // junction through another drive, keep it and record its direct target.
+        if dst_count >= 256 && dst_on_ssd && !dst_has_double_hop {
             let _ = fs::create_dir_all(local_root);
-            let _ = fs::write(&hint_file, save_target.to_string_lossy().as_bytes());
+            let _ = fs::write(&hint_file, dst_canon.to_string_lossy().as_bytes());
             continue;
         }
-        if let Some((best_count, best_dir)) = best {
-            if best_count > dst_count && (dst_count == 0 || (!is_reparse_point(&dst) && best_count >= 256)) {
+        if let Some((has_files, best_prio, best_count, best_dir)) = best {
+            let upgrades_to_ssd = best_prio >= 2 && (!dst_on_ssd || dst_has_double_hop);
+            if has_files
+                && (upgrades_to_ssd
+                    || (best_count > dst_count && (dst_count == 0 || (!is_reparse_point(&dst) && best_count >= 256))))
+            {
                 if create_junction(&dst, &best_dir) {
                     let _ = fs::create_dir_all(local_root);
                     let _ = fs::write(&hint_file, best_dir.to_string_lossy().as_bytes());
@@ -729,14 +760,39 @@ fn sync_meshemu_cache(vodka_dir: &Path, local_root: &Path, game_root: &Path, use
                 }
             }
         }
-        if dst_count == 0 && fs::create_dir_all(&persistent).is_ok() {
-            if create_junction(&dst, &persistent) {
+        if dst_count >= 256 {
+            let _ = fs::create_dir_all(local_root);
+            let _ = fs::write(&hint_file, dst_canon.to_string_lossy().as_bytes());
+            continue;
+        }
+        let target_ssd = if legacy_root.is_dir() { &legacy_ssd } else { &persistent };
+        if dst_count == 0 && fs::create_dir_all(target_ssd).is_ok() {
+            if create_junction(&dst, target_ssd) {
                 let _ = fs::create_dir_all(local_root);
-                let _ = fs::write(&hint_file, persistent.to_string_lossy().as_bytes());
+                let _ = fs::write(&hint_file, target_ssd.to_string_lossy().as_bytes());
             } else {
                 let _ = fs::create_dir_all(&dst);
             }
         }
+    }
+}
+
+/// Returns `(meshemu-conv.exe, dump_dir, cache_dir)` when `meshemu` is active
+/// and `dump_dir` contains `.dxil` mesh shaders ready for offline conversion.
+pub fn meshemu_conv_paths(p: &Paths, plan: &Plan) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let a = &plan.0;
+    if text(&a["mesh"]) != "emulated" {
+        return None;
+    }
+    sync_meshemu_cache(&p.vodka_dir, &p.local_root, &p.game_root, true);
+    let conv = p.vodka_dir.join("meshemu").join("tools").join("meshemu-conv.exe");
+    let dump = p.vodka_dir.join("meshemu").join("dump");
+    let cache = p.vodka_dir.join("meshemu").join("cache");
+    if conv.is_file() && dump.is_dir() && dir_entry_sample(&dump, 1) > 0 {
+        let _ = fs::create_dir_all(&cache);
+        Some((conv, dump, cache))
+    } else {
+        None
     }
 }
 fn sync_meshemu_shadows(vodka_dir: &Path, _settings_ini: &Path, _use_meshemu: bool) {
@@ -806,54 +862,34 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
         // non-mesh Wave32 GPUs (Pascal/RDNA1) when d3d12.dll proxy is present;
         // strictly disable on native mesh GPUs and isolated legacy Wave64 GPUs.
         .env("LARP_MESHEMU", if use_meshemu { "1" } else { "0" })
-        // Always keep RT skip guards off so unbuilt-RT passes never blank the 3D scene
-        .env("LARP_SKIP_UNBUILT_RT", "0")
-        .env("LARP_SKIP_RT_SHADOW_PREP", "0")
-        .env("LARP_SKIP_DEAD_RT", "0")
-        // Keep upstream frame-path patches opt-in (`0` by default) to prevent model flickering
-        .env("LARP_RECOMP_TUPDATE_OPT", "0")
-        .env("LARP_ANIM_LPT_PRIO", "0")
-        // Universal v2.0.0 (PascalVice 0.9.22 + SandyPascal) stability & pacing defaults
+        // Universal v2.0.0 (PascalVice 0.9.22 + SandyPascal) active runtime flags
         .env("LARP_SWAP_BUFFERS", "3")
+        .env("LARP_PRESENT_QUEUE", "1")
         .env("LARP_FG_NO_TEARING", "auto")
+        .env("LARP_PIPELINE_WAIT_MS", "8")
         .env("LARP_TEXTURE_AT_CACHE", "1")
         .env("LARP_ADAPTIVE_MIP_LIMITS", "1")
         .env("LARP_PSO_PREBIND", "1")
-        .env("LARP_ASYNC_SHADOW_PSO", "0")
         .env("LARP_AMBIENT_CHROMA_SCRUB", "1")
         .env("LARP_AMBIENT_WHOLE", "1")
-        .env("LARP_USER_EVENT", "1")
-        .env("LARP_USER_SEMAPHORE", "1")
         .env("LARP_RAGE_WORKERS", "auto")
-        .env("LARP_LOCK_SHARD", "1")
         .env("LARP_STREAM_SPEED_RULE", "soft")
-        .env("LARP_D16_BIAS", "1")
         .env("LARP_SHED_DXIL", "1")
         .env("LARP_DSTORAGE_ZLIB_RECLAIM", "1")
         .env("LARP_DSTORAGE_STORE_ZLIB", "0")
-        .env("LARP_MVFG_PACER_SMOOTH", "1")
         .env("LARP_SMOOTH_PRESENTS", "1")
-        .env("LARP_SMOOTH_COPY", "1")
-        .env("LARP_SMOOTH_SYNC", "1")
         .env("LARP_ALIAS_TILED_KINDS", "1")
         .env("LARP_MESH_INDEXED", "1")
-        .env("LARP_COMPUTE_CONST_TABLES", "1")
-        .env("LARP_GPU_FRAME_MS", "1");
+        .env("LARP_COMPUTE_CONST_TABLES", "1");
     if use_meshemu {
-        cmd.env("LARP_MESH_CORNER", "1")
-            .env("LARP_MESH_STAGE_MASK", "1")
-            .env("LARP_MESH_COMPACT_ZERO", "1")
-            .env("LARP_MESH_ARENAS", "2")
-            .env("LARP_MESH_UNIFIED_BATCH", "1")
-            .env("LARP_MESH_TRIVIAL_FAST", "1");
+        cmd.env("LARP_MESH_CORNER", "1");
     }
     if a["scale"] == "F10" {
         if legacy_gpu {
             cmd.env("LARP_ONE_QUEUE", "1")
                 .env("LARP_LAZY_PIPELINES", "1")
                 .env("LARP_PRELOAD_NO_DEPTH", "drawn")
-                .env("LARP_KEPT_MIPS_MB", "64")
-                .env("LARP_SPARSE_NO_HAZARD", "0");
+                .env("LARP_KEPT_MIPS_MB", "64");
         }
         if let Some(r) = ini::parse_settings_ini(&p.settings_ini)
             .into_iter()
@@ -871,59 +907,27 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             cmd.env("LARP_LAZY_PIPELINES", "1");
         }
         cmd.env("LARP_PRELOAD_NO_DEPTH", text(&a["preload_no_depth"]));
-        if a["pascal"] == true {
-            cmd.env("LARP_MESH_SEGMENTS", "2")
-                .env("LARP_MESH_EXPANSION_MB", a["mesh_scratch_mb"].to_string())
-                .env("LARP_MESH_EST_GROUPS", "12")
-                .env("LARP_ELIDE_READ_ONLY_CS", "1")
-                .env("LARP_SKIP_SHADOW_MESH", "pascal");
-        } else {
-            cmd.env("LARP_SKIP_SHADOW_MESH", "0");
-        }
+        cmd.env("LARP_SKIP_SHADOW_MESH", "off");
         cmd.env("LARP_PIPELINE_WORKERS", a["workers"].to_string())
             .env("LARP_IN_WORLD_PIPELINE_WORKERS", a["world"].to_string())
             .env("LARP_SUBRENDER_WORKERS", a["subrender"].to_string())
             .env("LARP_SUBRENDER_BOOST_PRIORITY", "normal")
             .env("LARP_THIN_THREADS", a["thin"].to_string())
-            .env("LARP_THIN_CHUNK", "2048")
             .env("LARP_THIN_PRIORITY", "normal")
-            .env("LARP_THIN_URGENT_LPT", "1")
-            .env("SP_H19", if a["audio_dedicated_core"] == true { "audio" } else { "adaptive" })
             .env("LARP_SUBMIT_AHEAD", "1")
-            .env("LARP_ASYNC_PRESENT", "1")
-            .env("LARP_DEDICATED_PRESENT", "1")
-            .env("LARP_SUBMIT_COALESCE_SIGNALS", "1")
             .env("LARP_DEFER_LISTS", "1")
-            .env("LARP_THIN_SUBMIT_AHEAD", "1")
-            .env("LARP_THIN_AHEAD_VALUE_ORDER", "1")
-            .env("LARP_THIN_TABLE_MASK", "1")
             .env("LARP_QUEUE_COALESCE", "1")
-            .env("LARP_UNIFIED_PRELUDE", "1")
             .env("LARP_PRELUDE_UPLOADS", "small")
-            .env("LARP_COALESCE_COPYBACK", "0")
             .env("LARP_TRANSIENT_TABLE_CACHE", "1")
-            .env("LARP_TRANSIENT_ADAPTIVE", "1")
             .env("LARP_STAND_PREFETCH", "1")
             .env("LARP_DESCRIPTOR_COARSE_STRIPES", "1")
-            .env("LARP_FSR_HUDLESS", "1")
-            .env("LARP_FSR_PACER_TIMER", "1")
             .env("LARP_SEND_AS_PREPARED", "0")
-            .env("LARP_SPARSE_DEFER_UNMAP", "1")
-            .env("LARP_SPARSE_NO_HAZARD", if a["arc_safe"] == true || legacy_gpu { "0" } else { "1" })
-            .env("LARP_SPARSE_UNMAP_BUDGET", "16")
             .env("LARP_OPT_RELEASE_HELD", "1")
-            .env("LARP_SUBMIT_AHEAD_COALESCE_RELEASE", "1")
-            .env("LARP_SMART_BARRIERS", "1")
-            .env("LARP_PINGPONG_SCRATCH", "1")
             .env("LARP_ASYNC_COMPUTE", if a["async_compute"] == true { "1" } else { "0" })
             .env("LARP_TITLE_PRIORITY_MAX", a["title_priority_max"].to_string())
             .env("LARP_AUDIO_PRIORITY", "1")
             .env("LARP_AUDIO_BUFFER_MS", "150")
             .env("LARP_PC_AUDIO_OPT", "1")
-            .env("LARP_USEM_SPIN", "128")
-            .env("LARP_TC_SPIN_US", "35")
-            .env("LARP_TC_TARGET_SPIN_US", "25")
-            .env("LARP_HOT_EVT_SPIN_US", "0")
             .env("LARP_TRANSIENT_KEEP_ON_STREAM", "1")
             .env("LARP_DRIVER_CACHE_TRIM", if a["driver_cache_trim"] == true { "1" } else { "0" })
             .env("LARP_DISABLE_ECOQOS", "1")
@@ -933,9 +937,6 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
         if a["driver_cache_trim"] == true {
             cmd.env("LARP_INFLATE_CACHE_MB", "96")
                 .env("LARP_PIPELINE_BLOBS_MEMORY_MB", "128");
-        }
-        if a["pascal"] == true {
-            cmd.env("LARP_SLAB_1070", "1");
         }
         let cache_gb = a["disk"].as_u64().unwrap_or(16).max(24);
         cmd.env("LARP_DSTORAGE_CACHE_GB", cache_gb.to_string());

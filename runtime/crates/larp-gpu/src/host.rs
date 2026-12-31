@@ -4102,8 +4102,8 @@ impl DeviceFailure {
         match self.error.code().0 as u32 {
             0x887e_0003 => "The D3D12 SDK version configuration of the host exe is invalid. (0x887E0003)".into(),
             0x887a_0004 if self.missing_barriers =>
-                "PascalVODKA requires Direct3D 12 enhanced barriers (0x887A0004).".into(),
-            code => format!("PascalVODKA could not initialize Direct3D 12 (0x{code:08X})."),
+                "SandyPascal Studio requires Direct3D 12 enhanced barriers (0x887A0004).".into(),
+            code => format!("SandyPascal Studio could not initialize Direct3D 12 (0x{code:08X})."),
         }
     }
 }
@@ -4731,6 +4731,14 @@ fn create(
 /// made in the layout the title names, which `ID3D12Device10` takes. The
 /// error names the missing one; a device without it is no host device.
 fn enhanced_barriers(device: &ID3D12Device) -> Result<(), DeviceFailure> {
+    if std::env::var("LARP_LEGACY_BARRIERS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    {
+        crate::barriers::enable_legacy_barriers();
+        tracing::warn!("host device: isolated legacy D3D12 ResourceBarrier fallback enabled (LARP_LEGACY_BARRIERS=1)");
+        return Ok(());
+    }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
     // SAFETY: writes `options` of the given size.
     let query = unsafe {

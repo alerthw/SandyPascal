@@ -196,6 +196,8 @@ impl Settings {
                     | Target::PerfOverlay
                     | Target::PerfAlerts
                     | Target::RainFix
+                    | Target::GraphicsPreset
+                    | Target::ShadowRendering
             ) {
                 continue;
             }

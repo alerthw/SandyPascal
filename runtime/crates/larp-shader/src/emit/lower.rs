@@ -4134,6 +4134,11 @@ impl<'a> Lower<'a> {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
+            // AMD RDNA1/2 (GitHub Issue #19): explicitly pin Wave32 on emulated/Wave32
+            // console mesh shaders so amdxc64 never compiles them as Wave64 (DEVICE_HUNG).
+            if super::host_is_amd() && !p.wave64 {
+                s.wave_size = Some(32);
+            }
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,

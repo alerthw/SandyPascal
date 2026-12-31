@@ -115,35 +115,50 @@ impl<'a> Layout<'a> {
 
     fn resources(&mut self, full: &'a Full) {
         if let Some(gpu) = full.gpu_percent {
-            self.meter("GPU", percent(gpu), Some(gpu / 100.0), false);
+            self.meter(crate::tr("GPU", "Видеокарта"), percent(gpu), Some(gpu / 100.0), false);
         }
         if let Some(Cpu { own, pc, busiest_thread }) = full.cpu {
-            self.meter("CPU", percent(own), Some(own / 100.0), own >= 90.0);
-            self.meter("Whole PC", percent(pc), Some(pc / 100.0), pc >= 90.0);
+            self.meter(crate::tr("CPU", "Процессор"), percent(own), Some(own / 100.0), own >= 90.0);
+            self.meter(crate::tr("Whole PC", "Весь ПК"), percent(pc), Some(pc / 100.0), pc >= 90.0);
             if let Some(thread) = busiest_thread {
-                self.meter("Busiest thread", percent(thread), Some(thread / 100.0), thread >= 90.0);
+                self.meter(crate::tr("Busiest thread", "Макс. поток"), percent(thread), Some(thread / 100.0), thread >= 90.0);
             }
         }
         let ram = (full.ram_total > 0).then(|| full.ram as f32 / full.ram_total as f32);
-        self.meter("RAM", format!("{:.1} GB", gb(full.ram)), ram, ram.is_some_and(|f| f >= 1.0));
+        self.meter(
+            crate::tr("RAM", "ОЗУ"),
+            format!("{:.1} {}", gb(full.ram), crate::tr("GB", "ГБ")),
+            ram,
+            ram.is_some_and(|f| f >= 1.0),
+        );
         if let Some(mb) = full.copied_mb {
-            self.line(3.0, "Copied per frame", format!("{mb:.1} MB"), false);
+            self.line(
+                3.0,
+                crate::tr("Copied per frame", "Копий / кадр"),
+                format!("{mb:.1} {}", crate::tr("MB", "МБ")),
+                false,
+            );
         }
         if let Some(vram) = &full.vram {
             let rows = pool_rows(&vram.pools, self.size.width - 2.0 * PAD).count() as f32;
             let legend = if rows > 0.0 { 8.0 + rows * (ROW + 1.0) - 1.0 } else { 0.0 };
             self.push(12.0, ROW + 6.0 + 8.0 + legend, Block::Memory(vram));
             if vram.budget > 0 && vram.target.is_some_and(|target| target > 0 && target != vram.budget) {
-                self.line(4.0, "Windows budget", format!("{:.1} GB", gb(vram.budget)), vram.used > vram.budget);
+                self.line(
+                    4.0,
+                    crate::tr("Windows budget", "Лимит Windows"),
+                    format!("{:.1} {}", gb(vram.budget), crate::tr("GB", "ГБ")),
+                    vram.used > vram.budget,
+                );
             }
         }
         if let Some((used, budget)) = full.shared.filter(|&(used, _)| used > 0) {
             let value = if budget > 0 {
-                format!("{:.1} of {:.1} GB", gb(used), gb(budget))
+                format!("{:.1} {} {:.1} {}", gb(used), crate::tr("of", "из"), gb(budget), crate::tr("GB", "ГБ"))
             } else {
-                format!("{:.1} GB", gb(used))
+                format!("{:.1} {}", gb(used), crate::tr("GB", "ГБ"))
             };
-            self.line(4.0, "Shared memory", value, budget > 0 && used >= budget);
+            self.line(4.0, crate::tr("Shared memory", "Общая память"), value, budget > 0 && used >= budget);
         }
     }
 
@@ -170,9 +185,25 @@ impl<'a> Layout<'a> {
 
     fn pipelines(&mut self, p: Pipelines) {
         self.push(9.0, 1.0, Block::Divider);
-        self.line(9.0, "Pipelines", format!("{} ready", count(p.ready)), false);
+        self.line(
+            9.0,
+            crate::tr("Pipelines", "Пайплайны"),
+            format!("{} {}", count(p.ready), crate::tr("ready", "готово")),
+            false,
+        );
         if p.making > 0 || p.queued > 0 {
-            self.line(1.0, "In progress", format!("{} building, {} queued", count(p.making), count(p.queued)), false);
+            self.line(
+                1.0,
+                crate::tr("In progress", "Сборка"),
+                format!(
+                    "{} {}, {} {}",
+                    count(p.making),
+                    crate::tr("building", "в работе"),
+                    count(p.queued),
+                    crate::tr("queued", "в очереди"),
+                ),
+                false,
+            );
         }
     }
 }

@@ -22,11 +22,11 @@ impl Tab {
 
     pub(super) fn name(self) -> &'static str {
         match self {
-            Self::Graphics => "Graphics",
-            Self::Display => "Display",
-            Self::Controls => "Controls",
-            Self::KeyBindings => "Key bindings",
-            Self::Advanced => "Advanced",
+            Self::Graphics => larp_overlay::tr("Graphics", "Графика"),
+            Self::Display => larp_overlay::tr("Display", "Экран"),
+            Self::Controls => larp_overlay::tr("Controls", "Управление"),
+            Self::KeyBindings => larp_overlay::tr("Key bindings", "Клавиши"),
+            Self::Advanced => larp_overlay::tr("Advanced", "Дополнительно"),
         }
     }
 }
@@ -50,11 +50,48 @@ const fn group(title: &'static str, items: &'static [Item]) -> Group {
 
 pub(super) fn groups(tab: Tab) -> &'static [Group] {
     match tab {
-        Tab::Graphics => &[IMAGE, SMOOTHNESS, DETAIL, EFFECTS, EXPERIMENTAL],
+        Tab::Graphics => &[PRESET, IMAGE, SMOOTHNESS, DETAIL, EFFECTS, EXPERIMENTAL],
         Tab::Display => &[SCREEN, BRIGHTNESS, CAMERA, OVERLAYS],
         Tab::Controls => CONTROLS,
         Tab::KeyBindings => BINDINGS,
         Tab::Advanced => &[RENDERING, OVERRIDES, SHADOWS, LIGHTING, WATER, TEXTURES, WORLD],
+    }
+}
+
+pub(super) fn group_title(title: &'static str) -> &'static str {
+    if !larp_overlay::is_ru() {
+        return title;
+    }
+    match title {
+        "SandyPascal Preset" => "Пресет SandyPascal",
+        "Image quality" => "Качество изображения",
+        "Smoothness and response" => "Плавность и отклик",
+        "Detail" => "Детализация",
+        "Effects" => "Эффекты",
+        "Experimental" => "Экспериментальные",
+        "Screen" => "Экран",
+        "Brightness and HDR" => "Яркость и HDR",
+        "Camera" => "Камера",
+        "Overlays" => "Оверлеи",
+        "Mouse" => "Мышь",
+        "Keyboard" => "Клавиатура",
+        "Driving" => "Вождение",
+        "Aircraft" => "Самолёты",
+        "Controller" => "Геймпад",
+        "On foot" => "Пешком",
+        "Combat" => "Бой",
+        "Vehicles" => "Транспорт",
+        "Phone and menus" => "Телефон и меню",
+        "Minigames" => "Мини-игры",
+        "Defaults" => "Сброс",
+        "Rendering" => "Рендеринг",
+        "Engine overrides" => "Параметры движка",
+        "Shadows" => "Тени",
+        "Lighting" => "Освещение",
+        "Water" => "Вода",
+        "Textures" => "Текстуры",
+        "World" => "Мир",
+        _ => title,
     }
 }
 
@@ -179,6 +216,10 @@ macro_rules! options {
 }
 
 options! {
+    PRESET("SandyPascal Preset") {
+        "graphics_preset" => row("Graphics preset",
+            "Quick live graphics profiles from SandyPascal Studio. Switches safe detail, shadows, water and streaming settings at once."),
+    }
     IMAGE("Image quality") {
         "upscaler" => row("Upscaling",
             "Rebuilds a sharp image from fewer pixels. TAAU is the game's own upscaler. DLSS needs an RTX GPU."),
@@ -202,7 +243,7 @@ options! {
             "Adds frames for smoother motion. Needs DLSS, FSR or XeSS upscaling. It adds input delay, so turn it on \
              when the game already runs at 40 FPS or more."),
         "frame_generator" => row("Frame generation type",
-            "MVFG, which PascalVODKA uses, works on every card and gives 2x. DLSS needs an RTX card.")
+            "MVFG (SandyPascal) works on any GPU up to 4x. DLSS needs an RTX GPU. FSR gives 2x on any card.")
             .when(|v| v("frame_generation") > 0.0),
         "reflex" => row("NVIDIA Reflex",
             "Makes the game react faster to your input. Boost also keeps the GPU clock high, which uses more power."),
@@ -213,6 +254,8 @@ options! {
             "Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay."),
     }
     DETAIL("Detail") {
+        "shadow_rendering" => row("Shadow cascades",
+            "Controls sun shadow cascades live: All (full), Near (2), Close (1), or Off for maximum FPS."),
         "texture_detail" => row("Texture quality",
             "Lower this first if you run out of VRAM. Each step down halves the resolution of streamed textures.")
             .reverse(),
@@ -487,13 +530,67 @@ options! {
 }
 
 pub(super) fn words(key: &str) -> Words {
-    if let Some(e) = entry(key) {
-        return e.words;
+    let base = if let Some(e) = entry(key) {
+        e.words
+    } else {
+        match definitions().find(|s| s.key == key) {
+            Some(s) => Words { label: s.label, about: s.about },
+            None => Words { label: "", about: "" },
+        }
+    };
+    if !larp_overlay::is_ru() {
+        return base;
     }
-    match definitions().find(|s| s.key == key) {
-        Some(s) => Words { label: s.label, about: s.about },
-        None => Words { label: "", about: "" },
-    }
+    let ru_label = match key {
+        "graphics_preset" => "Пресет графики",
+        "shadow_rendering" => "Тени (каскады)",
+        "upscaler" => "Апскейлинг",
+        "upscaler_mode" => "Режим апскейлинга",
+        "upscaler_sharpening" => "Резкость",
+        "upscaler_sharpener" => "Фильтр резкости",
+        "ray_reconstruction" => "Ray Reconstruction",
+        "raw_reflections" => "Сырые отражения",
+        "frame_generation" => "Генерация кадров",
+        "frame_generator" => "Тип генератора",
+        "reflex" => "NVIDIA Reflex",
+        "frame_warp" => "Reflex Frame Warp",
+        "frame_pacing" => "Плавный пейсинг",
+        "texture_detail" => "Качество текстур",
+        "texture_sharpness" => "Чёткость текстур",
+        "anisotropic_filtering" => "Анизотропия 16x",
+        "full_reflections" => "Полные отражения",
+        "draw_scale" => "Дальность прорисовки",
+        "crowd_density" => "Плотность толпы",
+        "traffic_density" => "Плотность трафика",
+        "motion_blur" => "Размытие в движении",
+        "depth_of_field" => "Глубина резкости",
+        "color_filter" => "Цветовой фильтр",
+        "vignette" => "Виньетка",
+        "aim_vignette" => "Виньетка прицела",
+        "dark_edges" => "Затемнение краёв",
+        "heat_haze" => "Марево от жары",
+        "rain_fix" => "Фикс дождя",
+        "display_mode" => "Режим окна",
+        "resolution" => "Разрешение",
+        "frame_rate" => "Лимит FPS",
+        "gamma" => "Гамма",
+        "hdr" => "HDR10",
+        "exposure" => "Экспозиция",
+        "lighting_preset" => "Пресет освещения",
+        "first_person" => "Вид от 1-го лица",
+        "first_person_fov" => "Угол обзора (1-е лицо)",
+        "menu_key" => "Клавиша меню F10",
+        "first_person_key" => "Клавиша 1-го лица",
+        "perf_overlay" => "Оверлей FPS (F9)",
+        "panel_scale" => "Масштаб оверлея",
+        "panel_key" => "Клавиша оверлея",
+        "panel_position" => "Позиция оверлея",
+        "menu_scale" => "Масштаб меню F10",
+        "overlay_opacity" => "Непрозрачность",
+        "perf_alerts" => "Уведомления FPS",
+        _ => base.label,
+    };
+    Words { label: ru_label, about: base.about }
 }
 
 pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
@@ -537,33 +634,38 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         (_, "xess") => "XeSS",
         (_, "rcas") => "RCAS",
         (_, "cas") => "CAS",
+        ("graphics_preset", id) => super::presets::GraphicsPreset::label(id),
+        ("shadow_rendering", "all") => larp_overlay::tr("All", "Все"),
+        ("shadow_rendering", "near") => larp_overlay::tr("Near (2)", "Ближние (2)"),
+        ("shadow_rendering", "close") => larp_overlay::tr("Close (1)", "Ближняя (1)"),
+        ("shadow_rendering", "off") => larp_overlay::tr("Off", "Выкл"),
         (_, "nis") => "NIS",
-        (_, "off") => "Off",
-        (_, "on") => "On",
-        (_, "boost") => "Boost",
-        (_, "simple") => "Simple",
-        (_, "full") => "Full",
-        ("texture_sharpness", "sharp") => "Sharp",
-        ("texture_sharpness", "soft") => "Soft",
-        (_, "native") => "Native",
-        (_, "ultra quality") => "Ultra quality",
-        (_, "quality") => "Quality",
-        (_, "balanced") => "Balanced",
-        (_, "performance") => "Performance",
-        (_, "ultra performance") => "Ultra performance",
-        (_, "borderless") => "Borderless",
-        (_, "windowed") => "Windowed",
-        ("neural_rendering_style", "natural") => "Natural",
-        ("neural_rendering_style", "standard") => "Standard",
-        ("neural_rendering_style", "cinematic") => "Cinematic",
-        (_, "linear") => "Linear",
-        (_, "quadratic") => "Quadratic",
-        (_, "auto") => "Auto",
-        (_, "always") => "Always",
-        (_, "low") => "Low",
-        (_, "medium") => "Medium",
-        (_, "high") => "High",
-        (_, "ultra") => "Ultra",
+        (_, "off") => larp_overlay::tr("Off", "Выкл"),
+        (_, "on") => larp_overlay::tr("On", "Вкл"),
+        (_, "boost") => larp_overlay::tr("Boost", "Ускорение"),
+        (_, "simple") => larp_overlay::tr("Simple", "Простой"),
+        (_, "full") => larp_overlay::tr("Full", "Полный"),
+        ("texture_sharpness", "sharp") => larp_overlay::tr("Sharp", "Чёткие"),
+        ("texture_sharpness", "soft") => larp_overlay::tr("Soft", "Мягкие"),
+        (_, "native") => larp_overlay::tr("Native", "Натив."),
+        (_, "ultra quality") => larp_overlay::tr("Ultra quality", "Ультра качество"),
+        (_, "quality") => larp_overlay::tr("Quality", "Качество"),
+        (_, "balanced") => larp_overlay::tr("Balanced", "Баланс"),
+        (_, "performance") => larp_overlay::tr("Performance", "Произв."),
+        (_, "ultra performance") => larp_overlay::tr("Ultra performance", "Ультра произв."),
+        (_, "borderless") => larp_overlay::tr("Borderless", "Без рамок"),
+        (_, "windowed") => larp_overlay::tr("Windowed", "В окне"),
+        ("neural_rendering_style", "natural") => larp_overlay::tr("Natural", "Натуральный"),
+        ("neural_rendering_style", "standard") => larp_overlay::tr("Standard", "Стандартный"),
+        ("neural_rendering_style", "cinematic") => larp_overlay::tr("Cinematic", "Кино"),
+        (_, "linear") => larp_overlay::tr("Linear", "Линейная"),
+        (_, "quadratic") => larp_overlay::tr("Quadratic", "Квадратичная"),
+        (_, "auto") => larp_overlay::tr("Auto", "Авто"),
+        (_, "always") => larp_overlay::tr("Always", "Всегда"),
+        (_, "low") => larp_overlay::tr("Low", "Низкое"),
+        (_, "medium") => larp_overlay::tr("Medium", "Среднее"),
+        (_, "high") => larp_overlay::tr("High", "Высокое"),
+        (_, "ultra") => larp_overlay::tr("Ultra", "Ультра"),
         _ => text,
     })
 }
@@ -579,7 +681,7 @@ pub(super) fn kind(def: &Setting) -> Kind {
 pub(super) fn order(def: &Setting) -> Vec<usize> {
     let mut indices: Vec<_> = (0..def.choices.len()).collect();
     // Identifiers follow launcher order, not numeric magnitude.
-    if matches!(def.key, "neural_rendering_style" | "panel_key" | "menu_key" | "first_person_key") {
+    if matches!(def.key, "graphics_preset" | "shadow_rendering" | "neural_rendering_style" | "panel_key" | "menu_key" | "first_person_key") {
         return indices;
     }
     indices.sort_unstable_by(|&a, &b| def.choices[a].value.total_cmp(&def.choices[b].value));

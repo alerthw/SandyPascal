@@ -222,8 +222,19 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         return;
     }
     opt.wanted = to;
+    if def.target == Target::GraphicsPreset {
+        let preset_id = to.map_or("custom", |i| def.choices[i].text);
+        presets::apply(s, preset_id);
+        let label = catalog::words(def.key).label;
+        let value = catalog::choice(def.key, preset_id);
+        s.menu.report(Ok(()), &format!("{label}: {value}"));
+        return;
+    }
     if def.target == Target::RawReflections {
         crate::settings::note_raw(opt);
+    }
+    if presets::is_preset_key(def.key) {
+        presets::save_custom_snapshot(&s.path, &s.opts);
     }
     larp_gpu::settings_applied();
     let report = framegen::report(s, def.key);

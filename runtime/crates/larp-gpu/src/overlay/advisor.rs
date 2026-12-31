@@ -303,10 +303,22 @@ pub enum VramFix {
 impl VramFix {
     fn advice(self) -> &'static str {
         match self {
-            Self::NeuralRendering => "Turn off Neural Rendering or lower the texture quality",
-            Self::RayReconstruction => "Turn off Ray Reconstruction or lower the texture quality",
-            Self::EnableUpscaling => "Turn on upscaling or lower the texture quality",
-            Self::TextureDetail => "Lower the texture quality or upscaling mode",
+            Self::NeuralRendering => larp_overlay::tr(
+                "Turn off Neural Rendering or lower the texture quality",
+                "Выключите Neural Rendering или снизьте качество текстур",
+            ),
+            Self::RayReconstruction => larp_overlay::tr(
+                "Turn off Ray Reconstruction or lower the texture quality",
+                "Выключите Ray Reconstruction или снизьте качество текстур",
+            ),
+            Self::EnableUpscaling => larp_overlay::tr(
+                "Turn on upscaling or lower the texture quality",
+                "Включите апскейлинг или снизьте качество текстур",
+            ),
+            Self::TextureDetail => larp_overlay::tr(
+                "Lower the texture quality or upscaling mode",
+                "Снизьте качество текстур или режим апскейлинга",
+            ),
         }
     }
 }
@@ -604,42 +616,98 @@ impl Diagnosis {
     pub fn limiter(&self) -> Option<Limiter> {
         let (headline, figure, tip) = match *self {
             Self::Measuring => return None,
-            Self::VramFull { usage, fix } => ("VRAM is full".into(), usage.map(Usage::figure), fix.advice()),
+            Self::VramFull { usage, fix } => (
+                larp_overlay::tr("VRAM is full", "Видеопамять заполнена").into(),
+                usage.map(Usage::figure),
+                fix.advice(),
+            ),
             Self::LowMemory { left, shared } => {
-                let what = if shared { "Shared GPU memory is low" } else { "System memory is low" };
-                (what.into(), Some(format!("{:.1} GB left", gb(left))), "Close background apps")
+                let what = if shared {
+                    larp_overlay::tr("Shared GPU memory is low", "Мало общей памяти GPU")
+                } else {
+                    larp_overlay::tr("System memory is low", "Мало оперативной памяти")
+                };
+                let fig = if larp_overlay::is_ru() {
+                    format!("осталось {:.1} ГБ", gb(left))
+                } else {
+                    format!("{:.1} GB left", gb(left))
+                };
+                (what.into(), Some(fig), larp_overlay::tr("Close background apps", "Закройте фоновые программы"))
             }
             Self::CompilingShaders { left } => (
-                "Preparing shaders".into(),
-                Some(format!("{} left", larp_overlay::count(left))),
-                "Stutters should ease when this finishes",
+                larp_overlay::tr("Preparing shaders", "Компиляция шейдеров").into(),
+                Some(if larp_overlay::is_ru() {
+                    format!("осталось {}", larp_overlay::count(left))
+                } else {
+                    format!("{} left", larp_overlay::count(left))
+                }),
+                larp_overlay::tr(
+                    "Stutters should ease when this finishes",
+                    "Фризы уменьшатся после завершения",
+                ),
             ),
             Self::FrameCap { cap } => {
                 let tip = if cap < HIGHEST_CAP {
-                    "Raise the frame rate limit in Settings"
+                    larp_overlay::tr(
+                        "Raise the frame rate limit in Settings",
+                        "Поднимите лимит FPS в настройках F10",
+                    )
                 } else {
-                    "Settings has no higher frame rate limit"
+                    larp_overlay::tr(
+                        "Settings has no higher frame rate limit",
+                        "В F10 нет более высокого лимита FPS",
+                    )
                 };
-                (format!("Capped at {cap} FPS"), None, tip)
+                let head = if larp_overlay::is_ru() {
+                    format!("Лимит {cap} FPS")
+                } else {
+                    format!("Capped at {cap} FPS")
+                };
+                (head, None, tip)
             }
             Self::GpuBound { busy, fix } => {
                 let tip = match fix {
-                    GpuFix::NeuralRendering => "Turn off Neural Rendering or lower the upscaling mode",
-                    GpuFix::FrameGeneration => "Turn on frame generation or lower the upscaling mode",
-                    GpuFix::EnableUpscaling => "Turn on upscaling",
-                    GpuFix::UpscalingMode => "Lower the upscaling mode",
+                    GpuFix::NeuralRendering => larp_overlay::tr(
+                        "Turn off Neural Rendering or lower the upscaling mode",
+                        "Выключите Neural Rendering или снизьте апскейлинг",
+                    ),
+                    GpuFix::FrameGeneration => larp_overlay::tr(
+                        "Turn on frame generation or lower the upscaling mode",
+                        "Включите генерацию кадров или снизьте апскейлинг",
+                    ),
+                    GpuFix::EnableUpscaling => larp_overlay::tr("Turn on upscaling", "Включите апскейлинг"),
+                    GpuFix::UpscalingMode => larp_overlay::tr("Lower the upscaling mode", "Снизьте режим апскейлинга"),
                 };
-                ("GPU is the limit".into(), Some(format!("{busy:.0}% busy")), tip)
+                let fig = if larp_overlay::is_ru() {
+                    format!("{busy:.0}% загрузка")
+                } else {
+                    format!("{busy:.0}% busy")
+                };
+                (larp_overlay::tr("GPU is the limit", "Упор в видеокарту").into(), Some(fig), tip)
             }
             Self::CpuBound { busy, frame_generation, upscaling } => {
                 let tip = if frame_generation {
-                    "Close background apps. Lower graphics won't help"
+                    larp_overlay::tr(
+                        "Close background apps. Lower graphics won't help",
+                        "Закройте фоновые программы. Снижение графики не поможет",
+                    )
                 } else if !upscaling {
-                    "Turn on upscaling, then frame generation"
+                    larp_overlay::tr(
+                        "Turn on upscaling, then frame generation",
+                        "Включите апскейлинг, затем генерацию кадров",
+                    )
                 } else {
-                    "Turn on frame generation. Lower graphics won't help"
+                    larp_overlay::tr(
+                        "Turn on frame generation. Lower graphics won't help",
+                        "Включите генерацию кадров. Снижение графики не поможет",
+                    )
                 };
-                ("CPU is the limit".into(), Some(format!("GPU {busy:.0}% busy")), tip)
+                let fig = if larp_overlay::is_ru() {
+                    format!("GPU {busy:.0}% загрузка")
+                } else {
+                    format!("GPU {busy:.0}% busy")
+                };
+                (larp_overlay::tr("CPU is the limit", "Упор в процессор").into(), Some(fig), tip)
             }
         };
         Some(Limiter { headline, figure, tip: Some(tip.into()), urgent: self.is_memory() })
@@ -855,28 +923,63 @@ impl Cause {
         let (headline, detail) = match self {
             Self::Vram { usage, fix } => {
                 let headline = match usage {
+                    Some(u) if larp_overlay::is_ru() => format!("Видеопамять почти заполнена, {}", u.figure()),
                     Some(u) => format!("VRAM nearly full, {}", u.figure()),
-                    None => "VRAM nearly full".into(),
+                    None => larp_overlay::tr("VRAM nearly full", "Видеопамять почти заполнена").into(),
                 };
-                let detail = format!("FPS drops, stutters and blurry textures are likely. {}.", fix.advice());
+                let detail = if larp_overlay::is_ru() {
+                    format!("Возможны просадки FPS, фризы и мыльные текстуры. {}.", fix.advice())
+                } else {
+                    format!("FPS drops, stutters and blurry textures are likely. {}.", fix.advice())
+                };
                 (headline, detail)
             }
             Self::LowCommit { left } => (
-                format!("System memory is low, {:.1} GB left", gb(left)),
-                "The game may stutter or crash. Close background apps or free up disk space.".into(),
+                if larp_overlay::is_ru() {
+                    format!("Мало оперативной памяти, осталось {:.1} ГБ", gb(left))
+                } else {
+                    format!("System memory is low, {:.1} GB left", gb(left))
+                },
+                larp_overlay::tr(
+                    "The game may stutter or crash. Close background apps or free up disk space.",
+                    "Возможны фризы или вылет. Закройте фоновые программы или освободите место на диске.",
+                )
+                .into(),
             ),
             Self::SharedFull { usage } => (
-                format!("Shared GPU memory nearly full, {}", usage.figure()),
-                "The game may stutter or crash. Close background apps.".into(),
+                if larp_overlay::is_ru() {
+                    format!("Общая память GPU почти заполнена, {}", usage.figure())
+                } else {
+                    format!("Shared GPU memory nearly full, {}", usage.figure())
+                },
+                larp_overlay::tr(
+                    "The game may stutter or crash. Close background apps.",
+                    "Возможны фризы или вылет. Закройте фоновые программы.",
+                )
+                .into(),
             ),
             Self::Shaders { left } => (
-                format!("Preparing shaders, {} left", larp_overlay::count(left)),
-                "The game may stutter or show objects late until the shaders are ready.".into(),
+                if larp_overlay::is_ru() {
+                    format!("Компиляция шейдеров, осталось {}", larp_overlay::count(left))
+                } else {
+                    format!("Preparing shaders, {} left", larp_overlay::count(left))
+                },
+                larp_overlay::tr(
+                    "The game may stutter or show objects late until the shaders are ready.",
+                    "Возможны фризы и поздняя прорисовка объектов до завершения компиляции.",
+                )
+                .into(),
             ),
         };
-        let mut keys = vec![KeyHint { keys: vec![format!("F{}", menu_key() - 0x6f)], action: "Settings".into() }];
+        let mut keys = vec![KeyHint {
+            keys: vec![format!("F{}", menu_key() - 0x6f)],
+            action: larp_overlay::tr("Settings", "Настройки").into(),
+        }];
         if !dismiss_overridden {
-            keys.push(KeyHint { keys: vec![DISMISS_KEY.into()], action: "Dismiss".into() });
+            keys.push(KeyHint {
+                keys: vec![DISMISS_KEY.into()],
+                action: larp_overlay::tr("Dismiss", "Скрыть").into(),
+            });
         }
         Notice::Warning { headline, detail, keys }
     }

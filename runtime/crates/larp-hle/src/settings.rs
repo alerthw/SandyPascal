@@ -442,7 +442,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::AmbientPreset
         | Target::StickSensitivity(_)
         | Target::StickCurve(_)
-        | Target::PerfAlerts => None,
+        | Target::PerfAlerts
+        | Target::GraphicsPreset
+        | Target::ShadowRendering => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PerfOverlay => larp_gpu::overlay::perf::Size::from_env(&text).map(|s| s as u32 as f64),
@@ -571,6 +573,8 @@ fn ours(def: &Setting, value: Option<f64>) {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
         }
+        Target::ShadowRendering => larp_gpu::set_live_shadow_rendering(value.map(|v| v as u8)),
+        Target::GraphicsPreset => {}
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -618,6 +622,8 @@ fn ours_status(def: &Setting) -> String {
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::PerfAlerts => larp_gpu::overlay::advisor::status(),
+        Target::ShadowRendering => larp_gpu::shadow_rendering_status(),
+        Target::GraphicsPreset => String::new(),
         Target::ColorFilter => larp_gpu::color_filter::status(),
         Target::StickSensitivity(_) | Target::StickCurve(_) => {
             if crate::mouselook::pad_screens_supported() {
@@ -807,6 +813,9 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     }
     for e in file.entries() {
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
+            if matches!(e.key, "sun_shadow_tile_cap" | "mirror_render_scale_cap" | "dead_rt_skip") {
+                continue;
+            }
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
                 path.display(),
@@ -1130,7 +1139,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::AmbientPreset
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
-            | Target::PerfAlerts => None,
+            | Target::PerfAlerts
+            | Target::GraphicsPreset
+            | Target::ShadowRendering => None,
         }
     }
 }
@@ -1194,7 +1205,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::AmbientPreset
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
-            | Target::PerfAlerts => {}
+            | Target::PerfAlerts
+            | Target::GraphicsPreset
+            | Target::ShadowRendering => {}
         }
     }
 }

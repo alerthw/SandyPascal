@@ -32,6 +32,7 @@ impl Notice {
         let layout = self.layout(most);
         let Size { width, height } = layout.size;
         let mut canvas = Canvas::panel(layout.size, scale, theme.bg, opacity);
+        canvas.fill(Rect::new(10.0, 0.0, (width - 20.0).max(0.0), 2.0), theme.accent);
         canvas.outline(Rect::new(0.0, 0.0, width, height), 10.0, 1.0, theme.line);
         if matches!(self, Self::Warning { .. }) {
             warning_icon(&mut canvas, theme, height);

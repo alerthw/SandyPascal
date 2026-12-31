@@ -149,6 +149,11 @@ pub enum Target {
     StickSensitivity(Stick),
     /// How one of the pad's sticks answers small moves: 0 linear, 1 quadratic.
     StickCurve(Stick),
+    /// SandyPascal live graphics preset (switches safe live settings together).
+    GraphicsPreset,
+    /// Live sun shadow cascade culling (`larp_gpu::set_live_shadow_rendering`):
+    /// 0 all, 1 near (2 cascades), 2 off, 3 close (1 cascade).
+    ShadowRendering,
 }
 
 /// One of the pad's sticks ([`Target::StickSensitivity`], [`Target::StickCurve`]).
@@ -205,6 +210,8 @@ impl Target {
             Target::PerfOverlay => Some("off"),
             Target::ColorFilter => Some("0%"),
             Target::StickCurve(_) => Some("linear"),
+            Target::GraphicsPreset => Some("custom"),
+            Target::ShadowRendering => Some("all"),
             Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -261,7 +268,9 @@ impl Target {
             | Target::PerfAlerts
             | Target::PerfOverlay
             | Target::StickSensitivity(_)
-            | Target::StickCurve(_) => false,
+            | Target::StickCurve(_)
+            | Target::GraphicsPreset
+            | Target::ShadowRendering => false,
         }
     }
 }
@@ -526,6 +535,8 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
 const DRAW_SCALE: &[Choice] = &[
+    c("5%", 0.05),
+    c("10%", 0.10),
     c("20%", 0.20),
     c("30%", 0.30),
     c("40%", 0.40),
@@ -592,6 +603,7 @@ const STICK_CURVES: &[Choice] = &[c("linear", 0.0), c("quadratic", 1.0)];
 
 const DENSITY_SCALE: &[Choice] = &[
     c("0%", 0.0),
+    c("2%", 0.02),
     c("10%", 0.10),
     c("25%", 0.25),
     c("40%", 0.40),
@@ -1052,6 +1064,37 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_FRAME_WARP_MAX_DEG"),
     },
     Setting {
+        key: "graphics_preset",
+        page: Page::Picture,
+        label: "Graphics preset",
+        about: "SandyPascal quick graphics profiles: switches safe live detail, shadows, water and streaming settings without restarting.",
+        target: Target::GraphicsPreset,
+        choices: &[
+            c("ultra_low", 0.0),
+            c("very_low", 1.0),
+            c("low", 2.0),
+            c("medium", 3.0),
+            c("high", 4.0),
+            c("ultra", 5.0),
+            c("pretty_low", 6.0),
+            c("sandypascal_pc", 7.0),
+            c("sandypascal_boost", 8.0),
+            c("custom", 9.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "shadow_rendering",
+        page: Page::Picture,
+        label: "Shadow cascades",
+        about: "Controls sun shadow mesh cascades live: All (full), Near (2 cascades), Close (1 cascade), or Off (maximum FPS).",
+        target: Target::ShadowRendering,
+        choices: &[c("all", 0.0), c("near", 1.0), c("close", 3.0), c("off", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "texture_detail",
         page: Page::Picture,
         label: "Texture detail",
@@ -1447,13 +1490,13 @@ pub const SETTINGS: &[Setting] = &[
     untested("deepsurface_quality", "Deep surface quality", "Quality of deep surfaces (snow, mud, sand that deforms).", 0x508, Kind::I32, QUALITY, When::Reset),
     untested("directional_screen_space_shadow_quality", "Sun screen-space shadows", "Quality of the sun's screen-space shadows.", 0x50c, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
     untested("fur_display_quality", "Fur display quality", "Quality of fur.", 0x514, Kind::I32, QUALITY, When::Now),
-    untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now),
     untested("hair_simulation_quality", "Hair simulation quality", "Quality of the hair simulation.", 0x520, Kind::I32, QUALITY, When::Now),
-    untested("lod_scale", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("tex_lod_scale_global", "Texture distance, all", "Texture detail distance scale, all textures.", 0x528, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("tex_lod_scale_mat_high", "Texture distance, high mat.", "Texture detail distance scale, high-detail materials.", 0x52c, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.1875", 0.1875), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("1", 1.0)], When::Now),
-    untested("tex_lod_scale_mat_med", "Texture distance, medium mat.", "Texture detail distance scale, medium-detail materials.", 0x530, Kind::F32, &[c("0.125", 0.125), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("2", 2.0)], When::Now),
+    untested("lod_scale", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("tex_lod_scale_global", "Texture distance, all", "Texture detail distance scale, all textures.", 0x528, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("tex_lod_scale_mat_high", "Texture distance, high mat.", "Texture detail distance scale, high-detail materials.", 0x52c, Kind::F32, &[c("0.015625", 0.015625), c("0.03125", 0.03125), c("0.0625", 0.0625), c("0.125", 0.125), c("0.1875", 0.1875), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    untested("tex_lod_scale_mat_med", "Texture distance, medium mat.", "Texture detail distance scale, medium-detail materials.", 0x530, Kind::F32, &[c("0.03125", 0.03125), c("0.0625", 0.0625), c("0.125", 0.125), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("2", 2.0)], When::Now),
     untested("tex_lod_scale_mat_low", "Texture distance, low mat.", "Texture detail distance scale, low-detail materials.", 0x534, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("tex_lod_scale_buildings", "Texture distance, buildings", "Texture detail distance scale, buildings.", 0x538, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("tex_lod_scale_objects", "Texture distance, objects", "Texture detail distance scale, objects.", 0x53c, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),

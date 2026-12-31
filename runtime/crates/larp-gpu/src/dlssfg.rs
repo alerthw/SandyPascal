@@ -258,11 +258,13 @@ fn most_for(generator: Generator, offered: u32, said: u32) -> u32 {
 }
 
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
-/// can generate, else FSR where it can.
+/// can generate, else MVFG (up to 4x on any card, lighter on Pascal), else FSR.
+/// When XeSS (`3`) is requested without `libxess_fg.dll`, fall back to MVFG.
 fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
+        3 if can(Generator::Mvfg) => Generator::Mvfg,
         4 => Generator::Mvfg,
         _ => default_generator(),
     }
@@ -270,7 +272,15 @@ fn chosen() -> Generator {
 
 /// The generator Auto would choose, even while a specific one is requested.
 pub fn default_generator() -> Generator {
-    if !can(Generator::Dlss) && can(Generator::Fsr) { Generator::Fsr } else { Generator::Dlss }
+    if !can(Generator::Dlss) {
+        if can(Generator::Mvfg) {
+            return Generator::Mvfg;
+        }
+        if can(Generator::Fsr) {
+            return Generator::Fsr;
+        }
+    }
+    Generator::Dlss
 }
 
 /// The generator that generates when frames are asked for, and the most
@@ -685,20 +695,60 @@ fn available_fsr() -> Result<u32, Refusal> {
 }
 
 /// The most frames MVFG generates to one of the title's, or why it is not
-/// there: it needs only the title's camera. Held to one (2x): since VODKA
-/// 0.8 the layer's own presenter paces exactly one generated picture to each
-/// of the title's (`present`'s cadence and pacer, as FSR's), so a second or
-/// third MVFG picture would be made and never shown.
+/// there: it needs only the title's camera. Supports 2x, 3x, and 4x (`1..=3`
+/// generated pictures per title frame, paced via `WindowQueue` `Line` or `Cadence`).
 fn available_mvfg() -> Result<u32, Refusal> {
     if CAMERA_SOURCE.get().is_none() {
         return Err(Refusal { blocked: Blocked::GameBuild, why: NO_CAMERA_HOOK.to_owned() });
     }
-    Ok(crate::mvfg::MOST.min(MOST_GENERATED).min(OWN_PACED_MOST))
+    Ok(crate::mvfg::MOST.min(MOST_GENERATED))
 }
 
-/// The most generated pictures the layer's own presenter shows to each of
-/// the title's ([`present`]).
-const OWN_PACED_MOST: u32 = 1;
+/// `LARP_FG_NO_TEARING`: suppress `DXGI_PRESENT_ALLOW_TEARING` during MVFG/FSR
+/// presents to prevent tearing on MVFG + XeSS (GitHub Issue #17).
+/// `auto` (default): tear-free when XeSS upscaling is active with MVFG;
+/// `1`/`on`/`true`: always tear-free on MVFG/FSR; `0`/`off`/`false`: allow tearing.
+fn fg_no_tearing() -> bool {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        match std::env::var("LARP_FG_NO_TEARING")
+            .ok()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("1" | "on" | "true") => 2,
+            Some("0" | "off" | "false") => 0,
+            _ => 1, // auto
+        }
+    });
+    match mode {
+        2 => true,
+        1 => running() == Some(Generator::Mvfg) && crate::dlss::upscaler() == 3,
+        _ => false,
+    }
+}
+
+/// Optional `LARP_MVFG_SCALE` override (`x,y` or single float) for MVFG motion vector scaling.
+fn mvfg_scale_override() -> Option<[f32; 2]> {
+    static OVERRIDE: OnceLock<Option<[f32; 2]>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var("LARP_MVFG_SCALE").ok()?;
+        let s = raw.trim();
+        let pair = if let Some((a, b)) = s.split_once(',') {
+            [a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?]
+        } else {
+            let v = s.parse::<f32>().ok()?;
+            [v, v]
+        };
+        if pair[0].is_finite() && pair[1].is_finite() {
+            tracing::info!(scale = ?pair, "MVFG motion vector scale override via LARP_MVFG_SCALE");
+            Some(pair)
+        } else {
+            None
+        }
+    })
+}
 
 /// What the layer's answer to the title's upscaler dispatch (DLSS's or
 /// FSR's) knows of the frame.
@@ -1496,7 +1546,7 @@ struct Pictures {
 
 /// A frame in the line: its pictures as the window shows them.
 struct Coming {
-    generated: Option<Arc<Picture>>,
+    generated: Vec<Arc<Picture>>,
     own: Arc<Picture>,
     /// When its game tick began (for `crate::screen`).
     tick: Option<Instant>,
@@ -1774,9 +1824,9 @@ struct Presenting {
     line: line::Line<Coming>,
     /// Frames passed on in a row ([`PASSED_ON`]).
     passed_on: u32,
-    /// Without the line: FSR 2x queues exactly one real picture per
-    /// successful generated call.
-    waiting: Option<Instant>,
+    /// Without the line: queued pictures for the current frame (remaining
+    /// generated pictures for 3x/4x followed by the real `Kept` picture).
+    waiting: std::collections::VecDeque<(Shown, Instant)>,
     /// When the game tick of that picture began (for `crate::screen`).
     waiting_tick: Option<Instant>,
     cadence: Cadence,
@@ -1819,7 +1869,7 @@ impl Presenting {
             smooth: smooth(),
             line: line::Line::default(),
             passed_on: 0,
-            waiting: None,
+            waiting: std::collections::VecDeque::new(),
             waiting_tick: None,
             cadence: Cadence::default(),
             earlier: None,
@@ -1874,9 +1924,11 @@ impl Presenting {
 
     fn resize_ready(&mut self, done: Finished) {
         retire_completed(&mut self.retiring, done);
-        if self.waiting.take().is_some() {
+        if !self.waiting.is_empty() {
+            let n = self.waiting.len() as u64;
+            self.waiting.clear();
             wake_pacer();
-            CANCELED.fetch_add(1, Relaxed);
+            CANCELED.fetch_add(n, Relaxed);
         }
         self.let_go();
         self.reset_cadence();
@@ -2011,7 +2063,10 @@ impl Presenting {
         picture: impl FnOnce(Instant) -> crate::screen::Picture,
     ) -> Show {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        let (sync_interval, flags) = crate::host::present_params();
+        let (sync_interval, mut flags) = crate::host::present_params();
+        if sync_interval == 0 && fg_no_tearing() {
+            flags = windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0);
+        }
         crate::reflex::present_call_begin(reflex_frame);
         let entered = Instant::now();
         let hr = {
@@ -2044,9 +2099,9 @@ impl Presenting {
 
     /// The frame whose pictures the list sent last makes stands in the line
     /// from now on.
-    fn join(&mut self, generated: Option<Arc<Picture>>, own: Arc<Picture>) {
+    fn join(&mut self, generated: Vec<Arc<Picture>>, own: Arc<Picture>) {
         let number = crate::reflex::presenting_frame();
-        let generates = generated.is_some();
+        let generates = generated.len();
         let frame = Coming { generated, own, tick: crate::reflex::tick_time(number) };
         self.line.push(frame, self.sent, generates);
         // This is the title's present as the driver's latency mode takes it.
@@ -2096,7 +2151,7 @@ impl Presenting {
         if shown.rest().is_some() {
             self.retire(Box::new(shown.texture.clone()));
         }
-        self.join(None, own);
+        self.join(Vec::new(), own);
         true
     }
 
@@ -2116,7 +2171,7 @@ impl Presenting {
     fn show_next(&mut self, host: &Host, which: line::Which, due: Instant) {
         let Some((frame, ready)) = self.line.first() else { return };
         let (kind, picture, tick) = match which {
-            line::Which::Generated => (crate::screen::Kind::Generated, frame.generated.clone(), None),
+            line::Which::Generated(idx) => (crate::screen::Kind::Generated, frame.generated.get(idx).cloned(), None),
             line::Which::Own => (crate::screen::Kind::Own, Some(frame.own.clone()), frame.tick),
         };
         let there = picture.as_ref().is_some_and(|picture| {
@@ -2199,9 +2254,13 @@ impl Presenting {
 
     // Both claimants hold PRESENTING through the deadline and DXGI call.
     fn catch_up(&mut self, host: &Host) -> bool {
-        let Some(due) = self.waiting else { return false };
+        let Some((_, due)) = self.waiting.pop_back() else { return false };
+        let dropped = self.waiting.len() as u64;
+        self.waiting.clear();
+        if dropped > 0 {
+            DROPPED.fetch_add(dropped, Relaxed);
+        }
         self.reap();
-        self.waiting = None;
         wake_pacer();
         wait_for_picture(due);
         LATE.fetch_add(1, Relaxed);
@@ -2669,9 +2728,16 @@ pub(crate) fn present(
         return aside(p, failed);
     };
     let in_window = p.window;
-    let into = if smooth { free_picture(in_window).zip(free_picture(in_window)) } else { None };
+    let into = if smooth {
+        let gen_pics = (0..each as usize)
+            .map(|_| free_picture(in_window))
+            .collect::<Option<Vec<_>>>();
+        gen_pics.zip(free_picture(in_window))
+    } else {
+        None
+    };
     if smooth && into.is_none() {
-        // The line is five frames long, or the card's memory is full.
+        // The line is full, or the card's memory is full.
         return aside(p, &DROPPED);
     }
     let reset = p.anew
@@ -2756,6 +2822,7 @@ pub(crate) fn present(
                         if let Some(bare) = bare {
                             list.ResourceBarrier(&[transition(bare, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
                         }
+                        let vectors_scale = mvfg_scale_override().unwrap_or(inputs.vectors_scale);
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
@@ -2764,7 +2831,7 @@ pub(crate) fn present(
                             size,
                             format,
                             render: inputs.vectors_size,
-                            vectors_scale: inputs.vectors_scale,
+                            vectors_scale,
                             planes: inputs.planes,
                             depth_inverted: inputs.depth_inverted,
                             reset,
@@ -2786,13 +2853,15 @@ pub(crate) fn present(
                 list.ResourceBarrier(&to_show);
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
-            if let Some((generated, own)) = &into {
+            if let Some((gen_pics, own)) = &into {
                 let put = |target: &Picture, source: &ID3D12Resource| {
                     let planes = over.iter().map(|plane| (&plane.0.texture, plane.1));
                     compose(host, list, target.texture(), (source, size, format), in_window, planes, None);
                 };
                 if feature.is_some() && failure.is_none() {
-                    put(generated, &pictures.generated[0]);
+                    for (dst, src) in gen_pics.iter().zip(&pictures.generated) {
+                        put(dst, src);
+                    }
                 }
                 put(own, &pictures.kept);
                 crate::barriers::record_textures(list, &drawn);
@@ -2803,7 +2872,9 @@ pub(crate) fn present(
                     real: &pictures.kept,
                     bare: hudless.as_deref().filter(|_| generator == Generator::Mvfg && over.is_empty()),
                     made: pictures.generated.first().filter(|_| made),
-                    windows: into.as_ref().map(|(generated, own)| [generated.texture(), own.texture()]),
+                    windows: into.as_ref().and_then(|(gen_pics, own)| {
+                        gen_pics.first().map(|g| [g.texture(), own.texture()])
+                    }),
                     numbers: crate::takes::Making {
                         by: generator.name(),
                         reset,
@@ -2859,7 +2930,7 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         if let Some((_, own)) = into {
             p.cut();
-            p.join(None, own);
+            p.join(Vec::new(), own);
             return true;
         }
         return p.real_only(host, "generation failed");
@@ -2870,12 +2941,11 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
-    debug_assert_eq!(each, 1);
     let backend = if generator == Generator::Mvfg { Backend::Mvfg } else { Backend::Fsr };
-    if let Some((generated, own)) = into {
+    if let Some((gen_pics, own)) = into {
         p.passed_on = 0;
         OBSERVED.shown(backend, each + 1);
-        p.join(Some(generated), own);
+        p.join(gen_pics, own);
         return true;
     }
     p.waiting_tick = crate::reflex::tick_time(crate::reflex::presenting_frame());
@@ -2885,7 +2955,13 @@ pub(crate) fn present(
     }
     let first = p.show(host, Shown::Generated(0), true);
     let previous = p.cadence.kept_due.filter(|_| p.cadence.paired);
-    let Some(due) = p.cadence.interval.and_then(|interval| first.due(interval, previous)) else {
+    let Some(interval) = p.cadence.interval else {
+        DROPPED.fetch_add(1, Relaxed);
+        p.cut();
+        return p.real_only(host, "no cadence interval");
+    };
+    let slice = interval / (each + 1);
+    let Some(due_first) = first.due(slice * 2, previous) else {
         DROPPED.fetch_add(1, Relaxed);
         p.cut();
         return match first {
@@ -2898,10 +2974,15 @@ pub(crate) fn present(
         };
     };
     if let Show::Called { returned, .. } = first {
-        tracing::trace!(?due, ?returned, already_due = returned >= due, "FSR kept deadline");
+        tracing::trace!(?due_first, ?returned, already_due = returned >= due_first, "FG kept deadline");
     }
-    p.cadence.kept_due = Some(due);
-    p.waiting = Some(due);
+    p.waiting.clear();
+    for idx in 1..each as usize {
+        p.waiting.push_back((Shown::Generated(idx), due_first + slice * (idx as u32 - 1)));
+    }
+    let kept_due = due_first + slice * (each.saturating_sub(1));
+    p.waiting.push_back((Shown::Kept, kept_due));
+    p.cadence.kept_due = Some(kept_due);
     // Before the pacer can take the kept picture and find its present failed.
     OBSERVED.shown(backend, each + 1);
     drop(presenting);
@@ -3726,7 +3807,7 @@ fn pacer(host: &'static Host) {
             }
             continue;
         }
-        let Some(at) = presenting.as_ref().and_then(|p| p.waiting) else {
+        let Some((shown_kind, at)) = presenting.as_ref().and_then(|p| p.waiting.front().copied()) else {
             presenting = WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -3754,9 +3835,17 @@ fn pacer(host: &'static Host) {
         if let Some(p) = presenting.as_mut() {
             let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
             p.reap();
-            p.waiting = None;
-            tracing::trace!(due = ?at, late_us = (now - at).as_micros() as u64, "FSR worker kept picture");
-            p.kept(host, true);
+            let _ = p.waiting.pop_front();
+            match shown_kind {
+                Shown::Kept => {
+                    tracing::trace!(due = ?at, late_us = (now - at).as_micros() as u64, "FG worker kept picture");
+                    p.kept(host, true);
+                }
+                Shown::Generated(idx) => {
+                    tracing::trace!(idx, due = ?at, "FG worker extra generated picture");
+                    let _ = p.show(host, Shown::Generated(idx), false);
+                }
+            }
         }
     }
 }

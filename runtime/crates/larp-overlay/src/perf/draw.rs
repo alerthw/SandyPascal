@@ -12,7 +12,7 @@ impl Layout<'_> {
                 Block::Header(version) => {
                     widgets::logo(&mut canvas, t, Point::new(r.x, r.y), ROW);
                     let brand = TextStyle::new(Face::ItalicBlack, 15.0);
-                    let end = left(&mut canvas, r.x + ROW + 7.0, y, "PascalVODKA", brand, t.fg);
+                    let end = left(&mut canvas, r.x + ROW + 7.0, y, "SandyPascal", brand, t.fg);
                     let version = fit(version, VALUE, r.right() - end - 10.0);
                     right(&mut canvas, r.right(), y, &version, VALUE, t.muted);
                 }
@@ -51,6 +51,7 @@ impl Layout<'_> {
                 Block::Divider => canvas.fill(r, t.line),
             }
         }
+        canvas.fill(Rect::new(10.0, 0.0, (self.size.width - 20.0).max(0.0), 2.0), t.accent);
         canvas.outline(Rect::new(0.0, 0.0, self.size.width, self.size.height), 10.0, 1.0, t.line);
         canvas.finish(10.0)
     }
@@ -73,7 +74,7 @@ fn rate(c: &mut Canvas, t: &Theme, r: Rect, displayed: f32, real: Option<f32>) {
     let digits = |fps: f32| format!("{:.0}", fps.clamp(0.0, 9999.0));
     let real = real.map(digits);
     let side = real.as_ref().map_or(0.0, |value| {
-        measure(value, number) + 5.0 + measure("real FPS", label)
+        measure(value, number) + 5.0 + measure(crate::tr("real FPS", "натив. FPS"), label)
     });
     let available = r.width - 8.0 - side.max(measure("FPS", units));
     let displayed = digits(displayed);
@@ -85,7 +86,7 @@ fn rate(c: &mut Canvas, t: &Theme, r: Rect, displayed: f32, real: Option<f32>) {
         // Both runs share the baseline of the lower line in the mock.
         let base = r.bottom() - 6.0;
         let advance = c.text(Point::new(x, base), &value, number, t.fg);
-        c.text(Point::new(x + advance + 5.0, base), "real FPS", label, t.muted);
+        c.text(Point::new(x + advance + 5.0, base), crate::tr("real FPS", "натив. FPS"), label, t.muted);
     } else {
         left(c, x, r.bottom() - 10.0, "FPS", units, t.muted);
     }
@@ -125,7 +126,11 @@ fn resolution(c: &mut Canvas, t: &Theme, r: Rect, render: Option<([u32; 2], [u32
 }
 
 fn trio(c: &mut Canvas, t: &Theme, r: Rect, lows: Lows) {
-    let labels = ["1% low", "0.1% low", "Longest, last minute"];
+    let labels = [
+        crate::tr("1% low", "1% мин"),
+        crate::tr("0.1% low", "0.1% мин"),
+        crate::tr("Longest, last minute", "Макс. за мин"),
+    ];
     let figures = [low(lows.one_percent_ms), low(lows.tenth_percent_ms), format!("{:.1} ms", lows.longest_ms)];
     let widths = labels.map(|s| measure(s, LABEL));
     let gap = (r.width - widths.iter().sum::<f32>()) / 2.0;
@@ -141,9 +146,13 @@ fn trio(c: &mut Canvas, t: &Theme, r: Rect, lows: Lows) {
 
 fn memory(c: &mut Canvas, t: &Theme, r: Rect, vram: &Vram) {
     let y = r.y + ROW / 2.0;
-    left(c, r.x, y, "VRAM", LABEL, t.muted);
+    left(c, r.x, y, crate::tr("VRAM", "Видеопамять"), LABEL, t.muted);
     let target = vram.target.filter(|&n| n > 0).unwrap_or(vram.budget);
-    let of = if target > 0 { format!(" of {:.1} GB", gb(target)) } else { " GB".into() };
+    let of = if target > 0 {
+        format!(" {} {:.1} {}", crate::tr("of", "из"), gb(target), crate::tr("GB", "ГБ"))
+    } else {
+        format!(" {}", crate::tr("GB", "ГБ"))
+    };
     let end = right(c, r.right(), y, &of, LABEL, t.muted);
     let colour = if target > 0 && vram.used > target { t.warn } else { t.fg };
     right(c, end, y, &format!("{:.1}", gb(vram.used)), VALUE, colour);

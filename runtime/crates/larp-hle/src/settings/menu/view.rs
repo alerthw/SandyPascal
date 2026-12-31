@@ -46,7 +46,7 @@ pub(super) fn build(s: &mut State) -> SettingsView {
         }
         if !group.title.is_empty() {
             rows.push(Row::Heading {
-                title: group.title.into(),
+                title: catalog::group_title(group.title).into(),
                 note: group.note.map(str::to_owned),
                 major: group.major,
             });
@@ -93,16 +93,22 @@ fn hints(listening: bool) -> Vec<KeyHint> {
     };
     let menu = crate::modules::gameinput::mnk::vk_name(crate::modules::gameinput::menu_key());
     if listening {
-        return vec![hint(&["Esc"], "Cancel"), hint(&["Delete"], "Clear"), hint(&[&menu], "Hide")];
+        return vec![
+            hint(&["Esc"], larp_overlay::tr("Cancel", "Отмена")),
+            hint(&["Delete"], larp_overlay::tr("Clear", "Очистить")),
+            hint(&[&menu], larp_overlay::tr("Hide", "Скрыть")),
+        ];
     }
     vec![
-        hint(&["↑", "↓"], "Move"), hint(&["←", "→"], "Change"),
-        hint(&["Tab"], "Next tab"), hint(&[&menu], "Hide"),
+        hint(&["↑", "↓"], larp_overlay::tr("Move", "Выбор")),
+        hint(&["←", "→"], larp_overlay::tr("Change", "Изменить")),
+        hint(&["Tab"], larp_overlay::tr("Next tab", "Вкладка")),
+        hint(&[&menu], larp_overlay::tr("Hide", "Скрыть")),
     ]
 }
 
 fn value(opt: &Opt, number: Option<f64>) -> String {
-    let Some(v) = number else { return "Game".into() };
+    let Some(v) = number else { return larp_overlay::tr("Game", "Игра").into() };
     if let Some(c) = opt.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
         return catalog::choice(opt.def.key, c.text).into_owned();
     }
@@ -149,11 +155,11 @@ fn setting(s: &State, item: Item) -> Setting {
             let tag = if let Some(text) = framegen::report(s, key).tag {
                 Some(Tag { text, warn: true })
             } else if opt.env.is_some() && !def.at_launch() {
-                Some("vice.exe".into())
+                Some("SandyPascal".into())
             } else if opt.held().is_some() {
-                Some("Raw reflections".into())
+                Some(larp_overlay::tr("Raw reflections", "Сырые отражения").into())
             } else if waits_for_start(s, opt, saved) {
-                Some("Next start".into())
+                Some(larp_overlay::tr("Next start", "След. запуск").into())
             } else {
                 None
             };
@@ -167,18 +173,18 @@ fn setting(s: &State, item: Item) -> Setting {
                 return Setting {
                     label: controls::words(id).0.into(),
                     control: Control::Fixed(value.into()),
-                    tag: Some("vice.exe".into()),
+                    tag: Some("SandyPascal".into()),
                     changed: false,
                 };
             }
             let listening = s.menu.rebind.as_ref().is_some_and(|rb| id == Id::Bind(rb.control_idx));
             let control = if id == Id::ResetDefaults && s.menu.armed {
-                Control::Button("Press again to reset".into())
+                Control::Button(larp_overlay::tr("Press again to reset", "Нажмите ещё раз для сброса").into())
             } else {
                 controls::control(id, pending, listening)
             };
             let changed = !controls::is_default(id);
-            let tag = controls::waits_for_start(id, pending).then(|| "Next start".into());
+            let tag = controls::waits_for_start(id, pending).then(|| larp_overlay::tr("Next start", "След. запуск").into());
             Setting { label: controls::words(id).0.into(), control, tag, changed }
         }
     }
@@ -187,9 +193,11 @@ fn setting(s: &State, item: Item) -> Setting {
 fn fixed_info(title: &str, about: &str, var: &str) -> Info {
     Info {
         title: title.into(),
-        about: format!(
-            "{about} Fixed when the game starts: change it in vice.exe, or with a line {var} = value in vice.ini."
-        ),
+        about: if larp_overlay::is_ru() {
+            format!("{about} Задаётся при запуске: измените в лаунчере SandyPascal или переменной {var}.")
+        } else {
+            format!("{about} Fixed when the game starts: change it in the SandyPascal launcher or via {var}.")
+        },
         ..Info::default()
     }
 }
@@ -217,9 +225,9 @@ fn info(s: &State, item: Item) -> Info {
                 };
             }
             let applies = match opt.when(s.live) {
-                When::Now => "Now",
-                When::Reset => "Now, the picture resets once",
-                When::Start(_) => "Next start",
+                When::Now => larp_overlay::tr("Now", "Сразу"),
+                When::Reset => larp_overlay::tr("Now, the picture resets once", "Сразу (сброс кадра)"),
+                When::Start(_) => larp_overlay::tr("Next start", "При след. запуске"),
             };
             facts = framegen::facts(s, key);
             let default = if key == framegen::GENERATOR {
@@ -238,13 +246,17 @@ fn info(s: &State, item: Item) -> Info {
             if id == Id::ResetDefaults {
                 return Info { title: label.into(), about: about.into(), ..Info::default() };
             }
-            let applies = if controls::next_start(id) { "Next start" } else { "Now" };
+            let applies = if controls::next_start(id) {
+                larp_overlay::tr("Next start", "При след. запуске")
+            } else {
+                larp_overlay::tr("Now", "Сразу")
+            };
             let reset = s.menu.shown_index(item).is_some() || !controls::is_default(id);
             (label, about.into(), applies, controls::default_text(id), reset)
         }
     };
-    facts.insert(0, ("Applies".into(), applies.into()));
-    facts.push(("Default".into(), default));
+    facts.insert(0, (larp_overlay::tr("Applies", "Применяется").into(), applies.into()));
+    facts.push((larp_overlay::tr("Default", "По умолчанию").into(), default));
     Info { title: title.into(), notice: report.notice, about, facts, reset }
 }
 

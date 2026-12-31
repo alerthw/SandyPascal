@@ -272,10 +272,7 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
         .env("LARP_ASYNC_COMPUTE", b(eng.async_compute))
         .env("LARP_SUBMIT_AHEAD", b(eng.submit_ahead))
         .env("LARP_DEFER_LISTS", b(eng.defer_lists))
-        .env("LARP_THIN_SUBMIT_AHEAD", b(eng.thin_submit_ahead))
         .env("LARP_HEAP_SCATTER", b(eng.heap_scatter))
-        .env("LARP_SMART_BARRIERS", b(eng.smart_barriers))
-        .env("LARP_PINGPONG_SCRATCH", b(eng.pingpong_scratch))
         .env("LARP_AUDIO_PRIORITY", "1")
         .env("LARP_AUDIO_BUFFER_MS", eng.audio_buffer_ms.min(500).to_string())
         .env("LARP_PC_AUDIO_OPT", "1")
@@ -285,7 +282,6 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
         .env("LARP_SKIP_SHADOW_MESH", &eng.skip_shadow_mesh)
         .env("LARP_MNK", "1")
         .env("LARP_MNK_BINDINGS", &paths.bindings_ini)
-        .env("LARP_MOUSE_SMOOTH_MS", eng.mouse_smooth_ms.to_string())
         .env("LARP_PROMPTS", &eng.prompts)
         .env("LARP_AMBIENT", &eng.ambient)
         .env("LARP_AMBIENT_CHROMA_SCRUB", b(eng.ambient_chroma_scrub))
@@ -296,13 +292,12 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
 
     if !portable::custom(paths) {
-        for key in ["LARP_ASYNC_COMPUTE","LARP_SUBMIT_AHEAD","LARP_DEFER_LISTS","LARP_THIN_SUBMIT_AHEAD","LARP_HEAP_SCATTER","LARP_SMART_BARRIERS","LARP_PINGPONG_SCRATCH","LARP_TITLE_PRIORITY_MAX","LARP_DISABLE_ECOQOS","LARP_SKIP_SHADOW_MESH","LARP_AMBIENT","LARP_DRIVER_CACHE_TRIM","LARP_DSP_MODE"]{
+        for key in ["LARP_ASYNC_COMPUTE","LARP_SUBMIT_AHEAD","LARP_DEFER_LISTS","LARP_HEAP_SCATTER","LARP_TITLE_PRIORITY_MAX","LARP_DISABLE_ECOQOS","LARP_SKIP_SHADOW_MESH","LARP_AMBIENT","LARP_DRIVER_CACHE_TRIM"]{
             cmd.env_remove(key);
         }
     }
-    cmd.env("LARP_SKIP_UNBUILT_RT", "0")
-        .env("LARP_SKIP_RT_SHADOW_PREP", "0")
-        .env("LARP_SKIP_DEAD_RT", "0")
+    cmd.env("LARP_RECOMP_TUPDATE_OPT", "0")
+        .env("LARP_ANIM_LPT_PRIO", "0")
         .env("LARP_HEAP_GAP", "4096")
         .env("LARP_ENTRY_BUSY_DIRECT", "1");
     portable::configure(&mut cmd,paths,&plan)?;
@@ -435,6 +430,12 @@ fn start_prepare_shaders(paths: &Paths, raw_mode: &str) -> Result<Value, String>
         });
     }
 
+    let meshemu_stage = portable::meshemu_conv_paths(paths, &plan);
+    let meshemu_jobs = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 16))
+        .unwrap_or(4);
+    let vodka_dir_bg = paths.vodka_dir.clone();
+
     std::thread::spawn(move || {
         if let Some(out_stream) = stdout {
             for line in BufReader::new(out_stream).lines().map_while(Result::ok) {
@@ -442,29 +443,101 @@ fn start_prepare_shaders(paths: &Paths, raw_mode: &str) -> Result<Value, String>
             }
         }
         let status = child.wait();
+        let stage1_ok = matches!(&status, Ok(s) if s.success());
+        if !stage1_ok {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.running = false;
+            st.pid = None;
+            let msg = match status {
+                Ok(s) => format!("Прекомпиляция остановлена (код: {}).", s.code().unwrap_or(-1)),
+                Err(e) => format!("Ошибка ожидания процесса: {e}"),
+            };
+            st.ok = Some(false);
+            st.summary = msg.clone();
+            st.lines.push(msg);
+            return;
+        }
+
+        // Stage 2: Convert all dumped mesh shaders to meshemu v12 + corner VS offline on SSD
+        if let Some((conv_exe, dump_dir, cache_dir)) = meshemu_stage {
+            push_line(
+                &state,
+                &log_file,
+                format!(
+                    "Этап 2/2: конвертация меш-шейдеров meshemu v12 ({meshemu_jobs} потоков)..."
+                ),
+            );
+            let mut conv_cmd = Command::new(&conv_exe);
+            conv_cmd
+                .current_dir(&vodka_dir_bg)
+                .args(["convert"])
+                .arg(&dump_dir)
+                .arg(&cache_dir)
+                .args(["--jobs", &meshemu_jobs.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(CREATE_NO_WINDOW);
+            match conv_cmd.spawn() {
+                Ok(mut c2) => {
+                    let pid2 = c2.id();
+                    {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.pid = Some(pid2);
+                    }
+                    if let Some(err2) = c2.stderr.take() {
+                        let st_e = Arc::clone(&state);
+                        let lf_e = Arc::clone(&log_file);
+                        std::thread::spawn(move || {
+                            for line in BufReader::new(err2).lines().map_while(Result::ok) {
+                                push_line(&st_e, &lf_e, line);
+                            }
+                        });
+                    }
+                    if let Some(out2) = c2.stdout.take() {
+                        for line in BufReader::new(out2).lines().map_while(Result::ok) {
+                            push_line(&state, &log_file, line);
+                        }
+                    }
+                    let s2 = c2.wait();
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.running = false;
+                    st.pid = None;
+                    match s2 {
+                        Ok(s) if s.success() => {
+                            let msg = "Оффлайн-прекомпиляция (шейдеры + meshemu v12) завершена успешно.".to_owned();
+                            st.ok = Some(true);
+                            st.summary = msg.clone();
+                            st.lines.push(msg);
+                        }
+                        Ok(s) => {
+                            let msg = format!("Конвертация meshemu остановлена (код: {}).", s.code().unwrap_or(-1));
+                            st.ok = Some(false);
+                            st.summary = msg.clone();
+                            st.lines.push(msg);
+                        }
+                        Err(e) => {
+                            let msg = format!("Ошибка ожидания meshemu-conv: {e}");
+                            st.ok = Some(false);
+                            st.summary = msg.clone();
+                            st.lines.push(msg);
+                        }
+                    }
+                    return;
+                }
+                Err(e) => {
+                    push_line(&state, &log_file, format!("Предупреждение: не удалось запустить meshemu-conv: {e}"));
+                }
+            }
+        }
+
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         st.running = false;
         st.pid = None;
-        match status {
-            Ok(s) if s.success() => {
-                let msg = "Оффлайн-прекомпиляция шейдеров завершена успешно.".to_owned();
-                st.ok = Some(true);
-                st.summary = msg.clone();
-                st.lines.push(msg);
-            }
-            Ok(s) => {
-                let msg = format!("Прекомпиляция остановлена (код: {}).", s.code().unwrap_or(-1));
-                st.ok = Some(false);
-                st.summary = msg.clone();
-                st.lines.push(msg);
-            }
-            Err(e) => {
-                let msg = format!("Ошибка ожидания процесса: {e}");
-                st.ok = Some(false);
-                st.summary = msg.clone();
-                st.lines.push(msg);
-            }
-        }
+        let msg = "Оффлайн-прекомпиляция шейдеров завершена успешно.".to_owned();
+        st.ok = Some(true);
+        st.summary = msg.clone();
+        st.lines.push(msg);
     });
 
     Ok(json!({ "started": true, "mode": mode, "pid": pid }))
@@ -779,7 +852,27 @@ fn main() {
                 .env("VODKA_LOG_DIR", &logs_dir);
             portable::configure_prepare(&mut cmd, &p, &plan)?;
             let status = cmd.status().map_err(|e| e.to_string())?;
-            if status.success() { Ok(()) } else { Err(format!("prepare-shaders exited with {status}")) }
+            if !status.success() {
+                return Err(format!("prepare-shaders exited with {status}"));
+            }
+            if let Some((conv_exe, dump_dir, cache_dir)) = portable::meshemu_conv_paths(&p, &plan) {
+                let jobs = std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(2, 16))
+                    .unwrap_or(4);
+                println!("Stage 2/2: meshemu-conv convert ({jobs} threads)...");
+                let s2 = Command::new(&conv_exe)
+                    .current_dir(&p.vodka_dir)
+                    .args(["convert"])
+                    .arg(&dump_dir)
+                    .arg(&cache_dir)
+                    .args(["--jobs", &jobs.to_string()])
+                    .status()
+                    .map_err(|e| e.to_string())?;
+                if !s2.success() {
+                    return Err(format!("meshemu-conv exited with {s2}"));
+                }
+            }
+            Ok(())
         });
         if let Err(e) = run {
             eprintln!("{e}");

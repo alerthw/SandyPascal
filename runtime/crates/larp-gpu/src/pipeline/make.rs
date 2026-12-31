@@ -1364,12 +1364,54 @@ fn warning_due(elapsed: Duration, next: &mut Duration) -> bool {
     true
 }
 
+/// Default in-world PSO wait cap (`LARP_PIPELINE_WAIT_MS`): warm cached blobs
+/// finish in 1-4 ms; cold shaders return to the background worker after 8 ms
+/// instead of freezing the frame for 4 seconds. Set `LARP_PIPELINE_WAIT_MS=inf`
+/// to restore the upstream 4s wait.
+const DEFAULT_PIPELINE_WAIT_MS: u64 = 8;
+
+fn parse_pipeline_wait_ms(raw: Option<&str>) -> Option<Duration> {
+    let Some(raw) = raw else {
+        return Some(Duration::from_millis(DEFAULT_PIPELINE_WAIT_MS));
+    };
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "" | "auto" => Some(Duration::from_millis(DEFAULT_PIPELINE_WAIT_MS)),
+        "inf" | "infinite" | "none" | "off" => None,
+        _ => match s.parse::<u64>() {
+            Ok(ms) if ms <= 5000 => Some(Duration::from_millis(ms)),
+            _ => {
+                tracing::warn!(
+                    value = raw,
+                    "LARP_PIPELINE_WAIT_MS: unrecognized value (expected 0..=5000 or inf); using 8 ms"
+                );
+                Some(Duration::from_millis(DEFAULT_PIPELINE_WAIT_MS))
+            }
+        },
+    }
+}
+
+fn configured_pipeline_wait_limit() -> Option<Duration> {
+    static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let raw = std::env::var("LARP_PIPELINE_WAIT_MS").ok();
+        let limit = parse_pipeline_wait_ms(raw.as_deref());
+        if let Some(d) = limit {
+            tracing::info!(ms = d.as_millis() as u64, "pipeline: world wait cap (LARP_PIPELINE_WAIT_MS)");
+        }
+        limit
+    })
+}
+
 fn worker_wait_limit(p: &Pending, startup: bool) -> Option<Duration> {
     // Missing a cull leaves indirect draws reading another frame's counts.
     if startup || p.culls() {
         return None;
     }
-    Some(Duration::from_secs(if p.lasting() { 10 } else { 4 }))
+    if p.lasting() {
+        return Some(Duration::from_secs(10));
+    }
+    Some(configured_pipeline_wait_limit().unwrap_or(Duration::from_secs(4)))
 }
 
 fn wait_for_worker(p: &Pending, frame: u64, started: Instant, limit: Option<Duration>) {

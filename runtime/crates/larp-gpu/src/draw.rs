@@ -5691,24 +5691,58 @@ fn inc_dispatched() {
 /// ([`State::far_shadow_mesh`]).
 static SHADOW_LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
+/// Live F10 `shadow_rendering` override:
+/// 255 = follow `LARP_SKIP_SHADOW_MESH` env, 254 = all (no culling),
+/// 0 = off (skip all sun cascades), 1 = close (keep 1), 2 = near (keep 2).
+static LIVE_SHADOW_KEEP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(255);
+
+/// Set live F10 `shadow_rendering` mode (`None` restores env/default,
+/// `Some(0)` = all, `Some(1)` = near (2 cascades), `Some(2)` = off, `Some(3)` = close (1 cascade)).
+pub fn set_live_shadow_rendering(mode: Option<u8>) {
+    let v = match mode {
+        None => 255,
+        Some(0) => 254,
+        Some(1) => 2,
+        Some(2) => 0,
+        Some(3) => 1,
+        Some(_) => 254,
+    };
+    LIVE_SHADOW_KEEP.store(v, Ordering::Relaxed);
+}
+
+pub fn shadow_rendering_status() -> String {
+    match far_shadow_keep() {
+        None => "All sun shadow cascades active.".into(),
+        Some(0) => "Sun shadow cascades skipped (maximum FPS).".into(),
+        Some(1) => "1 close sun shadow cascade active.".into(),
+        Some(n) => format!("{n} near sun shadow cascades active."),
+    }
+}
+
 /// `LARP_SKIP_SHADOW_MESH`: the sun's shadow cascades whose mesh draws are
 /// kept (the nearest ones), `None` for all of them (unset, `0`, `off`).
-/// `far` (or `1`, `on`) keeps two, `keep=N` keeps N, `all` none. Read once.
+/// `far` (or `1`, `on`, `pascal`) keeps two, `keep=N` keeps N, `all` none.
 fn far_shadow_keep() -> Option<u32> {
+    match LIVE_SHADOW_KEEP.load(Ordering::Relaxed) {
+        254 => return None,
+        n @ 0..=8 => return Some(u32::from(n)),
+        _ => {}
+    }
     static KEEP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| {
         let raw = std::env::var("LARP_SKIP_SHADOW_MESH").ok()?;
         let v = raw.trim().to_ascii_lowercase();
         let keep = match v.as_str() {
             "" | "0" | "off" | "false" | "none" => None,
-            "1" | "on" | "true" | "far" | "near" | "smart" => Some(2),
+            "1" | "on" | "true" | "far" | "near" | "smart" | "pascal" => Some(2),
+            "close" => Some(1),
             "all" => Some(0),
             _ => v.strip_prefix("keep=").or_else(|| v.strip_prefix("near=")).and_then(|n| n.parse().ok()),
         };
         match keep {
             Some(keep) => tracing::info!(keep, "shadows: the sun's far cascades left out for mesh draws (LARP_SKIP_SHADOW_MESH)"),
             None if !matches!(v.as_str(), "" | "0" | "off" | "false" | "none") => {
-                tracing::warn!(value = raw, "LARP_SKIP_SHADOW_MESH: not a value (off, far, all, keep=N), ignored");
+                tracing::warn!(value = raw, "LARP_SKIP_SHADOW_MESH: not a value (off, far, close, all, keep=N), ignored");
             }
             None => {}
         }

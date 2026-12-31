@@ -607,10 +607,10 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "Handbrake", aliases: &[], label: "Driving Handbrake (A)", about: "Land-vehicle handbrake when KeyboardDriving=1 (boats keep Space=X to jump).", default_text: "Space" },
     ControlMeta { key: "AircraftYawLeft", aliases: &["aircraft_yaw_left", "YawLeft"], label: "Aircraft Yaw Left (X)", about: "Yaw left in aircraft when KeyboardDriving=1 (Space fires RB when Q is yaw).", default_text: "Q" },
     ControlMeta { key: "AircraftYawRight", aliases: &["aircraft_yaw_right", "YawRight"], label: "Aircraft Yaw Right (B)", about: "Yaw right in aircraft when KeyboardDriving=1 (default E; Delete disables).", default_text: "E" },
-    ControlMeta { key: "AircraftPitchForward", aliases: &["AircraftPitchDown"], label: "Aircraft Pitch Forward", about: "Lower the nose. Bind both pitch directions to use forward/back for throttle.", default_text: "Shift" },
-    ControlMeta { key: "AircraftPitchBack", aliases: &["AircraftPitchUp"], label: "Aircraft Pitch Back", about: "Raise the nose. Clear either pitch direction to restore forward/back for pitch.", default_text: "Ctrl" },
-    ControlMeta { key: "AircraftRollLeft", aliases: &[], label: "Aircraft Roll Left", about: "Pilot-only bank left. Bind both roll directions to replace the shared movement axis in flight.", default_text: "none" },
-    ControlMeta { key: "AircraftRollRight", aliases: &[], label: "Aircraft Roll Right", about: "Pilot-only bank right. Unbound keeps the shared movement axis; walking and driving never change.", default_text: "none" },
+    ControlMeta { key: "AircraftPitchForward", aliases: &["AircraftPitchDown"], label: "Aircraft Pitch Forward", about: "Lower the nose (GTA V Num8 + Shift fallback). Bind both pitch directions to use W/S for throttle.", default_text: "Num8, Shift" },
+    ControlMeta { key: "AircraftPitchBack", aliases: &["AircraftPitchUp"], label: "Aircraft Pitch Back", about: "Raise the nose / takeoff (GTA V Num5 + Ctrl fallback). Clear either pitch direction to restore W/S for pitch.", default_text: "Num5, Ctrl" },
+    ControlMeta { key: "AircraftRollLeft", aliases: &["aircraft_roll_left", "RollLeft"], label: "Aircraft Roll Left", about: "Pilot-only bank left (GTA V Num4, alongside A unless bound to yaw).", default_text: "Num4" },
+    ControlMeta { key: "AircraftRollRight", aliases: &["aircraft_roll_right", "RollRight"], label: "Aircraft Roll Right", about: "Pilot-only bank right (GTA V Num6, alongside D unless bound to yaw).", default_text: "Num6" },
     ControlMeta { key: "AircraftFire", aliases: &[], label: "Aircraft Fire Override", about: "Pilot-only weapon fire (RB), independent of yaw keys. None keeps the original fire mapping.", default_text: "none" },
     ControlMeta { key: "AircraftGear", aliases: &["aircraft_gear", "LandingGear"], label: "Aircraft Landing Gear (LS)", about: "Toggle landing gear while piloting. This key takes priority over Quick Throw.", default_text: "G" },
     ControlMeta { key: "Headlights", aliases: &["headlights"], label: "Vehicle Headlights (Native)", about: "Native PC headlights toggle in cars without ducking (requires NativeActions=1).", default_text: "H" },
@@ -654,8 +654,10 @@ Horn = N
 Handbrake = Space
 AircraftYawLeft = Q
 AircraftYawRight = E
-AircraftPitchForward = Shift
-AircraftPitchBack = Ctrl
+AircraftPitchForward = Num8, Shift
+AircraftPitchBack = Num5, Ctrl
+AircraftRollLeft = Num4
+AircraftRollRight = Num6
 AircraftGear = G
 Focus = CapsLock, Mouse4
 RightStickMouse = Alt
@@ -1292,8 +1294,10 @@ impl Bindings {
             && unique(self.focus.iter().copied()).eq(stock.focus.iter().copied())
             && unique(self.sprint.iter().copied()).eq(stock.sprint.iter().copied())
             && (!self.native_actions.aircraft_bumper_yaw || self.aircraft_fire == stock.aircraft_fire)
-            && self.axes[..self.active_axis_count()].iter().zip(&stock.axes).all(|(keys, default)| {
+            && self.axes[..self.active_axis_count()].iter().zip(&stock.axes).enumerate().all(|(i, (keys, default))| {
                 unique(keys.iter().copied()).eq(default.iter().copied())
+                    || (matches!(i, 10 | 11)
+                        && unique(keys.iter().copied()).eq([STOCK_AIRCRAFT_PITCH[i - 10]]))
             })
             && BUTTONS.iter().all(|&(_, bit)| unique(buttons(self, bit)).eq(buttons(stock, bit)))
     }
@@ -1354,6 +1358,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
     let mut focus_explicit = false;
     let mut horn_explicit = false;
     let mut pitch_explicit = false;
+    let mut roll_explicit = false;
     for (i, line) in file.trim_start_matches('\u{FEFF}').lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() || (line.starts_with('[') && line.ends_with(']')) {
@@ -1552,6 +1557,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
             b.buttons.extend(keys.into_iter().map(|k| (k, bit)));
         } else if let Some(index) = target_axis {
             pitch_explicit |= (10..12).contains(&index);
+            roll_explicit |= (12..14).contains(&index);
             b.axes[index].extend(keys);
         }
     }
@@ -1560,6 +1566,10 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
     if !pitch_explicit {
         b.axes[10].push(STOCK_AIRCRAFT_PITCH[0]);
         b.axes[11].push(STOCK_AIRCRAFT_PITCH[1]);
+    }
+    if !roll_explicit {
+        b.axes[12].push(0x64);
+        b.axes[13].push(0x66);
     }
     b.bound_pad = b.buttons.iter().fold(0, |mask, &(_, bit)| mask | bit)
         | if b.axes[0].is_empty() { 0 } else { LT }
@@ -2835,8 +2845,16 @@ fn eval_pad(
     let rt_base = trigger(1);
     let axis = |vks: &[u8]| f32::from(u8::from(vks.iter().copied().any(&held)));
     let roll_override = flying && !flight.roll[0].is_empty();
-    let move_left = if roll_override { axis(&flight.roll[0]) } else { axis_any(&b.axes[2], &[]) };
-    let move_right = if roll_override { axis(&flight.roll[1]) } else { axis_any(&b.axes[3], &[]) };
+    let move_left = if roll_override {
+        axis(&flight.roll[0]).max(axis_any(&b.axes[2], &yaw_skip))
+    } else {
+        axis_any(&b.axes[2], &[])
+    };
+    let move_right = if roll_override {
+        axis(&flight.roll[1]).max(axis_any(&b.axes[3], &yaw_skip))
+    } else {
+        axis_any(&b.axes[3], &[])
+    };
     let move_down = axis(&b.axes[4]);
     let move_up = axis(&b.axes[5]);
     let look_left = axis_any(&b.axes[6], &[]);
@@ -2861,7 +2879,11 @@ fn eval_pad(
         if !flight.pitch[0].is_empty() {
             right_trigger = right_trigger.max(move_up);
             left_trigger = left_trigger.max(move_down);
-            left_y = axis(&flight.pitch[0]) - axis(&flight.pitch[1]);
+            // Numpad 5 sends VK_CLEAR (0x0C) when NumLock is OFF; accept it as
+            // an automatic fallback for Num5 (0x65).
+            let pitch_back_clear = flight.pitch[1].contains(&0x65) && held(0x0C);
+            let pitch_back = axis(&flight.pitch[1]).max(f32::from(u8::from(pitch_back_clear)));
+            left_y = axis(&flight.pitch[0]) - pitch_back;
         }
         if flight.gear != 0 && held(flight.gear) {
             buttons |= LEFT_STICK;
@@ -6431,7 +6453,7 @@ pub(crate) mod tests {
         let legacy = "MoveUp = W\r\nMoveDown = S\r\n# AircraftPitchBack = P\r\nLandingGear = P\r\n";
         let edited = upsert_ini_key(legacy, "AircraftPitchForward", &[], "Num8");
         let parsed = parse_bindings(&edited, true).unwrap();
-        assert_eq!(parsed.flight.pitch, [vec![0x68], vec![0x11]]);
+        assert_eq!(parsed.flight.pitch, [vec![0x68], vec![0x65, 0x11]]);
         let cleared = upsert_ini_key(&edited, "AircraftPitchBack", &[], "none");
         let saved = upsert_ini_key(&cleared, "AircraftPitchForward", &[], "LShift");
         assert!(parse_bindings(&saved, true).unwrap().axes[11].is_empty());

@@ -93,6 +93,103 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+static LEGACY_BARRIERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enables the isolated legacy `ResourceBarrier` compatibility path (e.g. AMD
+/// Polaris / GCN / older drivers when `LARP_LEGACY_BARRIERS=1`).
+pub(crate) fn enable_legacy_barriers() {
+    LEGACY_BARRIERS.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn legacy_on() -> bool {
+    LEGACY_BARRIERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn layout_to_legacy_state(layout: u32) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES;
+    let bits: i32 = match layout {
+        LAYOUT_COMMON | LAYOUT_UNDEFINED | LAYOUT_DISPLAYED | 18 | 24 => 0,
+        LAYOUT_GENERIC_READ | 25 => 0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800,
+        LAYOUT_RENDER_TARGET | 20 => 0x4,
+        LAYOUT_UNORDERED_ACCESS | 21 | 26 => 0x8,
+        LAYOUT_DEPTH_STENCIL_WRITE => 0x10,
+        LAYOUT_DEPTH_STENCIL_READ => 0x20,
+        LAYOUT_SHADER_RESOURCE | 22 | 27 => 0x40 | 0x80,
+        LAYOUT_COPY_SOURCE | 23 | 28 => 0x800,
+        LAYOUT_COPY_DEST | 29 => 0x400,
+        LAYOUT_RESOLVE_SOURCE => 0x2000,
+        LAYOUT_RESOLVE_DEST => 0x1000,
+        _ => 0,
+    };
+    D3D12_RESOURCE_STATES(bits)
+}
+
+/// Emits legacy `ResourceBarrier` equivalents for Enhanced Barrier groups when
+/// `LARP_LEGACY_BARRIERS=1` is active (isolated Polaris / legacy D3D12 fallback).
+unsafe fn emit_legacy_groups(list: &ID3D12GraphicsCommandList, groups: &[D3D12_BARRIER_GROUP]) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_RESOURCE_UAV_BARRIER,
+    };
+    let mut out: smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; 8]> = smallvec::SmallVec::new();
+    let mut need_global_uav = false;
+    for g in groups {
+        match g.Type {
+            D3D12_BARRIER_TYPE_GLOBAL => {
+                need_global_uav = true;
+            }
+            D3D12_BARRIER_TYPE_BUFFER => {
+                need_global_uav = true;
+            }
+            D3D12_BARRIER_TYPE_TEXTURE => {
+                let ptr = unsafe { g.Anonymous.pTextureBarriers };
+                if ptr.is_null() {
+                    continue;
+                }
+                let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<Texture>(), g.NumBarriers as usize) };
+                for t in slice {
+                    if t.resource.is_null() {
+                        continue;
+                    }
+                    let before = layout_to_legacy_state(t.layout[0]);
+                    let after = layout_to_legacy_state(t.layout[1]);
+                    if before != after {
+                        out.push(D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                    pResource: unsafe { std::mem::transmute_copy(&t.resource) },
+                                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                    StateBefore: before,
+                                    StateAfter: after,
+                                }),
+                            },
+                        });
+                    } else if after.0 == 0x8 {
+                        need_global_uav = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if need_global_uav {
+        out.push(D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+            },
+        });
+    }
+    if !out.is_empty() {
+        unsafe { list.ResourceBarrier(&out) };
+    }
+}
+
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
@@ -1561,7 +1658,11 @@ fn record_buffers_on(list: &ID3D12GraphicsCommandList7, barriers: &[Buffer]) {
     };
     // SAFETY: Buffer matches D3D12_BUFFER_BARRIER. Callers hold the
     // resources and the slice through this call on an open list.
-    unsafe { list.Barrier(&[group]) };
+    if legacy_on() {
+        unsafe { emit_legacy_groups(list, &[group]) };
+    } else {
+        unsafe { list.Barrier(&[group]) };
+    }
 }
 
 /// Orders copies into `resources` behind earlier copies into the same bytes
@@ -2111,7 +2212,11 @@ fn transition_runs(textures: &[Texture], enabled: bool) -> std::borrow::Cow<'_, 
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     record_ordered(globals, textures, 0, |groups| {
         // SAFETY: an open list, and the caller holds all texture resources.
-        unsafe { list7.Barrier(groups) };
+        if legacy_on() {
+            unsafe { emit_legacy_groups(list7, groups) };
+        } else {
+            unsafe { list7.Barrier(groups) };
+        }
     });
 }
 
@@ -2282,7 +2387,11 @@ impl Batch {
         if !self.is_empty() {
             record_ordered(&self.globals, &self.textures, self.prefix, |groups| {
                 // SAFETY: open list, textures held by the originating host list.
-                unsafe { list.Barrier(groups) };
+                if legacy_on() {
+                    unsafe { emit_legacy_groups(list, groups) };
+                } else {
+                    unsafe { list.Barrier(groups) };
+                }
             });
         }
     }
