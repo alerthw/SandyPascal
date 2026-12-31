@@ -1852,7 +1852,8 @@ void cap_gloss(uint3 at : SV_DispatchThreadID) {
     float room = min(means.x, means.y);
     float bound = level * room * (gloss_day > 0.0 ? day_share(room, gloss_day) : 1.0 + room / GLOSS_DAY);
     if (!bad && has <= bound) return;
-    float3 now = bad ? float3(0.0, 0.0, 0.0) : max(was, 0.0) * (bound / has);
+    float safe_room = (isnan(room) || isinf(room)) ? 0.0 : max(room, 0.0);
+    float3 now = bad ? float3(safe_room, safe_room, safe_room) : max(was, 0.0) * (bound / has);
 #ifdef GLOSS_PACKED
     light[at.xy] = pack(now);
 #endif

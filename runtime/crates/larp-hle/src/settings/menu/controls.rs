@@ -16,8 +16,6 @@ pub(super) enum Id {
     KeyboardDriving,
     VehicleAutoCenter,
     NativeActions,
-    AircraftBumperYaw,
-    AircraftTenkeyless,
     WheelWeaponSwitch,
     AutoPadLayout,
     PromptStyle,
@@ -98,16 +96,6 @@ fn entry(id: Id) -> (&'static str, &'static str, Field) {
             "Extra PC keys",
             "Separate keys for actions that share one controller button, such as headlights, diving and quick throw.",
             Switch { default: true, get: mnk::native_actions_enabled, set: mnk::set_native_actions_enabled },
-        ),
-        Id::AircraftBumperYaw => (
-            "Aircraft bumper yaw",
-            "Classic PC flight layout. Xbox LB/RB or DualSense L1/R1 yaw. Hold X or Square for the weapon wheel. A or Cross fires and confirms. Controller remapping requires Extra PC keys.",
-            Switch { default: false, get: mnk::aircraft_bumper_yaw_enabled, set: mnk::set_aircraft_bumper_yaw_enabled },
-        ),
-        Id::AircraftTenkeyless => (
-            "Aircraft tenkeyless",
-            "With Aircraft bumper yaw on, use keyboard look keys for pitch and roll (I/K and J/L by default).",
-            Switch { default: false, get: mnk::aircraft_tenkeyless_enabled, set: mnk::set_aircraft_tenkeyless_enabled },
         ),
         Id::AutoPadLayout => (
             "Match controller layout",
@@ -410,7 +398,7 @@ mod tests {
             assert_eq!(mnk::bindings_path().as_deref(), Some(path));
             for id in [
                 Id::AimSensitivity, Id::StickSensitivity, Id::InvertY, Id::SprintMode, Id::KeyboardDriving,
-                Id::VehicleAutoCenter, Id::NativeActions, Id::AircraftBumperYaw, Id::AircraftTenkeyless,
+                Id::VehicleAutoCenter, Id::NativeActions,
                 Id::WheelWeaponSwitch, Id::AutoPadLayout, Id::PromptStyle,
             ] {
                 let original = control(id, None, false);

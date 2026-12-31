@@ -1282,7 +1282,7 @@ impl Read {
                     let compute_compatible = t.access[i] != ACCESS_NO_ACCESS
                         && (t.access[i] & (ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS) != 0
                             || (t.access[i] == ACCESS_COMMON
-                                && matches!(t.layout[i], LAYOUT_COMMON | 16 | 24)));
+                                && matches!(t.layout[i], LAYOUT_COMMON | 18 | 24)));
                     if compute_compatible
                         && t.sync[i] & SYNC_ALL == 0
                         && t.sync[i] & VERTEX_STAGE != 0

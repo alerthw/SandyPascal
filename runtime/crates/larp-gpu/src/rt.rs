@@ -2928,7 +2928,17 @@ fn in_structure_memory(at: u64) -> bool {
 /// for its first build (vodka-rdna 48c2cb4, SousaTrashBin 747eec1).
 /// Other adapters retain the existing empty-TLAS fallback by default.
 fn drop_unbuilt() -> bool {
-    crate::vendor::policy().drop_unbuilt_rt
+    if crate::vendor::policy().drop_unbuilt_rt {
+        return true;
+    }
+    if std::env::var("LARP_DROP_UNBUILT_RT")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    {
+        return false;
+    }
+    // Without DXR 1.1 inline rays (`READY` initialized to `None`), no host BVH is built;
+    // running console-BVH memory walkers injects NaN/garbage and can hang the GPU (0x887A0006, e.g. 6d7fe7745ab9c6d8).
+    READY.get().is_some_and(Option::is_none)
 }
 
 /// A dispatch of the program `hash` dropped by [`drop_unbuilt`]'s rule: said once per program.

@@ -253,8 +253,8 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
     desc.pAdapter = adapter;
-    // A heap is not zeroed at its making: a piece holds what the texture before it held anyway.
-    desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
+    // Zero newly allocated VRAM heaps so placed textures/targets cannot inherit stale NaN/garbage on Pascal.
+    desc.Flags = D3D12MA::ALLOCATOR_FLAG_NONE;
     Heaps* made = new Heaps();
     made->allocator = nullptr;
     for (D3D12MA::Pool*& pool : made->pools) pool = nullptr;
@@ -267,7 +267,7 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
         D3D12MA::POOL_DESC pool = {};
         pool.Flags = D3D12MA_RECOMMENDED_POOL_FLAGS;
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
-        pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
+        pool.HeapFlags = holds(i == 1);
         pool.BlockSize = made->sizes[i];
         hr = made->allocator->CreatePool(&pool, &made->pools[i]);
     }
