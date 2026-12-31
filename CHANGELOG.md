@@ -1,3 +1,10 @@
+# SandyPascal 2.0.0 Beta 3.1
+
+Local validation build on PascalVice 0.9.22.
+
+- Restored full Pascal / `meshemu` Enhanced Barrier widening in `barriers.rs` (`Read::widen(pascal_mesh)`): widens `SYNC_VERTEX_SHADING | SYNC_DRAW` to include `SYNC_COMPUTE_SHADING` on both sides of global and compute-compatible texture barriers, and widens `ACCESS_VERTEX_BUFFER` to include `ACCESS_SHADER_RESOURCE`. Eliminates compute pre-skinning / mesh-expansion races causing flickering black polygons on characters and buildings.
+- Restored `v1.1.4` `mnk.rs` binding parity: `Backspace` (`0x08`) menu Back/Cancel when `B` is bound to `R`; `partner_menu_held` / `route_rb` / `route_driving` guards for `Hold E + Q` and `LB`-fire vehicle layouts; `LmbMelee = 1` in `DEFAULT_BINDINGS_INI`; `clear_bound` guard for `VK_CLEAR` (`0x0C`); removed extra `held(1)` check on `unarmed_lmb_melee`; stored clamped diagonal `m.minigame_left = [x, y]` and kept smooth WASD under `camera_locked && rs_mouse_held`.
+
 # SandyPascal 2.0.0 Beta 3
 
 Local validation build on PascalVice 0.9.22.

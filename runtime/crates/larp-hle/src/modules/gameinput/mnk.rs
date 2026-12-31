@@ -646,6 +646,7 @@ AutoPadLayout = 1
 KeyboardDriving = 1
 VehicleAutoCenter = auto
 NativeActions = 1
+LmbMelee = 1
 AircraftTenkeyless = 0
 WheelWeaponSwitch = 1
 Headlights = H
@@ -2835,6 +2836,10 @@ fn eval_pad(
     // Ctrl stays reserved for leaning. Still yield to radial wheel and Quick Nav.
     let horn_active = driving_buttons && !quick_nav_held && b.horn != 0;
     let handbrake_active = driving_shortcuts && seat == Seat::Driver && b.handbrake != 0;
+    let partner_menu_held = in_world
+        && b.buttons
+            .iter()
+            .any(|&(vk, bit)| bit == RIGHT && vk != 0 && !(horn_active && vk == b.horn) && other_held(vk));
     let piloting = flying && !quick_nav_held;
     let [yaw_left_vk, yaw_right_vk] = if piloting { flight.yaw } else { [0; 2] };
     let shoot_fallback_vk = if piloting {
@@ -2962,8 +2967,12 @@ fn eval_pad(
             right_trigger = right_trigger.max(move_up);
             left_trigger = left_trigger.max(move_down);
             // Numpad 5 sends VK_CLEAR (0x0C) when NumLock is OFF; accept it as
-            // an automatic fallback for Num5 (0x65).
-            let pitch_back_clear = flight.pitch[1].contains(&0x65) && held(0x0C);
+            // an automatic fallback for Num5 (0x65) unless 0x0C is explicitly bound.
+            let clear_bound = b.buttons.iter().any(|&(vk, _)| vk == 0x0C)
+                || b.axes.iter().flatten().any(|&vk| vk == 0x0C)
+                || b.sprint.contains(&0x0C)
+                || b.focus.contains(&0x0C);
+            let pitch_back_clear = flight.pitch[1].contains(&0x65) && !clear_bound && held(0x0C);
             let pitch_back = axis(&flight.pitch[1]).max(f32::from(u8::from(pitch_back_clear)));
             left_y = axis(&flight.pitch[0]) - pitch_back;
         }
@@ -2994,10 +3003,17 @@ fn eval_pad(
             if !radial_wheel && firing {
                 vehicle_actions |= RIGHT_SHOULDER;
             }
-            // Keep explicit pad keys in other contexts (radial / quick nav).
+            // Keep explicit pad keys in other contexts (radial / quick nav / radio).
+            // Never remap keyboard RB onto LB (source 8) when car fire is on LB, or
+            // Tab (LB) and Q (RB) would both press LB (e.g. both scrolling radio left).
+            // Yield RB during Hold E (partner menu) and Radio so chords stay clean.
             if driving_shortcuts {
-                vehicle_actions |= buttons & (Y | RIGHT_SHOULDER);
-                buttons &= !(Y | RIGHT_SHOULDER);
+                let route_rb = !gameplay_controls.vehicle_radio_active
+                    && !partner_menu_held
+                    && gameplay_controls.layout.source(11) != 8;
+                let mask = if route_rb { Y | RIGHT_SHOULDER } else { Y };
+                vehicle_actions |= buttons & mask;
+                buttons &= !mask;
             }
             let (mapped, lt, rt) = gameplay_controls.route(
                 vehicle_actions,
@@ -3037,6 +3053,14 @@ fn eval_pad(
         }
     }
     buttons |= ui_pad.buttons | gameplay_controls.camera_cycle_buttons;
+    // Allow Backspace (`0x08`) as menu Back/Cancel strictly inside UI/Map screens
+    // even when `B = R` has only one clean gameplay key (no double-binding in world).
+    if ui != UiMode::None
+        && held(0x08)
+        && !b.buttons.iter().any(|&(vk, _)| vk == 0x08)
+    {
+        buttons |= B;
+    }
     left_trigger = left_trigger.max(ui_pad.left_trigger);
     right_trigger = right_trigger.max(ui_pad.right_trigger);
     if in_world && b.focus.iter().copied().any(other_held) {
@@ -3287,12 +3311,12 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     gameplay_controls.camera_cycle_buttons = camera_cycle_buttons;
     gameplay_controls.vehicle_radio_active = radio_active;
     gameplay_controls.radio_wheel_dir = if radio_active { wheel_key } else { None };
-    gameplay_controls.unarmed_lmb_melee = on_foot && !camera_locked && b.lmb_melee && held(1)
+    gameplay_controls.unarmed_lmb_melee = on_foot && !camera_locked && b.lmb_melee
         && crate::vehicle::is_unarmed() == Some(true);
     gameplay_controls.aircraft_native_yaw = b.native_actions.enabled
         && seat == Seat::AircraftPilot && crate::native_actions::aircraft_yaw_bound();
-    // Menus, quick navigation, F5 and physical pads retain their own icons.
-    let route_driving = in_world && driving && !radial_wheel && !quick_nav && !any_cinematic;
+    // Menus, quick navigation, partner menu (Hold E), radio, F5 and physical pads retain their own icons.
+    let route_driving = in_world && driving && !radial_wheel && !quick_nav && !partner_menu && !any_cinematic && !radio_active;
     let selected = if (on_foot && b.auto_pad_layout) || route_driving {
         let detected = crate::native_actions::pad_layout(seat);
         let next = if on_foot { on_foot_layout(b, detected) } else { detected };
@@ -3334,12 +3358,12 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     );
     walk_stick(&mut pad, b, foot_gameplay, context, rs_mouse_held, walk_held);
     if mouse_left {
-        m.minigame_left = [0.0; 2];
-        m.minigame_left_last = None;
+        m.minigame_left = m.pos_stick;
+        m.minigame_left_last = Some(now);
         [pad.left_x, pad.left_y] = m.pos_stick;
         pad.right_x = 0.0;
         pad.right_y = 0.0;
-    } else if in_world && !unlocked && !radial_wheel && context == StickContext::Minigame {
+    } else if in_world && !unlocked && !radial_wheel && (context == StickContext::Minigame || (camera_locked && rs_mouse_held)) {
         let fine = held(0x10);
         let dt = m
             .minigame_left_last
@@ -3358,6 +3382,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
             }
         }
         let (x, y) = normalize_unit_circle(m.minigame_left[0], m.minigame_left[1]);
+        m.minigame_left = [x, y];
         pad.left_x = x;
         pad.left_y = y;
     } else {
@@ -7150,4 +7175,48 @@ fn studio_hf5_bindings_and_camera() {
     assert_eq!(cycle.step(true, true, start), DOWN);
     assert_eq!(cycle.step(true, true, start + Duration::from_millis(90)), DOWN | X);
     assert_eq!(cycle.step(true, true, start + Duration::from_millis(220)), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn v114_binding_parity_backspace_partner_radio_and_defaults() {
+    let def = parse(DEFAULT_BINDINGS_INI).expect("DEFAULT_BINDINGS_INI must parse");
+    assert!(def.lmb_melee);
+
+    let b = parse("B = R\nRB = Q\nDpadRight = E\nVehicleRadio = Q\nLmbMelee = 1\nRT = Mouse1\nLT = Mouse2").unwrap();
+    // Backspace (`0x08`) is ignored in world when B is strictly R, and acts as B in menus.
+    let world_bs = eval_pad(
+        &b, |vk| vk == 0x08, &[], Seat::None, false, false,
+        UiMode::None, PadState::default(), 0, [0.0; 2], GameplayControls::default(),
+    );
+    assert_eq!(world_bs.buttons & B, 0);
+    let menu_bs = eval_pad(
+        &b, |vk| vk == 0x08, &[], Seat::None, false, false,
+        UiMode::Menu, PadState::default(), 0, [0.0; 2], GameplayControls::default(),
+    );
+    assert_eq!(menu_bs.buttons & B, B);
+
+    // Hold E + Q in a vehicle yields RB (does not route Q into vehicle fire / LB).
+    let car_fire_lb = PadLayout::with_routes(&[(11, 8)]);
+    let partner_q = eval_pad(
+        &b, |vk| vk == b'E' || vk == b'Q', &[], Seat::Driver, false, false,
+        UiMode::None, PadState::default(), 0, [0.0; 2],
+        GameplayControls {
+            layout: car_fire_lb,
+            ..Default::default()
+        },
+    );
+    assert_eq!(partner_q.buttons & (RIGHT | RIGHT_SHOULDER), RIGHT | RIGHT_SHOULDER);
+    assert_eq!(partner_q.buttons & LEFT_SHOULDER, 0);
+
+    // Q alone with LB-fire layout must not collapse RB onto LB.
+    let q_alone = eval_pad(
+        &b, |vk| vk == b'Q', &[], Seat::Driver, false, false,
+        UiMode::None, PadState::default(), 0, [0.0; 2],
+        GameplayControls {
+            layout: car_fire_lb,
+            ..Default::default()
+        },
+    );
+    assert_eq!(q_alone.buttons & LEFT_SHOULDER, 0);
 }

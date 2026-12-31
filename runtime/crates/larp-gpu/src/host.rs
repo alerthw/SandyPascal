@@ -23658,7 +23658,7 @@ impl Meter {
 }
 
 /// The game window's title; the frame counters follow it.
-const CAPTION: &str = "SandyPascal Studio • 2.0.0 Beta 3";
+const CAPTION: &str = "SandyPascal Studio • 2.0.0 Beta 3.1";
 
 fn caption_text(fps: f64, ms: f64, draws: f64) -> String {
     format!("{CAPTION} | {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame")
@@ -23716,7 +23716,7 @@ mod caption_tests {
     fn the_title_names_us_and_keeps_the_counters() {
         assert_eq!(
             super::caption_text(22.4, 45.87, 7878.0),
-            "SandyPascal Studio • 2.0.0 Beta 3 | 22 fps 45.9 ms/frame 7878 draws/frame"
+            "SandyPascal Studio • 2.0.0 Beta 3.1 | 22 fps 45.9 ms/frame 7878 draws/frame"
         );
     }
 }
@@ -26433,7 +26433,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("SandyPascal Studio • 2.0.0 Beta 3"),
+            w!("SandyPascal Studio • 2.0.0 Beta 3.1"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

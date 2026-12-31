@@ -1224,19 +1224,42 @@ impl Read {
     /// promise it.) Those that order vertex shading order the index pass of
     /// the mesh draws after them too, which reads what their vertex shaders
     /// read (`crate::meshemu::reads_for_vertices`).
+    /// On GPUs without hardware mesh shaders (Pascal, `!host.mesh_shaders()`)
+    /// or whenever the `meshemu` patch executes mesh shaders via compute
+    /// dispatches (`SYNC_COMPUTE_SHADING`, reading vertex/skinning buffers via
+    /// raw SRV `ACCESS_SHADER_RESOURCE`), widen `SYNC_VERTEX_SHADING |
+    /// SYNC_DRAW` on both sides of global and compute-compatible texture
+    /// barriers and widen `ACCESS_VERTEX_BUFFER` to include
+    /// `ACCESS_SHADER_RESOURCE`. Without this, compute pre-skinning / buffer
+    /// writes race against emulated mesh compute draws and produce flickering
+    /// black polygons on characters and buildings.
     /// Validate the widened access pair in the same pass. Pairs D3D12
     /// refuses in a global barrier keep their syncs and name any access.
-    fn widen(&mut self) {
+    fn widen(&mut self, pascal_mesh: bool) {
+        const VERTEX_STAGE: u32 = SYNC_VERTEX_SHADING | SYNC_DRAW;
+        const ACCESS_VERTEX_BUFFER: u32 = 0x1;
         for g in &mut self.kept {
             #[cfg(feature = "diagnostics")]
             let before = *g;
-            if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
+            if g.sync[1] & SYNC_ALL == 0 && g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
                 g.sync[1] |= SYNC_COMPUTE_SHADING;
             }
-            if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
+            if g.access[1] != ACCESS_NO_ACCESS && g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
                 g.access[1] |= ACCESS_SHADER_RESOURCE;
             }
-            if g.sync[1] & (SYNC_DRAW | SYNC_VERTEX_SHADING) != 0 && crate::meshemu::reads_for_vertices() {
+            if pascal_mesh {
+                for i in 0..2 {
+                    if g.sync[i] & SYNC_ALL == 0 && g.sync[i] & VERTEX_STAGE != 0 {
+                        g.sync[i] |= SYNC_COMPUTE_SHADING;
+                    }
+                    if g.access[i] != ACCESS_NO_ACCESS && g.access[i] & ACCESS_VERTEX_BUFFER != 0 {
+                        g.access[i] |= ACCESS_SHADER_RESOURCE;
+                    }
+                }
+            } else if g.sync[1] & SYNC_ALL == 0
+                && g.sync[1] & VERTEX_STAGE != 0
+                && crate::meshemu::reads_for_vertices()
+            {
                 g.sync[1] |= SYNC_COMPUTE_SHADING;
             }
             #[cfg(feature = "diagnostics")]
@@ -1253,6 +1276,22 @@ impl Read {
         }
         #[cfg(feature = "diagnostics")]
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
+        if pascal_mesh {
+            for t in &mut self.textures {
+                for i in 0..2 {
+                    let compute_compatible = t.access[i] != ACCESS_NO_ACCESS
+                        && (t.access[i] & (ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS) != 0
+                            || (t.access[i] == ACCESS_COMMON
+                                && matches!(t.layout[i], LAYOUT_COMMON | 16 | 24)));
+                    if compute_compatible
+                        && t.sync[i] & SYNC_ALL == 0
+                        && t.sync[i] & VERTEX_STAGE != 0
+                    {
+                        t.sync[i] |= SYNC_COMPUTE_SHADING;
+                    }
+                }
+            }
+        }
     }
 
     /// One texture entry of a group, as a barrier on the texture's host
@@ -1334,7 +1373,9 @@ impl Read {
     /// Finalize the reusable buffers before publishing any layout. The list,
     /// folded preludes and immediate recording all consume these same tuples.
     fn prepare_for_list(&mut self, compute: bool) {
-        self.widen();
+        let pascal_mesh = !compute
+            && crate::host::host().is_some_and(|h| !h.mesh_shaders() || crate::meshemu::patch());
+        self.widen(pascal_mesh);
         dedup_globals(&mut self.kept);
         if compute {
             for global in &mut self.kept {
@@ -3453,13 +3494,67 @@ mod tests {
         for access in [ACCESS_SHADER_RESOURCE, ACCESS_DEPTH_STENCIL_WRITE] {
             read.keep(Global { sync: [SYNC_ALL, SYNC_EXECUTE_INDIRECT], access: [access, ACCESS_INDIRECT_ARGUMENT] });
         }
-        read.widen();
+        read.widen(false);
         assert!(read.orders_indirect);
         assert!(read.kept.iter().all(|g| g.sync == [SYNC_ALL, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING]));
         assert_eq!(read.kept[0].access, [ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE]);
         assert_eq!(read.kept[1].access, [ACCESS_COMMON; 2]);
         #[cfg(feature = "diagnostics")]
         assert_eq!((read.widened, read.any_access), (2, 1));
+    }
+
+    #[test]
+    fn pascal_mesh_widening_orders_compute_skinning_and_expanded_mesh() {
+        let mut r = Read::default();
+        r.kept.push(Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_VERTEX_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, 0x1],
+        });
+        r.kept.push(Global {
+            sync: [SYNC_DRAW, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+        });
+        r.kept.push(FULL);
+        r.textures.push(Texture {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_VERTEX_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ],
+            resource: std::ptr::null_mut(),
+            sub: WHOLE,
+            flags: 0,
+        });
+        r.textures.push(Texture {
+            sync: [SYNC_DRAW, SYNC_VERTEX_SHADING],
+            access: [0x8, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ],
+            resource: std::ptr::null_mut(),
+            sub: WHOLE,
+            flags: 0,
+        });
+        r.widen(true);
+        assert_eq!(
+            r.kept[0],
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, 0x1 | ACCESS_SHADER_RESOURCE],
+            }
+        );
+        assert_eq!(
+            r.kept[1],
+            Global {
+                sync: [SYNC_DRAW | SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+            }
+        );
+        assert_eq!(r.kept[2], FULL);
+        assert_eq!(
+            r.textures[0].sync,
+            [SYNC_COMPUTE_SHADING, SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING]
+        );
+        assert_eq!(
+            r.textures[1].sync,
+            [SYNC_DRAW, SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING]
+        );
     }
 
     #[test]
