@@ -197,7 +197,7 @@ impl Settings {
                     | Target::PerfAlerts
                     | Target::RainFix
                     | Target::GraphicsPreset
-                    | Target::ShadowRendering
+                    | Target::SunShadowTile | Target::MirrorScale | Target::ShadowRendering
             ) {
                 continue;
             }

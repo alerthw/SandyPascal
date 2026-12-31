@@ -12,7 +12,7 @@ mod layout;
 mod tests;
 
 /// The panel's size; it is always the same.
-pub const SIZE: Size = Size::new(1060.0, 630.0);
+pub const SIZE: Size = Size::new(1240.0, 630.0);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsView {

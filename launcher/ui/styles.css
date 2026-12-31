@@ -1352,3 +1352,5 @@ body{background:#0d091a}
 #tools #btn-prepare-shaders{background:linear-gradient(135deg,#ff776c,#c63c98);border-color:#ffffff36;padding:9px 16px;font-weight:600;white-space:nowrap}
 #report #cancel-prepare{background:#9b3048;border-color:#ff8ea544}
 :focus-visible{outline:3px solid #edb8ff;outline-offset:2px}
+
+#tools {max-height:88vh;overflow-y:auto} #cache-path,#cache-status{overflow-wrap:anywhere;font-size:12px;line-height:1.4} #cache-status{color:#ffc995} #cache-drive {min-width:0;max-width:55%}

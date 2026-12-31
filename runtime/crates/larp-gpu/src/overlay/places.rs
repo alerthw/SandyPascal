@@ -352,7 +352,7 @@ mod tests {
             (fit.x as f32 + p.x * fit.scale) / output.size.0 as f32,
             (fit.y as f32 + p.y * fit.scale) / output.size.1 as f32,
         ];
-        let at = (0..640).map(|y| Point::new(100.0, y as f32 + 0.5))
+        let at = (0..640).map(|y| Point::new(280.0, y as f32 + 0.5))
             .find(|&p| view.target(p) == Some(Target::Row(0))).unwrap();
         show_settings(view.clone());
         assert!(settings_point(cursor(at)).is_none());

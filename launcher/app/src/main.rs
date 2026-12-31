@@ -3,6 +3,8 @@
 
 mod ini;
 mod portable;
+mod cache_drive;
+mod mesh_check;
 mod discovery;
 mod language;
 mod updater;
@@ -53,6 +55,7 @@ struct EngineConfig {
     smart_barriers: bool,
     pingpong_scratch: bool,
     audio_lock: bool,
+    tick_hold: bool,
     wasapi_device_ms: u32,
     audio_buffer_ms: u32,
     xma_hold_ms: u32,
@@ -80,9 +83,10 @@ impl Default for EngineConfig {
             heap_scatter: false,
             smart_barriers: true,
             pingpong_scratch: true,
-            audio_lock: true,
+            audio_lock: false,
+            tick_hold: true,
             wasapi_device_ms: 100,
-            audio_buffer_ms: 600,
+            audio_buffer_ms: 150,
             xma_hold_ms: 900,
             dsp_mode: "async".to_owned(),
             title_priority_max: 0,
@@ -219,6 +223,54 @@ fn read_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
     all.into_iter().skip(skip).collect()
 }
 
+// Use the same adapter and translation environment for Play, preflight and both preparation paths.
+fn configure_profile(cmd:&mut Command, paths:&Paths, plan:&portable::Plan, eng:&EngineConfig, playing:bool) -> Result<(),String> {
+    let b = |v: bool| if v { "1" } else { "0" };
+    cmd.env("LARP_LANG", if language::is_english(&paths.local_root) { "en" } else { "ru" })
+        .env("LARP_FSR_PATH", paths.vodka_dir.join("fsr"))
+        .env("LARP_ASYNC_COMPUTE", b(eng.async_compute))
+        .env("LARP_SUBMIT_AHEAD", b(eng.submit_ahead))
+        .env("LARP_DEFER_LISTS", b(eng.defer_lists))
+        .env("LARP_HEAP_SCATTER", b(eng.heap_scatter))
+        .env("LARP_AUDIO_PRIORITY", "1")
+        .env("SP_AUDIO_LOCK", b(eng.audio_lock))
+        .env("LARP_TICK_HOLD", b(eng.tick_hold))
+        .env("LARP_AUDIO_BUFFER_MS", eng.audio_buffer_ms.min(500).to_string())
+        .env("LARP_PC_AUDIO_OPT", "1")
+        .env("LARP_TITLE_PRIORITY_MAX", eng.title_priority_max.to_string())
+        .env("LARP_DISABLE_ECOQOS", b(eng.disable_ecoqos))
+        .env("LARP_DRIVER_CACHE_TRIM", b(eng.driver_cache_trim))
+        .env("LARP_SKIP_SHADOW_MESH", if eng.skip_shadow_mesh=="pascal" {"far"} else {&eng.skip_shadow_mesh})
+        .env("LARP_MNK", "1")
+        .env("LARP_MNK_BINDINGS", &paths.bindings_ini)
+        .env("LARP_PROMPTS", &eng.prompts)
+        .env("LARP_AMBIENT", &eng.ambient)
+        .env("LARP_AMBIENT_CHROMA_SCRUB", b(eng.ambient_chroma_scrub))
+        .env("LARP_RAIN_FIX", b(eng.rain_fix));
+    if !portable::custom(paths) {
+        for key in ["LARP_ASYNC_COMPUTE","LARP_SUBMIT_AHEAD","LARP_DEFER_LISTS","LARP_HEAP_SCATTER","LARP_TITLE_PRIORITY_MAX","LARP_DISABLE_ECOQOS","LARP_SKIP_SHADOW_MESH","LARP_AMBIENT","LARP_DRIVER_CACHE_TRIM"]{
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("LARP_RECOMP_TUPDATE_OPT", "0")
+        .env("LARP_ANIM_LPT_PRIO", "0")
+        .env("LARP_HEAP_GAP", "4096")
+        .env("LARP_ENTRY_BUSY_DIRECT", "1");
+    portable::configure(cmd,paths,plan,playing)?;
+    match eng.pipeline_precompile.trim().to_ascii_lowercase().as_str() {
+        "full" => {
+            cmd.env("LARP_LAZY_PIPELINES", "0")
+                .env("LARP_PRELOAD_NO_DEPTH", "auto");
+        }
+        "lazy" => {
+            cmd.env("LARP_LAZY_PIPELINES", "1")
+                .env("LARP_PRELOAD_NO_DEPTH", "drawn");
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn launch_game(paths: &Paths) -> Result<Value, String> {
     if !find_pids("vodka.exe").is_empty() {
         return Err("Игра уже запущена.".to_owned());
@@ -235,6 +287,8 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
     if !title_exe.exists() {
         return Err(format!("Не найден образ игры: {}", title_exe.display()));
     }
+    cache_drive::validate(&paths.local_root)?;
+    if prepare_state().lock().unwrap_or_else(|e| e.into_inner()).running || !find_pids("meshemu-conv.exe").is_empty() {return Err("Preparation in progress / Идёт подготовка кэша".into());}
     let cache_dir = portable::cache(paths,&plan);
     let data_dir=paths.data_dir();
     saves::backup(&paths.local_root,&data_dir).map_err(|e|format!("Не удалось создать копию сохранений. {e}"))?;
@@ -257,7 +311,6 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
         .map_err(|e| format!("Не удалось создать latest.log: {e}"))?;
     let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
 
-    let b = |v: bool| if v { "1" } else { "0" };
     let mut cmd = Command::new(&vodka_exe);
     cmd.current_dir(&paths.vodka_dir)
         .args(["run"])
@@ -267,51 +320,12 @@ fn launch_game(paths: &Paths) -> Result<Value, String> {
         .env("LARP_CACHE_DIR", &cache_dir)
         .env("LARP_DATA_DIR", &data_dir)
         .env("VODKA_LOG_DIR", &logs_dir)
-        .env("LARP_LANG", if language::is_english(&paths.local_root) { "en" } else { "ru" })
-        .env("LARP_FSR_PATH", paths.vodka_dir.join("fsr"))
-        .env("LARP_ASYNC_COMPUTE", b(eng.async_compute))
-        .env("LARP_SUBMIT_AHEAD", b(eng.submit_ahead))
-        .env("LARP_DEFER_LISTS", b(eng.defer_lists))
-        .env("LARP_HEAP_SCATTER", b(eng.heap_scatter))
-        .env("LARP_AUDIO_PRIORITY", "1")
-        .env("LARP_AUDIO_BUFFER_MS", eng.audio_buffer_ms.min(500).to_string())
-        .env("LARP_PC_AUDIO_OPT", "1")
-        .env("LARP_TITLE_PRIORITY_MAX", eng.title_priority_max.to_string())
-        .env("LARP_DISABLE_ECOQOS", b(eng.disable_ecoqos))
-        .env("LARP_DRIVER_CACHE_TRIM", b(eng.driver_cache_trim))
-        .env("LARP_SKIP_SHADOW_MESH", &eng.skip_shadow_mesh)
-        .env("LARP_MNK", "1")
-        .env("LARP_MNK_BINDINGS", &paths.bindings_ini)
-        .env("LARP_PROMPTS", &eng.prompts)
-        .env("LARP_AMBIENT", &eng.ambient)
-        .env("LARP_AMBIENT_CHROMA_SCRUB", b(eng.ambient_chroma_scrub))
-        .env("LARP_RAIN_FIX", b(eng.rain_fix))
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err))
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
 
-    if !portable::custom(paths) {
-        for key in ["LARP_ASYNC_COMPUTE","LARP_SUBMIT_AHEAD","LARP_DEFER_LISTS","LARP_HEAP_SCATTER","LARP_TITLE_PRIORITY_MAX","LARP_DISABLE_ECOQOS","LARP_SKIP_SHADOW_MESH","LARP_AMBIENT","LARP_DRIVER_CACHE_TRIM"]{
-            cmd.env_remove(key);
-        }
-    }
-    cmd.env("LARP_RECOMP_TUPDATE_OPT", "0")
-        .env("LARP_ANIM_LPT_PRIO", "0")
-        .env("LARP_HEAP_GAP", "4096")
-        .env("LARP_ENTRY_BUSY_DIRECT", "1");
-    portable::configure(&mut cmd,paths,&plan)?;
-    match eng.pipeline_precompile.trim().to_ascii_lowercase().as_str() {
-        "full" => {
-            cmd.env("LARP_LAZY_PIPELINES", "0")
-                .env("LARP_PRELOAD_NO_DEPTH", "auto");
-        }
-        "lazy" => {
-            cmd.env("LARP_LAZY_PIPELINES", "1")
-                .env("LARP_PRELOAD_NO_DEPTH", "drawn");
-        }
-        _ => {}
-    }
+    configure_profile(&mut cmd, paths, &plan, &eng, true)?;
     let child=cmd.spawn().map_err(|e| format!("Ошибка запуска vodka.exe: {e}"))?;
     fs::write(paths.local_root.join("session.json"),child.id().to_string()).map_err(|e|e.to_string())?;
     Ok(json!({ "launched": true, "close_on_launch": eng.close_on_launch }))
@@ -366,6 +380,7 @@ fn start_prepare_shaders(paths: &Paths, raw_mode: &str) -> Result<Value, String>
     for d in [&cache_dir, &data_dir, &logs_dir] {
         fs::create_dir_all(d).map_err(|e| format!("Cannot create {}: {e}", d.display()))?;
     }
+    cache_drive::validate(&paths.local_root)?;
     let mode = normalize_prepare_mode(raw_mode);
     let log_path = logs_dir.join("prepare-shaders.log");
 
@@ -381,7 +396,7 @@ fn start_prepare_shaders(paths: &Paths, raw_mode: &str) -> Result<Value, String>
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW);
-    portable::configure_prepare(&mut cmd, paths, &plan)?;
+    configure_profile(&mut cmd,paths,&plan,&load_engine(paths),false)?;
 
     let mut child = cmd
         .spawn()
@@ -500,13 +515,15 @@ fn start_prepare_shaders(paths: &Paths, raw_mode: &str) -> Result<Value, String>
                         }
                     }
                     let s2 = c2.wait();
+                    let report = mesh_check::verify(&dump_dir,&cache_dir);
+                    push_line(&state, &log_file, report.as_ref().unwrap_or_else(|e|e).clone());
                     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                     st.running = false;
                     st.pid = None;
                     match s2 {
                         Ok(s) if s.success() => {
-                            let msg = "Оффлайн-прекомпиляция (шейдеры + meshemu v12) завершена успешно.".to_owned();
-                            st.ok = Some(true);
+                            st.ok = Some(report.is_ok());
+                            let msg = report.unwrap_or_else(|e|e);
                             st.summary = msg.clone();
                             st.lines.push(msg);
                         }
@@ -526,7 +543,14 @@ fn start_prepare_shaders(paths: &Paths, raw_mode: &str) -> Result<Value, String>
                     return;
                 }
                 Err(e) => {
-                    push_line(&state, &log_file, format!("Предупреждение: не удалось запустить meshemu-conv: {e}"));
+                    let msg = format!("Не удалось запустить meshemu-conv: {e}");
+                    push_line(&state, &log_file, msg.clone());
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.running = false;
+                    st.pid = None;
+                    st.ok = Some(false);
+                    st.summary = msg;
+                    return;
                 }
             }
         }
@@ -534,7 +558,7 @@ fn start_prepare_shaders(paths: &Paths, raw_mode: &str) -> Result<Value, String>
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         st.running = false;
         st.pid = None;
-        let msg = "Оффлайн-прекомпиляция шейдеров завершена успешно.".to_owned();
+        let msg = "Подготовка шейдеров завершена. Этап meshemu пропущен (не требуется или нет дампов).".to_owned();
         st.ok = Some(true);
         st.summary = msg.clone();
         st.lines.push(msg);
@@ -636,6 +660,8 @@ fn handle_api(
         &selected
     } else {paths};
     match cmd {
+        "cache_status" => cache_drive::status(paths,payload["drives"]==true),
+        "cache_select" => cache_drive::start(paths,payload["drive"].as_str().ok_or("Drive")?),
         "language" => language::save(paths,payload),
         "pick_game" => {
             use windows_sys::Win32::UI::Controls::Dialogs::*;
@@ -662,6 +688,7 @@ fn handle_api(
             Ok(json!({ "ok": true }))
         }
         "window_close" => {
+            cache_drive::idle()?;
             *control_flow = ControlFlow::Exit;
             Ok(json!({ "ok": true }))
         }
@@ -713,7 +740,7 @@ fn handle_api(
                 }
             }
             let count=map.len();ini::save_settings(&paths.settings_ini,map)?;
-            Ok(json!({ "saved": count }))
+            Ok(json!({ "saved": count, "f10": ini::parse_settings_ini(&paths.settings_ini) }))
         }
         "save_binding" => {
             let key = payload.get("key").and_then(|v| v.as_str()).ok_or("Нет key")?;
@@ -816,7 +843,7 @@ fn main() {
         cmd.env("LARP_DATA_DIR",p.data_dir()).env("LARP_MNK_BINDINGS",&p.bindings_ini);
         match portable::plan(&p).and_then(|plan| {
             cmd.env("LARP_CACHE_DIR",portable::cache(&p,&plan));
-            portable::configure(&mut cmd, &p, &plan)
+            configure_profile(&mut cmd,&p,&plan,&load_engine(&p),false)
         }) {
             Ok(()) => {
                 for (key, value) in cmd.get_envs() {
@@ -835,6 +862,8 @@ fn main() {
         let p = Paths::detect().active(true);
         let dir = portable::game(&p);
         let run = discovery::validate(&dir).and_then(|()| {
+            cache_drive::validate(&p.local_root)?;
+            if !find_pids("vodka.exe").is_empty() || !find_pids("meshemu-conv.exe").is_empty(){ return Err("Game or converter active".to_string()); }
             let plan = portable::plan(&p)?;
             let cache_dir = portable::cache(&p, &plan);
             let data_dir = p.data_dir();
@@ -850,7 +879,7 @@ fn main() {
                 .env("LARP_CACHE_DIR", &cache_dir)
                 .env("LARP_DATA_DIR", &data_dir)
                 .env("VODKA_LOG_DIR", &logs_dir);
-            portable::configure_prepare(&mut cmd, &p, &plan)?;
+            configure_profile(&mut cmd,&p,&plan,&load_engine(&p),false)?;
             let status = cmd.status().map_err(|e| e.to_string())?;
             if !status.success() {
                 return Err(format!("prepare-shaders exited with {status}"));
@@ -871,6 +900,7 @@ fn main() {
                 if !s2.success() {
                     return Err(format!("meshemu-conv exited with {s2}"));
                 }
+                println!("{}",mesh_check::verify(&dump_dir,&cache_dir)?);
             }
             Ok(())
         });

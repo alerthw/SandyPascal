@@ -30,7 +30,7 @@ foreach($dir in 'launcher','runtime'){
  if($LASTEXITCODE){throw 'Launcher tests failed'}
  cargo build @options
  }else{
- $env:VODKA_BUILD_ID = 'SandyPascal-2.0.0-Studio-Universal'
+ $env:VODKA_BUILD_ID = 'SandyPascal-2.0.0-Beta2-Studio-Universal'
  $flags = @('-C', 'target-cpu=sandybridge', '-C', 'target-feature=-pclmulqdq')
  if($PgoGenerate){$flags += '-C'; $flags += "profile-generate=$PWD/target/pgo-data"}
  elseif($PgoUse){$flags += '-C'; $flags += "profile-use=$PgoUse"; $flags += '-C'; $flags += 'llvm-args=-pgo-warn-missing-function=false'}
@@ -58,7 +58,7 @@ Copy-Item "launcher/target/$flavour/SandyPascal-Launcher.exe" package/SandyPasca
 Copy-Item "launcher/target/$flavour/sandypascal-rpc.exe" package/sp-presence.exe
 if(Test-Path launcher/assets/discord-logo-512.png){Copy-Item launcher/assets/discord-logo-512.png package/assets/}
 Copy-Item "runtime/target/$flavour/vodka.exe" package/runtime/
-Copy-Item runtime/LICENSE,README.md package/
+Copy-Item runtime/LICENSE,README.md,README.ru.md,ATTRIBUTION.md,CHANGELOG.md package/
 # Preserve verified Pascal shader-replace from $Dependencies (do not overwrite with runtime/target/shader-replace)
 if((& ./package/runtime/vodka.exe sp-protocol) -ne 'sp-runtime-1'){throw 'Invalid runtime'}
 if((& ./package/runtime/vodka.exe sp-version) -ne '1.0.8'){throw 'Runtime version mismatch'}

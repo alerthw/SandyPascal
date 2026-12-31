@@ -70,7 +70,7 @@ fn meshemu_policy() -> MeshemuPolicy {
             // Non-mesh GPU selected by universal launcher (GTX 10, RX 400/500, RX 5000):
             // use meshemu proxy automatically on native Windows (opt-in on Wine/Proton).
             "emulated" => {
-                return if crate::host::on_wine() {
+                return if crate::vendor::runs_under_wine() {
                     MeshemuPolicy::ForceOff
                 } else {
                     MeshemuPolicy::ForceOn
@@ -178,7 +178,7 @@ pub(crate) fn proxy_module() -> usize {
             return 0;
         }
         if policy == MeshemuPolicy::Auto {
-            if crate::host::on_wine() {
+            if crate::vendor::runs_under_wine() {
                 let module = load_system32();
                 tracing::info!(
                     loaded_system32 = !module.is_null(),

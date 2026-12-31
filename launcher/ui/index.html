@@ -232,16 +232,23 @@
                     </div>
                     <input type="checkbox" class="ios-switch" id="quick-close-launch" />
                   </label>
+  <div class="prepare-box" id="cache-section">
+    <div class="row-text"><span class="row-title" id="cache-title">Диск кэша</span>
+      <span class="row-desc" id="cache-path"></span></div>
+    <div class="prepare-controls"><select id="cache-drive" aria-label="Cache drive"></select>
+      <button type="button" id="cache-apply">Копировать и выбрать</button></div>
+    <div id="cache-status" role="status"></div>
+  </div>
   <div class="prepare-box">
     <div class="row-text">
       <span class="row-title">Оффлайн прекомпиляция шейдеров</span>
-      <span class="row-desc">Заранее прогревает кэш шейдеров и конвертирует меш-шейдеры (meshemu v12) на SSD без запуска игры</span>
+      <span class="row-desc">Шейдеры, история отрисовки и дампы meshemu. Новые сцены могут потребовать дополнительной компиляции.</span>
     </div>
     <div class="prepare-controls">
       <select id="prepare-mode" aria-label="Режим прекомпиляции">
         <option value="balanced">Баланс (Рекомендуется)</option>
         <option value="fast">Быстро (Только трансляция)</option>
-        <option value="full">Полная (Все пайплайны)</option>
+        <option value="full">Полная (Найденные шейдеры + история)</option>
       </select>
       <button type="button" id="btn-prepare-shaders">Запустить</button>
     </div>

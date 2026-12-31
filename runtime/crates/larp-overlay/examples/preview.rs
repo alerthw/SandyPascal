@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
 
-const VERSION: &str = "0.7.8-beta.4";
+const VERSION: &str = "2.0.0 Beta 2";
 const TABS: [&str; 5] = ["Graphics", "Display", "Controls", "Key bindings", "Advanced"];
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     save("progress-warning", compiling.draw(&theme, scale, 1280.0))?;
 
     let mut perf = PerfView {
-        version: "0.7.8".into(),
+        version: "2.0.0 Beta 2".into(),
         fps: Some(62.0),
         frames_ms: frames(480, &[
             (68, &[41.7]), (222, &[32.4, 35.1, 38.5, 39.2, 38.0, 35.2, 32.0]), (368, &[36.6]),
@@ -91,7 +91,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     for (suffix, ratio) in [("", 1.0), ("-2x", 2.0), ("-4x", 4.0)] {
         perf.frame_generation = (ratio > 1.0).then(|| FrameGeneration {
-            backend: "DLSS".into(), ratio, fps: 62.0 * ratio,
+            backend: "MVFG".into(), ratio, fps: 62.0 * ratio,
         });
         perf.full = None;
         perf.limiter = None;
@@ -112,7 +112,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         tip: Some("Lower the texture quality or upscaling mode".into()), urgent: true,
     });
     save("f9-compact-4x-vram", perf.draw(&theme, scale))?;
-    perf.frame_generation = Some(FrameGeneration { backend: "DLSS".into(), ratio: 2.0, fps: 124.0 });
+    perf.frame_generation = Some(FrameGeneration { backend: "MVFG".into(), ratio: 2.0, fps: 124.0 });
     full.vram = Some(vram());
     perf.limiter = Some(Limiter { tip: Some("Lower the upscaling mode".into()), ..limiter() });
     full.cpu = Some(Cpu { own: 46.0, pc: 93.0, busiest_thread: Some(71.0) });
@@ -245,7 +245,8 @@ fn settings(tab: usize) -> SettingsView {
         "Graphics" => (
             vec![
                 group("Image quality"),
-                step("Upscaling", "DLSS", 1, 4),
+                step("Graphics preset", "Balanced (8 GB)", 7, 10),
+                step("Upscaling", "FSR", 2, 4),
                 step("Upscaling mode", "Quality", 3, 6),
                 Row::Setting(Setting {
                     label: "Sharpness".into(),
@@ -256,7 +257,7 @@ fn settings(tab: usize) -> SettingsView {
                 step("Sharpening filter", "RCAS", 0, 3),
                 setting("Ray Reconstruction", Switch(false)),
                 group("Smoothness and response"),
-                step("Frame generation", "Off", 0, 4),
+                step("Frame generation", "4x", 3, 4),
                 step("NVIDIA Reflex", "On", 1, 3),
                 setting("Reflex Frame Warp", Switch(false)),
                 group("Detail"),
@@ -265,9 +266,8 @@ fn settings(tab: usize) -> SettingsView {
                 slider("Pedestrian density", "100%", 0.8),
                 slider("Traffic density", "100%", 0.8),
             ],
-            "Renders below your screen's resolution and rebuilds a sharp picture from it. \
-             TAAU is the game's own upscaler. DLSS needs an RTX GPU.",
-            "Now, the picture resets once", "DLSS",
+            "Adjusts detail, shadows, water and texture streaming. Editing a profile setting switches to Custom.",
+            "Live and on restart", "Custom",
         ),
         "Display" => (
             vec![

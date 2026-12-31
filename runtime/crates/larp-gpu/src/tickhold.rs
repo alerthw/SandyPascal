@@ -112,6 +112,7 @@ pub(crate) fn enabled() -> bool {
 /// A frame on its way. Every time is in microseconds from one origin.
 #[derive(Clone, Copy, Default, Debug)]
 struct Way {
+    held_us: i64,
     frame: u64,
     /// When its tick began, and had it ready for the render thread (0: did not say).
     began: i64,
@@ -138,6 +139,8 @@ struct Flown {
 
 #[derive(Default)]
 struct Hold {
+    starvation: u8,
+    resume_after: u64,
     ways: VecDeque<Way>,
     flown: VecDeque<Flown>,
     /// How long before the card is free each of the last frames had to
@@ -401,7 +404,32 @@ impl Hold {
         needs.into_iter().rev().find(|&n| n <= usual + STRAY)
     }
 
+    // A stalled Present is not the only failure mode. A hold can itself
+    // starve the graphics queue, lengthening the period used by evenly().
+    fn observe_starvation(&mut self, frame: u64, held: i64, dry: i64, took: i64) {
+        if held >= 16_000 && dry >= 12_000 && dry * 3 >= took {
+            self.starvation = self.starvation.saturating_add(1);
+        } else {
+            self.starvation = 0;
+        }
+        if self.starvation >= 4 {
+            self.starvation = 0;
+            self.resume_after = frame.saturating_add(2 * WINDOW as u64);
+            self.beat = None;
+            self.aim = None;
+            self.rooms.clear();
+            self.periods.clear();
+            self.needs.clear();
+            tracing::warn!(frame, held, dry, "tick hold: graphics queue starved, rebuilding timing history");
+        }
+    }
+
     fn plan(&mut self, frame: u64, now: i64) -> Option<i64> {
+        if frame < self.resume_after {
+            self.aim = None;
+            self.counted = None;
+            return None;
+        }
         self.aim = self.target(frame).map(|at| self.evenly(frame, at));
         self.aim.filter(|&at| at > now).map(|at| at.min(now + self.most()))
     }
@@ -505,7 +533,7 @@ impl Hold {
         let beat = self.aim.take().filter(|aim| (0..OFF_BEAT).contains(&(now - aim)));
         self.beat = Some((frame, beat.unwrap_or(now)));
         let counted = self.counted.take();
-        keep(&mut self.ways, Way { frame, began: now, counted, ..Way::default() }, 16);
+        keep(&mut self.ways, Way { frame, began: now, held_us: held, counted, ..Way::default() }, 16);
     }
 
     fn built(&mut self, frame: u64, now: i64) {
@@ -568,6 +596,7 @@ impl Hold {
             if frames == 1 && self.strays.len() < 1 << 12 {
                 self.strays.push((took - (way.began - ahead.began), took - self.periods.back().copied().unwrap_or(took)));
             }
+            self.observe_starvation(way.frame, way.held_us, dry, took);
             note(&way, least, dry);
             self.lend.done(dry);
             keep(&mut self.periods, took / frames, PERIODS);
@@ -837,6 +866,16 @@ fn spread(mut of: Vec<i64>) -> [f64; 2] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn long_holds_with_idle_gpu_recover_without_a_blocked_present() {
+        let mut h = super::Hold::new(2000);
+        for f in 1..10 { h.observe_starvation(f, 79_000, 400, 112_000); }
+        assert_eq!(h.resume_after, 0);
+        for f in 10..14 { h.observe_starvation(f, 77_700, 65_330, 112_300); }
+        assert!(h.resume_after > 14);
+        assert_eq!(h.plan(14, 100), None);
+        assert!(h.periods.is_empty());
+    }
     use super::*;
 
     struct Title {

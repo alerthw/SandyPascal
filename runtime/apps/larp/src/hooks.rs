@@ -4761,3 +4761,52 @@ mod hybrid38_tests {
         assert_eq!(s[0].load(Ordering::SeqCst), 0);
     }
 }
+
+const GRAPHICS_PRESET_IMAGE: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+/// Caps the title's sun-shadow atlas tiles before the renderer starts.
+pub fn sun_shadow_tile_cap(blake3_hex: &str, base: usize, cap: u32) {
+    if cap == 0 { return; }
+    if !blake3_hex.eq_ignore_ascii_case(GRAPHICS_PRESET_IMAGE) {
+        tracing::warn!("settings: sun_shadow_tile_cap needs the supported title image");
+        return;
+    }
+    // The function at 0x1CE8BB0 reads this table for both cascade atlases.
+    // Setup and frame constants use its result too. Keep mip and alpha
+    // sizing in that function, including its existing half-size floor.
+    let dimensions = [1536u32, 1280, 2048, 4096];
+    let old = dimensions.map(u32::to_le_bytes).concat();
+    let new = dimensions.map(|size| size.min(cap).to_le_bytes()).concat();
+    // SAFETY: the hash identifies the table, and the title has not started.
+    match unsafe { larp_loader::patch(base + 0x063D_EFF8, &old, &new) } {
+        Ok(()) => tracing::info!("settings: sun shadow cascade tile cap {cap} px"),
+        Err(error) => tracing::warn!("settings: sun_shadow_tile_cap not applied: {error}"),
+    }
+}
+pub fn mirror_render_scale_cap(blake3_hex: &str, base: usize, percent: u32) {
+    if percent == 0 { return; }
+    let cap = percent as f32 / 100.0;
+    if !blake3_hex.eq_ignore_ascii_case(GRAPHICS_PRESET_IMAGE) {
+        tracing::warn!("settings: mirror_render_scale_cap needs the supported title image");
+        return;
+    }
+    // Four 28-byte presets. Their first float is the linear scale read
+    // by the mirror dimensions helper at 0x007B4CD0. Keep the other fields
+    // (including the quality-dependent shader selection) byte-for-byte.
+    let stock: [[u32; 7]; 4] = [
+        [0x3f000000, 0x3d4ccccd, 0x3f400000, 0x3ecccccd, 1, 4, 0],
+        [0x3f400000, 0x3d4ccccd, 0x3f800000, 0x3ecccccd, 2, 8, 0x3ea8f5c3],
+        [0x3f800000, 0x3dcccccd, 0x3f800000, 0x3ecccccd, 4, 16, 0x3f28f5c3],
+        [0x3f800000, 0x3e800000, 0x40000000, 0x3ecccccd, 8, 32, 0x3f800000],
+    ];
+    let mut capped = stock;
+    for preset in &mut capped {
+        preset[0] = f32::from_bits(preset[0]).min(cap).to_bits();
+    }
+    let encode = |presets: [[u32; 7]; 4]| presets.into_iter().flatten().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+    // SAFETY: the hash identifies the table, and the title has not started.
+    match unsafe { larp_loader::patch(base + 0x068B_EC10, &encode(stock), &encode(capped)) } {
+        Ok(()) => tracing::info!("settings: mirror render scale capped at {}%", (cap * 100.0).round() as u32),
+        Err(error) => tracing::warn!("settings: mirror_render_scale_cap not applied: {error}"),
+    }
+}

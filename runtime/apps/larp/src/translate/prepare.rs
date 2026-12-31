@@ -888,6 +888,9 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         Ok((counts, start.elapsed().saturating_sub(blocked + history)))
     })?;
 
+    if pipelines && larp_gpu::shader_cache::store_failures() == failures_before {
+        larp_gpu::pipeline::prepare_drawn_history().map_err(anyhow::Error::msg)?;
+    }
     let canaries = drain_canaries(larp_gpu::shader_cache::finish_canaries);
     let failures = larp_gpu::shader_cache::store_failures().saturating_sub(failures_before);
     if total == 0 {

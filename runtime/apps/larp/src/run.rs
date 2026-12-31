@@ -334,6 +334,9 @@ pub fn run(
     let settings = larp_hle::runtime::title().settings_file();
     let evidence = crate::evidence::begin(&settings, false)?;
     larp_hle::settings::load(settings);
+    let (sun_tiles, mirror_percent) = larp_hle::settings::render_caps();
+    crate::hooks::sun_shadow_tile_cap(&hash, image.base(), sun_tiles);
+    crate::hooks::mirror_render_scale_cap(&hash, image.base(), mirror_percent);
     larp_loader::report_crashes();
     if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
         if larp_loader::enable_parachute_guard(&hash, image.base()) {
@@ -452,6 +455,7 @@ pub fn run(
         // SAFETY: image is mapped, imports are bound, and no title thread executes yet.
         match unsafe { tequila_sound::install(image.base(), sound_host) } {
             Ok(()) => {
+                if std::env::var("SP_AUDIO_LOCK").as_deref() == Ok("1") { tequila_sound::stays(true); }
                 println!("sound          tequila-sound active (native XMA2 / Opus / Reverb / endpoint proxy)");
                 let _ = std::thread::Builder::new().name("sp-sound-log".into()).spawn(|| {
                     loop {

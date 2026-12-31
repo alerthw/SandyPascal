@@ -1963,7 +1963,7 @@ unsafe fn feed_slots(
     let radial = in_world && crate::mouselook::radial_wheel_active();
     let cinematic = in_world && crate::vehicle::is_cinematic_camera_active();
 
-    let wheel_dir = if in_world && cfg.wheel_weapon_switch && !unlocked {
+    let wheel_dir = if in_world && cfg.wheel_weapon_switch && !unlocked && !mnk::radio_wheel_active() {
         wheel_pulse().poll_for(now_ms(), cfg)
     } else {
         wheel_pulse().clear();

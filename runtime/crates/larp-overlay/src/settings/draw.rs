@@ -16,7 +16,11 @@ pub(super) fn panel(view: &SettingsView, theme: &Theme, scale: f32, opacity: u32
         info(&mut canvas, theme, view);
     }
     footer(&mut canvas, theme, view);
-    canvas.fill(Rect::new(10.0, 0.0, (SIZE.width - 20.0).max(0.0), 2.0), theme.accent);
+    for i in 0..120 {
+        let k = i as f32 / 119.0;
+        let col = Rgb([255,153,110]).mix(theme.accent, (2.0*k).min(1.0)).mix(Rgb([237,20,127]), (2.0*k-1.0).max(0.0));
+        canvas.fill(Rect::new(10.0+i as f32*10.0, 0.0, 10.0, 3.0), col);
+    }
     canvas.outline(PANEL, 10.0, 1.0, theme.line);
     canvas.finish(10.0)
 }
@@ -31,12 +35,21 @@ fn centred(c: &mut Canvas, rect: Rect, s: &str, style: TextStyle, colour: Rgb) {
 }
 
 fn header(c: &mut Canvas, t: &Theme, view: &SettingsView) {
+    c.rounded(Rect::new(5.0, 5.0, 176.0, FOOT.y - 10.0), 8.0, t.panel);
+    text(c, LOGO.right() + 8.0, LOGO.center().y, "STUDIO", TITLE, t.fg);
+    text(c, EDGE, 74.0, "SandyPascal  /  02", NOTE, t.muted);
+    c.fill(Rect::new(EDGE, 94.0, 126.0, 1.0), t.line_strong);
+    if let Some(tab) = view.tabs.get(view.tab) {
+        text(c, LEAD.x, CLOSE.center().y, &fit(tab, TITLE, CLOSE.x - LEAD.x - 20.0), TITLE, t.fg);
+    }
     widgets::logo(c, t, Point::new(LOGO.x, LOGO.y), LOGO.width);
     for (i, rect) in tabs(view) {
         let colour = if i == view.tab {
-            widgets::accent_slab(c, t, slab(rect));
-            t.on_accent
+            c.rounded(slab(rect), 9.0, t.surface.mix(t.accent, 0.18));
+            c.rounded(Rect::new(rect.x+4.0, rect.y+10.0, 4.0, rect.height-20.0), 2.0, t.accent);
+            t.fg
         } else if view.hover == Some(Target::Tab(i)) {
+            c.rounded(slab(rect), 9.0, t.hover);
             t.fg
         } else {
             t.muted
@@ -69,7 +82,7 @@ fn lead(c: &mut Canvas, t: &Theme, view: &SettingsView) {
         let x = unit_x - 6.0 - measure(&digits, number);
         c.text(Point::new(x, y), &digits, number, t.fg);
         c.text(Point::new(unit_x, y), "FPS", unit, t.muted);
-        width = x - EDGE - 16.0;
+        width = x - LEAD.x - 16.0;
     }
     if let Some(limit) = &view.limiter {
         let mut detail = String::new();
@@ -84,8 +97,8 @@ fn lead(c: &mut Canvas, t: &Theme, view: &SettingsView) {
         }
         let y = if detail.is_empty() { middle } else { middle - 9.5 };
         let colour = if limit.urgent { t.warn } else { t.fg };
-        text(c, EDGE, y, &fit(&limit.headline, TITLE, width), TITLE, colour);
-        text(c, EDGE, middle + 11.5, &fit(&detail, NOTE, width), NOTE, t.muted);
+        text(c, LEAD.x, y, &fit(&limit.headline, TITLE, width), TITLE, colour);
+        text(c, LEAD.x, middle + 11.5, &fit(&detail, NOTE, width), NOTE, t.muted);
     }
 }
 
@@ -104,6 +117,7 @@ fn list(c: &mut Canvas, t: &Theme, view: &SettingsView) {
                     let right = rect.right() - (LABEL_X - rect.x);
                     if *major {
                         c.fill(rule(LABEL_X, rect.y, right), t.line);
+                        c.rounded(Rect::new(LABEL_X-10.0, y-7.0, 3.0, 14.0), 1.5, t.accent);
                     }
                     text(c, LABEL_X, y, &fit(title, style, right - LABEL_X), style, t.fg);
                     let mut y = rect.y + line.note_top;

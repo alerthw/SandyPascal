@@ -418,7 +418,7 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
 pub fn platform(p: &Paths) -> Res<Value> {
     let out = Command::new(p.game_root.join("sp-probe.exe"))
         .arg(game(p))
-        .arg(&p.local_root)
+        .arg(cache_drive::root(&p.local_root).unwrap_or_else(||p.local_root.clone()))
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("sp-probe.exe · {e}"))?;
@@ -559,7 +559,7 @@ pub fn cache(p: &Paths, plan: &Plan) -> PathBuf {
         text(&v["cpu"]),
         text(&v["mesh"])
     );
-    select_cache(&p.local_root, &suffix)
+    cache_drive::root(&p.local_root).unwrap_or_else(||select_cache(&p.local_root, &suffix))
 }
 
 fn select_cache(root: &Path, suffix: &str) -> PathBuf {
@@ -645,38 +645,35 @@ fn create_junction(link: &Path, target: &Path) -> bool {
             return true;
         }
     }
-    if link.exists() || is_reparse_point(&link) {
-        if is_reparse_point(&link) {
-            let _ = Command::new("powershell")
-                .args(["-NoProfile", "-Command", "Remove-Item -LiteralPath $env:SP_LINK -Force"])
-                .env("SP_LINK", &link)
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-        } else if fs::remove_dir(&link).is_err() {
-            let bak = link.with_file_name(format!(
-                "{}.partial-bak",
-                link.file_name().unwrap_or_default().to_string_lossy()
-            ));
-            if bak.exists() {
-                return false;
-            }
-            if fs::rename(&link, &bak).is_err() {
-                return false;
-            }
-        }
-    }
-    // Env vars avoid all cmd.exe quoting bugs (spaces, Cyrillic, &, %, parens).
-    Command::new("powershell")
+    let suffix = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+    let staged = link.with_file_name(format!(".sp-link-{suffix}"));
+    let backup = link.with_file_name(format!(".sp-previous-{suffix}"));
+    let made = Command::new("powershell")
         .args([
             "-NoProfile",
             "-Command",
             "New-Item -ItemType Junction -Path $env:SP_LINK -Target $env:SP_TARGET -ErrorAction Stop | Out-Null",
         ])
-        .env("SP_LINK", &link)
+        .env("SP_LINK", &staged)
         .env("SP_TARGET", &target)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .is_ok_and(|o| o.status.success())
+        .is_ok_and(|o| o.status.success());
+    if !made || !is_reparse_point(&staged) || !matches!((fs::canonicalize(&staged),fs::canonicalize(&target)),(Ok(a),Ok(b)) if a==b) { return false; }
+    // Rename only the entry. Never traverse, clear or delete the directory it points to.
+    let prior_link = is_reparse_point(&link);
+    let exists = prior_link || link.exists();
+    if exists && fs::rename(&link,&backup).is_err() {
+        let _=fs::remove_dir(&staged);
+        return false;
+    }
+    if fs::rename(&staged,&link).is_err() {
+        if exists {let _=fs::rename(&backup,&link);}
+        let _=fs::remove_dir(&staged);
+        return false;
+    }
+    if prior_link && is_reparse_point(&backup) { let _=fs::remove_dir(&backup); }
+    true
 }
 /// Preserves converted `meshemu` shader caches across updates and fresh-folder
 /// extractions without requiring admin rights or copying 80k+ files.
@@ -687,6 +684,7 @@ fn sync_meshemu_cache(vodka_dir: &Path, local_root: &Path, game_root: &Path, use
     if !use_meshemu || !me.is_dir() {
         return;
     }
+    if cache_drive::root(local_root).is_some() { return; }
     let persistent_root = local_root.join("cache");
     let legacy_root = local_root.with_file_name("Vodka-SandyPascal").join("cache");
     let sibling_me = game_root
@@ -784,7 +782,7 @@ pub fn meshemu_conv_paths(p: &Paths, plan: &Plan) -> Option<(PathBuf, PathBuf, P
     if text(&a["mesh"]) != "emulated" {
         return None;
     }
-    sync_meshemu_cache(&p.vodka_dir, &p.local_root, &p.game_root, true);
+    if !p.local_root.join("cache-root.txt").exists(){sync_meshemu_cache(&p.vodka_dir, &p.local_root, &p.game_root, true);}
     let conv = p.vodka_dir.join("meshemu").join("tools").join("meshemu-conv.exe");
     let dump = p.vodka_dir.join("meshemu").join("dump");
     let cache = p.vodka_dir.join("meshemu").join("cache");
@@ -821,12 +819,37 @@ fn check_mesh_files(dir: &Path, plan: &Value) -> Res<bool> {
     Ok(true)
 }
 
-fn apply_audio_plan(cmd: &mut Command, a: &Value) {
-    cmd.env("LARP_XMA_WORKERS", a["xma_workers"].to_string())
-        .env("LARP_AUDIO_DEDICATED_CORE", if a["audio_dedicated_core"] == true { "1" } else { "0" });
+fn pipeline_plan(cmd: &mut Command, a: &Value) {
+    if a["lazy"] == true {
+        cmd.env("LARP_LAZY_PIPELINES", "1")
+            .env("LARP_PRELOAD_NO_DEPTH", text(&a["preload_no_depth"]))
+            .env("LARP_LAZY_DRAWN_REPLAY", if a["legacy"] != true && a["low_pascal"] != true && a["arc_safe"] != true {"1"} else {"0"});
+    }
+}
+
+fn link_selected(p: &Paths, active: bool) -> Res<()> {
+    cache_drive::validate(&p.local_root)?;
+    if !active { return Ok(()); }
+    let selected=cache_drive::root(&p.local_root);
+    let restoring=selected.is_none() && p.local_root.join("cache-root.txt").exists();
+    if selected.is_none() && !restoring {return Ok(());}
+    let root=selected.unwrap_or_else(||p.local_root.with_file_name("Vodka-SandyPascal").join("cache"));
+    for name in ["cache","dump"] {
+        let dst=p.vodka_dir.join("meshemu").join(name);
+        let to=root.join(format!("meshemu-{name}"));
+        fs::create_dir_all(&to).map_err(|e|e.to_string())?;
+        if !create_junction(&dst,&to) || fs::canonicalize(&dst).ok()!=fs::canonicalize(&to).ok() {
+            return Err(format!("Cache link failed: {}",dst.display()));
+        }
+    }
+    Ok(())
 }
 
 fn apply_shader_env(cmd: &mut Command, p: &Paths, a: &Value, use_meshemu: bool, legacy_gpu: bool) -> Res<()> {
+    let eng = super::load_engine(p);
+    let custom = a["scale"] == "F10";
+    pipeline_plan(cmd, a);
+    cmd.env("LARP_PRELOAD_DRAWN_FLOOR_MB", number(&a["preload_drawn_floor_mb"]).max(512).to_string());
     let ambient_live = p.vodka_dir.join("ambient-live.txt");
     if ambient_live.is_file() {
         cmd.env("LARP_AMBIENT_LIVE", &ambient_live);
@@ -837,13 +860,13 @@ fn apply_shader_env(cmd: &mut Command, p: &Paths, a: &Value, use_meshemu: bool, 
         .env("SP_LUID", text(&a["gpu"]["luid"]))
         .env("LARP_LEGACY_BARRIERS", if legacy_gpu { "1" } else { "0" })
         .env("LARP_MESHEMU", if use_meshemu { "1" } else { "0" })
-        .env("LARP_AMBIENT_CHROMA_SCRUB", "1")
+        .env("LARP_AMBIENT_CHROMA_SCRUB", if custom && !eng.ambient_chroma_scrub { "0" } else { "1" })
         .env("LARP_AMBIENT_WHOLE", "1")
         .env("LARP_ADAPTIVE_MIP_LIMITS", "1")
         .env("LARP_ALIAS_TILED_KINDS", "1")
         .env("LARP_MESH_INDEXED", "1")
         .env("LARP_COMPUTE_CONST_TABLES", "1")
-        .env("LARP_ASYNC_COMPUTE", if a["async_compute"] == true { "1" } else { "0" });
+        .env("LARP_ASYNC_COMPUTE", if custom && eng.async_compute && !legacy_gpu && a["arc_safe"] != true { "1" } else { "0" });
     if use_meshemu {
         cmd.env("LARP_MESH_CORNER", "1");
     }
@@ -856,24 +879,17 @@ fn apply_shader_env(cmd: &mut Command, p: &Paths, a: &Value, use_meshemu: bool, 
     Ok(())
 }
 
-pub fn configure_prepare(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
+pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan, playing: bool) -> Res<()> {
     let a = &plan.0;
     let use_meshemu = check_mesh_files(&p.vodka_dir, a)?;
-    sync_meshemu_cache(&p.vodka_dir, &p.local_root, &p.game_root, use_meshemu);
-    let legacy_gpu = a["legacy"] == true;
-    apply_shader_env(cmd, p, a, use_meshemu, legacy_gpu)
-}
-
-pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
-    let a = &plan.0;
-    let use_meshemu = check_mesh_files(&p.vodka_dir, a)?;
-    apply_audio_plan(cmd, a);
-    sync_meshemu_shadows(&p.vodka_dir, &p.settings_ini, use_meshemu);
-    sync_meshemu_cache(&p.vodka_dir, &p.local_root, &p.game_root, use_meshemu);
+    if playing {sync_meshemu_shadows(&p.vodka_dir, &p.settings_ini, use_meshemu);}
+    link_selected(p,use_meshemu)?;
+    if !p.local_root.join("cache-root.txt").exists() {sync_meshemu_cache(&p.vodka_dir, &p.local_root, &p.game_root, use_meshemu);}
     let legacy_gpu = a["legacy"] == true;
     apply_shader_env(cmd, p, a, use_meshemu, legacy_gpu)?;
     let drawn_floor_mb = number(&a["preload_drawn_floor_mb"]).max(512);
-    cmd.env("SP_TELEMETRY", p.local_root.join("status.json"))
+    if playing {cmd.env("SP_TELEMETRY", p.local_root.join("status.json"));}
+    cmd
         // Universal v2.0.0 (PascalVice 0.9.22 + SandyPascal) active runtime flags
         .env("LARP_SWAP_BUFFERS", "3")
         .env("LARP_PRESENT_QUEUE", "1")
@@ -908,12 +924,6 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
             cmd.env("LARP_ONE_QUEUE", "1");
         }
         cmd.env("LARP_KEPT_MIPS_MB", a["kept_mips_mb"].to_string());
-        if a["lazy"] == true {
-            cmd.env("LARP_LAZY_PIPELINES", "1");
-            if !legacy_gpu && a["low_pascal"] != true && a["arc_safe"] != true {
-                cmd.env("LARP_LAZY_DRAWN_REPLAY", "1");
-            }
-        }
         cmd.env("LARP_PRELOAD_NO_DEPTH", text(&a["preload_no_depth"]));
         cmd.env("LARP_SKIP_SHADOW_MESH", "off");
         cmd.env("LARP_PIPELINE_WORKERS", a["workers"].to_string())
@@ -962,7 +972,7 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan) -> Res<()> {
         } else {
             cmd.env("LARP_RESOLUTION", text(&a["resolution"]));
         }
-        if p.vodka_dir.join("fsr").is_dir() {
+        if playing && p.vodka_dir.join("fsr").is_dir() {
             seed_upscaler_defaults(&p.settings_ini, text(&a["scale"]));
         }
     }
@@ -1018,19 +1028,11 @@ pub fn clear_dstorage(p: &Paths) -> Res<Value> {
         return Err("Сначала закройте игру.".into());
     }
     let mut removed = 0usize;
-    let mut targets: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = fs::read_dir(p.local_root.join("cache")) {
-        for entry in entries.flatten() {
-            let ds = entry.path().join("dstorage");
-            if ds.is_dir() {
-                targets.push(ds);
-            }
-        }
-    }
-    let legacy_ds = p.local_root.with_file_name("Vodka-SandyPascal").join("cache").join("dstorage");
-    if legacy_ds.is_dir() {
-        targets.push(legacy_ds);
-    }
+    cache_drive::validate(&p.local_root)?;
+    let root = cache(p, &plan(p)?);
+    let dst = root.join("dstorage");
+    if is_reparse_point(&dst) || is_reparse_point(&root) {return Err("Unexpected junction".into());}
+    let targets = [dst].into_iter().filter(|entry|entry.is_dir());
     for dir in targets {
         fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         removed += 1;
@@ -1109,18 +1111,18 @@ fn selected_gpu_errors_and_audio_settings_follow_the_actual_plan() {
         {"id":"nvidia","name":"GTX 1070 Ti","vendor":4318,"dx12":true,"wave":true,"sm":104,"mesh":false,"lanes":32,"max_lanes":32,"vram":8059}
     ]});
     let mut c = json!({"gpu":"nvidia","cpu":"auto","mode":"custom","mesh":"auto"});
-    for (cores,threads,xma,dedicated) in [(4,4,"2","0"),(4,8,"3","0"),(6,12,"4","0"),(8,16,"4","0")] {
+    for (cores,threads) in [(4,4),(4,8),(6,12),(8,16)] {
         h["cores"]=json!(cores);
         h["threads"]=json!(threads);
         for mode in ["auto","custom"] {
             c["mode"]=json!(mode);
             let a=derive(&h,&c).unwrap();
             let mut cmd=Command::new("unused");
-            apply_audio_plan(&mut cmd,&a);
+            pipeline_plan(&mut cmd,&a);
             let env: std::collections::HashMap<_,_> = cmd.get_envs().map(|(k,v)|
                 (k.to_str().unwrap().to_ascii_uppercase(),v.unwrap().to_str().unwrap())).collect();
-            assert_eq!(env["LARP_XMA_WORKERS"],xma);
-            assert_eq!(env["LARP_AUDIO_DEDICATED_CORE"],dedicated);
+            assert_eq!(env["LARP_LAZY_PIPELINES"],"1");
+            assert_eq!(env["LARP_LAZY_DRAWN_REPLAY"],"1");
         }
     }
     let mut incomplete=h["gpus"][1].clone();
@@ -1319,4 +1321,21 @@ fn v112_seed_upscaler_defaults_unlocks_f10_and_preserves_user_choices() {
     assert_eq!(rows2.iter().find(|r| r.key == "upscaler_mode").unwrap().value, "balanced");
 
     let _ = fs::remove_dir_all(&dir);
+}
+#[test]
+fn switching_junction_never_removes_cache_files() {
+    let home=std::env::temp_dir().join(format!("sp-link-{}",std::process::id()));
+    fs::create_dir(&home).unwrap();
+    let link=home.join("cache");
+    let (a,b)=(home.join("первый"),home.join("second"));
+    for path in [&a,&b] {fs::create_dir(path).unwrap();fs::write(path.join("test"),path.to_string_lossy().as_bytes()).unwrap();}
+    for target in [&a,&b,&a] {
+        assert!(create_junction(&link,target));
+        assert_eq!(fs::canonicalize(&link).unwrap(),fs::canonicalize(target).unwrap());
+        assert_eq!(fs::read(link.join("test")).unwrap(),target.to_string_lossy().as_bytes());
+        assert!(a.join("test").exists() && b.join("test").exists());
+    }
+    assert!(is_reparse_point(&link));
+    fs::remove_dir(&link).unwrap();
+    fs::remove_dir_all(home).unwrap();
 }

@@ -207,6 +207,17 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
     let text = to.map_or("default", |i| def.choices[i].text);
+    if def.target == Target::GraphicsPreset {
+        let preset_id = to.map_or("custom", |i| def.choices[i].text);
+        if let Err(e) = presets::apply(s, preset_id) {
+            s.menu.report(Err(format!("{} ({e})", larp_overlay::tr("Preset could not be saved", "Не удалось сохранить пресет"))), "");
+            return;
+        }
+        let label = catalog::words(def.key).label;
+        let value = catalog::choice(def.key, preset_id);
+        s.menu.report(Ok(()), &format!("{label}: {value}"));
+        return;
+    }
     if let Err(e) = save_choice(&s.path, &mut s.file, def, text) {
         // Roll back any live preview to the last saved choice.
         if previews(def) {
@@ -222,18 +233,15 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         return;
     }
     opt.wanted = to;
-    if def.target == Target::GraphicsPreset {
-        let preset_id = to.map_or("custom", |i| def.choices[i].text);
-        presets::apply(s, preset_id);
-        let label = catalog::words(def.key).label;
-        let value = catalog::choice(def.key, preset_id);
-        s.menu.report(Ok(()), &format!("{label}: {value}"));
-        return;
-    }
     if def.target == Target::RawReflections {
         crate::settings::note_raw(opt);
     }
     if presets::is_preset_key(def.key) {
+        if let Some(preset) = s.opts.iter_mut().find(|p| p.def.key == "graphics_preset") {
+            preset.wanted = preset.def.choice_index("custom");
+            preset.running = preset.wanted;
+            let _ = std::fs::write(s.path.with_file_name("settings-preset.txt"), "custom");
+        }
         presets::save_custom_snapshot(&s.path, &s.opts);
     }
     larp_gpu::settings_applied();

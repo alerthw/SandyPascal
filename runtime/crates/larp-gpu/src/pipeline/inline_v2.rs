@@ -307,6 +307,8 @@ pub(super) fn legacy_pass() -> blake3::Hash {
     let crlf = source.contains("\r\n");
     let s = source
         .replace("\r\n", "\n")
+        // Public export only, outside the legacy translator.
+        .replace("\npub use make::prepare_drawn_history;\n", "")
         .replace("pub(crate) mod rr_raw;\n", "")
         .replace(
             "super::inline_v2::legacy_pass()",

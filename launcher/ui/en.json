@@ -246,7 +246,7 @@
   "Пропуск дальних каскадов теней для GTX Pascal": "Skip distant shadow cascades on Pascal",
   "Обрезка NVIDIA DXCache": "Trim NVIDIA DXCache",
   "Прогрев и очистка холодных страниц кэша драйвера": "Warm and trim cold driver cache pages",
-  "Звук и приоритеты потоков": "Audio & thread priorities",
+  "Звук и приоритеты потоков": "Audio and thread priorities",
   "Блокировка аудио-потоков (Audio Lock)": "Audio Lock",
   "Защита звука от заиканий при нагрузке CPU": "Reduce audio dropouts under CPU load",
   "Отключить Windows EcoQoS": "Disable Windows EcoQoS",
@@ -387,5 +387,15 @@
   "Пресет освещения (День / Ночь)": "Lighting Preset (Day / Night)",
   "Живой пресет непрямого света ambient-live.txt": "Live indirect lighting preset from ambient-live.txt",
   "День / Интерьер": "Day / Indoor",
-  "Ночь / Контраст": "Night / Contrast"
+  "Ночь / Контраст": "Night / Contrast",
+  "Регулирует задержку перед игровым тиком. Для сравнения отключите и перезапустите игру.": "Controls the delay before a game tick. Disable and restart to compare pacing.",
+  "Удержание игрового тика": "Tick hold",
+  "Включает коррекцию отрисовки дождя": "Applies the rain rendering correction.",
+  "Шейдеры, история отрисовки и дампы meshemu. Новые сцены могут потребовать дополнительной компиляции.": "Prepares shaders, recorded draws and meshemu dumps. New scenes may require additional compilation.",
+  "Полная (Найденные шейдеры + история)": "Full (discovered shaders and history)",
+  "Auto подбирает режим для видеокарты. Full загружает всю историю, иногда более 100 000 вариантов. Lazy ускоряет старт.": "Auto selects a mode for this GPU. Full loads the entire history, sometimes over 100,000 variants. Lazy starts faster.",
+  "Параметры автоматического профиля заблокированы. Для их изменения выберите пользовательский профиль.": "Automatic settings are locked. Choose a custom profile to edit them.",
+  "Запас декодированных данных. Автоматический профиль использует 150 мс.": "Decoded audio buffer. Automatic mode uses 150 ms.",
+  "Диск кэша": "Cache drive",
+  "Копировать и выбрать": "Copy and switch"
 }

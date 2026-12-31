@@ -154,6 +154,8 @@ pub enum Target {
     /// Live sun shadow cascade culling (`larp_gpu::set_live_shadow_rendering`):
     /// 0 all, 1 near (2 cascades), 2 off, 3 close (1 cascade).
     ShadowRendering,
+    SunShadowTile,
+    MirrorScale,
 }
 
 /// One of the pad's sticks ([`Target::StickSensitivity`], [`Target::StickCurve`]).
@@ -210,6 +212,7 @@ impl Target {
             Target::PerfOverlay => Some("off"),
             Target::ColorFilter => Some("0%"),
             Target::StickCurve(_) => Some("linear"),
+            Target::SunShadowTile | Target::MirrorScale => Some("stock"),
             Target::GraphicsPreset => Some("custom"),
             Target::ShadowRendering => Some("all"),
             Target::DrawScale
@@ -270,7 +273,7 @@ impl Target {
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
             | Target::GraphicsPreset
-            | Target::ShadowRendering => false,
+            | Target::SunShadowTile | Target::MirrorScale | Target::ShadowRendering => false,
         }
     }
 }
@@ -1083,6 +1086,18 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "sun_shadow_tile_cap", page: Page::Picture, label: "Sun shadow tile cap",
+        about: "Maximum size of a sun cascade tile. Stock uses the title's original sizes.",
+        target: Target::SunShadowTile, choices: &[c("512", 512.0), c("768", 768.0), c("1024", 1024.0), c("1280", 1280.0), c("stock", 0.0)],
+        when: When::Start("shadow atlas sizing is patched before the title starts"), env: None,
+    },
+    Setting {
+        key: "mirror_render_scale_cap", page: Page::Picture, label: "Mirror resolution cap",
+        about: "Maximum mirror render scale per axis. Stock uses the game's presets.",
+        target: Target::MirrorScale, choices: &[c("20%", 20.0), c("25%", 25.0), c("30%", 30.0), c("35%", 35.0), c("50%", 50.0), c("stock", 0.0)],
+        when: When::Start("mirror sizing is patched before the title starts"), env: None,
     },
     Setting {
         key: "shadow_rendering",

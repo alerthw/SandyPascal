@@ -734,7 +734,7 @@ fn mvfg_scale_override() -> Option<[f32; 2]> {
     static OVERRIDE: OnceLock<Option<[f32; 2]>> = OnceLock::new();
     *OVERRIDE.get_or_init(|| {
         let raw = std::env::var("LARP_MVFG_SCALE").ok()?;
-        let s = raw.trim();
+        let s = raw.trim().strip_prefix("px:").unwrap_or(raw.trim());
         let pair = if let Some((a, b)) = s.split_once(',') {
             [a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?]
         } else {

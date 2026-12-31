@@ -68,27 +68,20 @@ pub(super) fn right(c: &mut Canvas, x: f32, y: f32, text: &str, style: TextStyle
 }
 
 fn rate(c: &mut Canvas, t: &Theme, r: Rect, displayed: f32, real: Option<f32>) {
-    let units = TextStyle::new(Face::ItalicBold, 16.0);
-    let number = TextStyle::new(Face::Bold, 22.0);
-    let label = TextStyle::new(Face::Bold, 13.5);
-    let digits = |fps: f32| format!("{:.0}", fps.clamp(0.0, 9999.0));
-    let real = real.map(digits);
-    let side = real.as_ref().map_or(0.0, |value| {
-        measure(value, number) + 5.0 + measure(crate::tr("real FPS", "натив. FPS"), label)
-    });
-    let available = r.width - 8.0 - side.max(measure("FPS", units));
-    let displayed = digits(displayed);
-    let mut style = TextStyle::new(Face::ItalicBlack, 50.0);
-    style.size *= (available / measure(&displayed, style)).min(1.0);
-    let x = left(c, r.x, r.center().y - 0.5, &displayed, style, t.fg) + 8.0;
-    if let Some(value) = real {
-        left(c, x, r.y + 8.5, "FPS", units, t.muted);
-        // Both runs share the baseline of the lower line in the mock.
-        let base = r.bottom() - 6.0;
-        let advance = c.text(Point::new(x, base), &value, number, t.fg);
-        c.text(Point::new(x + advance + 5.0, base), crate::tr("real FPS", "натив. FPS"), label, t.muted);
-    } else {
-        left(c, x, r.bottom() - 10.0, "FPS", units, t.muted);
+    let width = if real.is_some() { (r.width - 10.0) / 2.0 } else { r.width };
+    let label = TextStyle::new(Face::SemiBold, 12.0);
+    for (i, fps) in [Some(displayed), real].into_iter().enumerate() {
+        let Some(v) = fps else { continue };
+        let x = r.x + i as f32 * (width + 10.0);
+        let colour = if i == 0 { t.accent } else { t.ok };
+        c.rounded(Rect::new(x, r.y, width, r.height), 7.0, t.panel.mix(colour,0.09));
+        let caption = if i == 1 { crate::tr("REAL FPS", "ИГРА FPS") }
+            else if real.is_some() { crate::tr("DISPLAY FPS", "ЭКРАН FPS") } else { "FPS" };
+        left(c,x+9.0,r.y+10.0,caption,label,colour);
+        let number = format!("{:.0}",v.clamp(0.0,9999.0));
+        let mut style = TextStyle::new(Face::ItalicBlack, (r.height-16.0).clamp(18.0,34.0));
+        style.size *= ((width-18.0)/measure(&number,style)).min(1.0);
+        left(c,x+9.0,r.center().y+7.0,&number,style,t.fg);
     }
 }
 

@@ -618,6 +618,9 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "SwitchShoulder", aliases: &["switch_shoulder"], label: "Switch Shoulder (Aiming)", about: "Native PC camera shoulder swap while aiming on foot without jumping (requires NativeActions=1).", default_text: "X" },
     ControlMeta { key: "Dive", aliases: &["dive"], label: "Swim Dive (Native)", about: "Native PC underwater dive key while swimming (requires NativeActions=1).", default_text: "Ctrl" },
     ControlMeta { key: "VehicleAim", aliases: &["vehicle_aim"], label: "Vehicle Drive-By Aim", about: "Native PC car/boat drive-by aim without braking or opening Weapon Wheel (requires NativeActions=1).", default_text: "Mouse2" },
+    ControlMeta { key: "CameraNext", aliases: &["camera_next", "NextCamera"], label: "Next Camera Distance", about: "GTA V style 1-key camera distance toggle (synthesizes Quick Nav Down + X cleanly on foot and in vehicles).", default_text: "V" },
+    ControlMeta { key: "VehicleRadio", aliases: &["vehicle_radio"], label: "Vehicle Radio Menu", about: "Open/hold the radio wheel ONLY in vehicles (mouse wheel scrolls stations; Q stays Cover on foot).", default_text: "Q" },
+    ControlMeta { key: "LeftStickMouse", aliases: &["left_stick_mouse"], label: "Mouse -> Left Stick", about: "Hold for a steady 360-degree Left Stick with mouse (dual-stick lockpicking / balancing minigames).", default_text: "Mouse5" },
     ControlMeta { key: "RightStickMouse", aliases: &["right_stick_mouse"], label: "Mouse -> Right Stick", about: "Hold under NativeAim=1 for a steady 360-degree Right Stick with mouse (hotwiring/lockpicking/fishing).", default_text: "Alt" },
     ControlMeta { key: "LookUp", aliases: &[], label: "Right Stick Up (Minigame)", about: "Keyboard Right Stick up fallback. Hold the mouse right-stick modifier (default Alt) for full WASD in vehicles.", default_text: "I" },
     ControlMeta { key: "LookDown", aliases: &[], label: "Right Stick Down (Minigame)", about: "Keyboard Right Stick down fallback (hotwiring/lockpicking).", default_text: "K" },
@@ -679,6 +682,9 @@ LS = Ctrl
 RS = C, Mouse3
 Menu = Esc
 View = V
+CameraNext = V
+VehicleRadio = Q
+LeftStickMouse = Mouse5
 DpadUp = Up
 DpadDown = Down
 DpadLeft = Left
@@ -765,6 +771,10 @@ struct Bindings {
     /// Buttons needing filtered keys when no driving action claims them.
     land_literals: Vec<u8>,
     boat_literals: Vec<u8>,
+    camera_next: u8,
+    vehicle_radio: u8,
+    left_stick_mouse: u8,
+    lmb_melee: bool,
     horn: u8,
     /// Aircraft yaw left / right keys (`Seat::AircraftPilot` -> `X` / `B`; default Q / E).
     aircraft_yaw_left: u8,
@@ -1279,6 +1289,7 @@ impl Bindings {
 
     fn same_keys(&self, stock: &Self) -> bool {
         let single = |b: &Self| [
+            b.camera_next, b.vehicle_radio, b.left_stick_mouse,
             b.horn, b.handbrake, b.aircraft_yaw_left, b.aircraft_yaw_right, b.aircraft_gear,
             b.right_stick_mouse, b.native_actions.headlights, b.native_actions.quick_throw,
             b.native_actions.switch_shoulder, b.native_actions.dive, b.native_actions.vehicle_aim,
@@ -1340,6 +1351,10 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         handbrake: 0x20,
         land_literals: Vec::new(),
         boat_literals: Vec::new(),
+        vehicle_radio: 0,
+        camera_next: 0,
+        left_stick_mouse: 0,
+        lmb_melee: true,
         horn: b'N',
         aircraft_yaw_left: STOCK_AIRCRAFT_YAW[0],
         aircraft_yaw_right: STOCK_AIRCRAFT_YAW[1],
@@ -1532,6 +1547,25 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         }
         if out.eq_ignore_ascii_case("AircraftFire") {
             b.aircraft_fire = single()?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("VehicleRadio") || out.eq_ignore_ascii_case("vehicle_radio") {
+            b.vehicle_radio = single()?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("CameraNext")
+            || out.eq_ignore_ascii_case("camera_next")
+            || out.eq_ignore_ascii_case("NextCamera")
+        {
+            b.camera_next = single()?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("LeftStickMouse") || out.eq_ignore_ascii_case("left_stick_mouse") {
+            b.left_stick_mouse = single()?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("LmbMelee") || out.eq_ignore_ascii_case("lmb_melee") {
+            b.lmb_melee = flag(input).ok_or_else(err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("RightStickMouse") || out.eq_ignore_ascii_case("right_stick_mouse") {
@@ -2323,6 +2357,15 @@ pub(crate) fn format_binding(control_key: &str) -> String {
     if control_key.eq_ignore_ascii_case("VehicleAim") {
         return fmt_one(b.native_actions.vehicle_aim);
     }
+    if control_key.eq_ignore_ascii_case("VehicleRadio") {
+        return fmt_one(b.vehicle_radio);
+    }
+    if control_key.eq_ignore_ascii_case("CameraNext") {
+        return fmt_one(b.camera_next);
+    }
+    if control_key.eq_ignore_ascii_case("LeftStickMouse") {
+        return fmt_one(b.left_stick_mouse);
+    }
     if control_key.eq_ignore_ascii_case("RightStickMouse") {
         return fmt_one(b.right_stick_mouse);
     }
@@ -2555,6 +2598,8 @@ struct Mouse {
     /// Positional 360-degree virtual stick for Weapon Wheel (`Tab`), `Alt`
     /// (`RightStickMouse`), and locked-camera minigames (hotwiring/lockpicking):
     /// stays rock-steady at its exact angle when the mouse stops moving.
+    camera_cycle: CameraCycle,
+    radio_until: Option<Instant>,
     pos_stick: [f32; 2],
     /// 0 = inactive, 1 = radial wheel, 2 = Alt right-stick, 3 = locked-camera minigame.
     pos_mode: u8,
@@ -2679,6 +2724,11 @@ const PAD_SOURCES: [u32; 16] = [
 
 #[derive(Clone, Copy, Default)]
 struct GameplayControls {
+    unarmed_lmb_melee: bool,
+    camera_cycle_active: bool,
+    camera_cycle_buttons: u32,
+    vehicle_radio_active: bool,
+    radio_wheel_dir: Option<u8>,
     layout: PadLayout,
     shoulder_bound: bool,
     blocked_triggers: [bool; 2],
@@ -2738,7 +2788,7 @@ fn eval_pad(
     // (`CINEMATIC [Esc]`, `MARKERS [Tab][Q]`, `CAMERA 1/2/3 [Space]`); yield
     // Space handbrake and aircraft yaw/shoot overrides so overlay buttons work
     // natively in cars and aircraft while keeping W/S/A/D driving intact.
-    let quick_nav_held = in_world
+    let quick_nav_held = gameplay_controls.camera_cycle_buttons != 0 || in_world
         && b.buttons
             .iter()
             .any(|&(vk, bit)| {
@@ -2799,6 +2849,8 @@ fn eval_pad(
         .iter()
         .filter(|&&(vk, bit)| {
             !(driving_buttons && lean_key(vk))
+                && !(gameplay_controls.vehicle_radio_active && vk == b.vehicle_radio)
+                && !(gameplay_controls.camera_cycle_active && vk == b.camera_next)
                 && !(horn_active && vk == b.horn)
                 && !(handbrake_active && vk == b.handbrake)
                 && !(yaw_left_vk != 0 && vk == yaw_left_vk)
@@ -2868,7 +2920,12 @@ fn eval_pad(
     let mut right_trigger = rt_base;
     if in_world && seat == Seat::None && !radial_wheel && !quick_nav_held {
         (buttons, left_trigger, right_trigger) =
-            gameplay_controls.route(buttons | (sprint_buttons & A), lt_base, rt_base);
+            if gameplay_controls.unarmed_lmb_melee && lt_base == 0.0 && rt_base > 0.0
+                && b.axes[1].iter().any(|&vk| vk == 1 && other_held(vk)) {
+                gameplay_controls.route(buttons | B | (sprint_buttons & A), lt_base, 0.0)
+            } else {
+                gameplay_controls.route(buttons | (sprint_buttons & A), lt_base, rt_base)
+            };
         buttons |= sprint_buttons & !A;
     } else {
         buttons |= sprint_buttons;
@@ -2945,7 +3002,16 @@ fn eval_pad(
     }
 
     // UI input and explicit physical chords bypass gameplay remapping.
-    buttons |= ui_pad.buttons;
+    if gameplay_controls.vehicle_radio_active {
+        buttons |= LEFT;
+        buttons &= !(LEFT_SHOULDER | RIGHT_SHOULDER);
+        match gameplay_controls.radio_wheel_dir {
+            Some(WHEEL_UP) => buttons |= LEFT_SHOULDER,
+            Some(WHEEL_DOWN) => buttons |= RIGHT_SHOULDER,
+            _ => {}
+        }
+    }
+    buttons |= ui_pad.buttons | gameplay_controls.camera_cycle_buttons;
     left_trigger = left_trigger.max(ui_pad.left_trigger);
     right_trigger = right_trigger.max(ui_pad.right_trigger);
     if in_world && b.focus.iter().copied().any(other_held) {
@@ -3082,12 +3148,13 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
                 && (context == StickContext::Inferred
                     || (context == StickContext::Idle && native_eligible
                         && crate::mouselook::camera_locked_for_minigame()))));
-    let pos_mode = positional_mode(
+    let mouse_left = in_world && !unlocked && !radial_wheel && b.left_stick_mouse != 0 && held(b.left_stick_mouse);
+    let pos_mode = if mouse_left { 5 } else { positional_mode(
         radial_wheel && (native_eligible || (!crate::mouselook::installed() && !unlocked && ui == UiMode::None)),
         rs_mouse || (!crate::mouselook::installed() && !unlocked && rs_mouse_held),
         camera_locked,
         context == StickContext::Radio,
-    );
+    ) };
     let positional_stick = pos_mode != 0;
     crate::mouselook::set_stick_routed(native_eligible && positional_stick);
     let native = native_eligible && !positional_stick;
@@ -3160,6 +3227,43 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     // Both workouts and drills expect literal LT/RT even on a remapped layout.
     let on_foot = foot_gameplay && !any_cinematic && !minigame_override && !mode.paired();
     let mut gameplay_controls = GameplayControls::default();
+    let partner_menu = b.buttons.iter().any(|&(vk, bit)| bit == RIGHT && vk != 0 && !(driving && vk == b.horn) && held(vk));
+    let weapon_wheel_key_held = b.buttons.iter().any(|&(vk, bit)| bit == LEFT_SHOULDER && vk != 0 && held(vk));
+    let in_vehicle_radio_seat =
+        in_world && !unlocked && matches!(actual_seat, Seat::Driver | Seat::BoatDriver | Seat::Passenger);
+    let radio_key_held = in_vehicle_radio_seat
+        && !quick_nav
+        && !partner_menu
+        && !any_cinematic
+        && !weapon_wheel_key_held
+        && b.vehicle_radio != 0
+        && held(b.vehicle_radio);
+    if !in_vehicle_radio_seat || quick_nav || partner_menu || weapon_wheel_key_held || ui != UiMode::None {
+        m.radio_until = None;
+    } else if radio_key_held && wheel_key.is_some() {
+        m.radio_until = Some(now + Duration::from_millis(180));
+    }
+    let radio_grace = m.radio_until.is_some_and(|until| now < until);
+    if !radio_grace {
+        m.radio_until = None;
+    }
+    let radio_active = in_vehicle_radio_seat
+        && !quick_nav
+        && !partner_menu
+        && !weapon_wheel_key_held
+        && (context == StickContext::Radio || radio_key_held || radio_grace);
+    RADIO_WHEEL_ACTIVE.store(radio_active, Relaxed);
+    gameplay_controls.camera_cycle_active = in_world && !unlocked && !radial_wheel && !radio_active && b.camera_next != 0;
+    let camera_cycle_buttons = m.camera_cycle.step(
+        gameplay_controls.camera_cycle_active,
+        b.camera_next != 0 && held(b.camera_next),
+        now,
+    );
+    gameplay_controls.camera_cycle_buttons = camera_cycle_buttons;
+    gameplay_controls.vehicle_radio_active = radio_active;
+    gameplay_controls.radio_wheel_dir = if radio_active { wheel_key } else { None };
+    gameplay_controls.unarmed_lmb_melee = on_foot && !camera_locked && b.lmb_melee && held(1)
+        && crate::vehicle::is_unarmed() == Some(true);
     gameplay_controls.aircraft_native_yaw = b.native_actions.enabled
         && seat == Seat::AircraftPilot && crate::native_actions::aircraft_yaw_bound();
     // Menus, quick navigation, F5 and physical pads retain their own icons.
@@ -3204,6 +3308,11 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         gameplay_controls,
     );
     walk_stick(&mut pad, b, foot_gameplay, context, rs_mouse_held, walk_held);
+    if mouse_left {
+        [pad.left_x, pad.left_y] = m.pos_stick;
+        pad.right_x = 0.0;
+        pad.right_y = 0.0;
+    }
     Some(m.triggers.finish(pad, on_foot && !unlocked))
 }
 
@@ -5176,6 +5285,12 @@ pub(crate) mod tests {
                 PadState::default(), 0, [0.0; 2], GameplayControls::default(),
             ).buttons;
             assert_eq!(press(key), VIEW);
+            if b.camera_next == key {
+                let cycle = GameplayControls { camera_cycle_active: true, camera_cycle_buttons: DOWN, ..GameplayControls::default() };
+                let state = eval_pad(&b, |k| k==key, &[ks(key)], Seat::None, false, false, UiMode::None,
+                    PadState::default(), 0, [0.0; 2], cycle);
+                assert_eq!(state.buttons & (VIEW | DOWN), DOWN);
+            }
             if key != b'V' {
                 assert_eq!(press(b'V'), 0);
             }
@@ -6907,4 +7022,61 @@ fn foot_mode_hotkey(key: usize) -> bool {
     let reserved = *RESERVED.get_or_init(|| std::env::var_os("LARP_RESERVE_F5").is_some_and(|v| v == "1"));
     // SAFETY: querying the current modifier state is a plain Win32 call.
     if reserved { key == 0x75 && (unsafe { GetAsyncKeyState(0x10) } < 0) } else { key == 0x74 }
+}
+
+/// 1-key GTA V camera distance toggle (`CameraNext = V`): synthesizes a clean
+/// Quick Navigation `DpadDown` -> `DpadDown + X` -> `DpadDown` chord across
+/// frames so camera switching works reliably even at 15-20 native FPS without
+/// jumping, pulling the handbrake, or opening menus.
+#[derive(Default)]
+struct CameraCycle {
+    was_down: bool,
+    started: Option<Instant>,
+}
+
+impl CameraCycle {
+    fn step(&mut self, active: bool, down: bool, now: Instant) -> u32 {
+        if !active {
+            self.was_down = down;
+            self.started = None;
+            return 0;
+        }
+        let rising = down && !self.was_down;
+        self.was_down = down;
+        if rising && self.started.is_none() {
+            self.started = Some(now);
+        }
+        let Some(t0) = self.started else {
+            return 0;
+        };
+        let ms = now.duration_since(t0).as_millis();
+        if ms < 70 {
+            DOWN
+        } else if ms < 160 {
+            DOWN | X
+        } else if ms < 210 {
+            DOWN
+        } else {
+            self.started = None;
+            0
+        }
+    }
+}
+
+static RADIO_WHEEL_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub(crate) fn radio_wheel_active() -> bool {
+    RADIO_WHEEL_ACTIVE.load(Relaxed)
+}
+
+#[cfg(test)]
+#[test]
+fn studio_hf5_bindings_and_camera() {
+    let b = parse("LmbMelee = 1\nCameraNext = V\nVehicleRadio = Q\nLeftStickMouse = Mouse4").unwrap();
+    assert!(b.lmb_melee);
+    assert_eq!((b.camera_next, b.vehicle_radio, b.left_stick_mouse), (b'V', b'Q', 5));
+    let mut cycle = CameraCycle::default();
+    let start = Instant::now();
+    assert_eq!(cycle.step(true, true, start), DOWN);
+    assert_eq!(cycle.step(true, true, start + Duration::from_millis(90)), DOWN | X);
+    assert_eq!(cycle.step(true, true, start + Duration::from_millis(220)), 0);
 }

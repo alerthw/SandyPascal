@@ -449,7 +449,7 @@
         control.addEventListener('change', async () => {
           opt.value = control.value;
           try {
-            await invoke('save_f10', { updates: { [opt.key]: opt.value } });
+            state.f10=(await invoke('save_f10', { updates: { [opt.key]: opt.value } })).f10;
             showToast(`${title}: ${RU_VAL[opt.value] || opt.value}`);
             renderF10();
           } catch (err) {
@@ -464,7 +464,7 @@
         control.addEventListener('change', async () => {
           opt.value = control.value.trim() || 'default';
           try {
-            await invoke('save_f10', { updates: { [opt.key]: opt.value } });
+            state.f10=(await invoke('save_f10', { updates: { [opt.key]: opt.value } })).f10;
             showToast(`Сохранено: ${title}`);
           } catch (err) {
             showToast(err.message);
@@ -631,14 +631,13 @@
     {
       title: 'Оптимизации GTX Pascal и CPU',
       items: [
-        { k: 'smart_barriers', t: 'Smart Enhanced Barriers', d: 'Фильтрация лишних UAV/RAR-барьеров и точный скоуп переходов', type: 'bool' },
-        { k: 'pingpong_scratch', t: 'Ping-Pong Scratch буферы', d: 'Убирает VS→CS простои на чётных батчах меш-шейдеров', type: 'bool' },
         { k: 'heap_scatter', t: 'GPU Heap Scatter', d: 'Ускорение загрузки буферов', type: 'bool' },
+        { k: 'tick_hold', t: 'Удержание игрового тика', d: 'Регулирует задержку перед игровым тиком. Для сравнения отключите и перезапустите игру.', type: 'bool' },
         { k: 'async_compute', t: 'Async Compute очередь', d: 'Параллельная очередь вычислений', type: 'bool' },
         { k: 'submit_ahead', t: 'Асинхронная отправка (Submit Ahead)', d: 'Упреждающая отправка командных списков', type: 'bool' },
         { k: 'defer_lists', t: 'Многопоточная трансляция (Defer Lists)', d: 'Распараллеливание списков на 8 потоков', type: 'bool' },
-        { k: 'skip_shadow_mesh', t: 'Фильтр теней меш-шейдеров', d: 'Пропуск дальних каскадов теней для GTX Pascal', type: 'select', vals: ['pascal', 'far', 'off', 'all'] },
-        { k: 'pipeline_precompile', t: 'Предкомпиляция шейдеров при старте', d: 'auto: полная на RTX / быстрый старт на Pascal и AMD; full: без компиляции на лету; lazy: быстрый старт', type: 'select', vals: ['auto', 'full', 'lazy'] },
+        { k: 'skip_shadow_mesh', t: 'Фильтр теней меш-шейдеров', d: 'Пропуск дальних каскадов теней для GTX Pascal', type: 'select', vals: ['close', 'far', 'off', 'all'] },
+        { k: 'pipeline_precompile', t: 'Предкомпиляция шейдеров при старте', d: 'Auto подбирает режим для видеокарты. Full загружает всю историю, иногда более 100 000 вариантов. Lazy ускоряет старт.', type: 'select', vals: ['auto', 'full', 'lazy'] },
         { k: 'driver_cache_trim', t: 'Обрезка NVIDIA DXCache', d: 'Прогрев и очистка холодных страниц кэша драйвера', type: 'bool' },
       ],
     },
@@ -646,21 +645,17 @@
       title: 'Звук и приоритеты потоков',
       items: [
         { k: 'audio_lock', t: 'Блокировка аудио-памяти (Audio Lock)', d: 'Удерживает буферы XMA в ОЗУ без сброса в файл подкачки', type: 'bool' },
-        { k: 'wasapi_device_ms', t: 'Аппаратный буфер WASAPI (мс)', d: 'Запас звуковой карты Windows (0% нагрузки CPU, защита от щелчков при фризах; 0 = выкл.)', type: 'select', vals: [0, 40, 64, 80, 100, 120, 160] },
         { k: 'disable_ecoqos', t: 'Отключить Windows EcoQoS', d: 'Запрещает Windows сбрасывать частоты аудио и рендера', type: 'bool' },
-        { k: 'dsp_mode', t: 'Режим DSP-реверберации', d: 'В пользовательском профиле можно выбрать обработку в очереди или в потоке игры', type: 'select', vals: ['async', 'sync'] },
-        { k: 'audio_buffer_ms', t: 'Буфер звука (мс)', d: 'Запас декодированных данных. Автоматический профиль использует 600 мс.', type: 'select', vals: [60, 80, 100, 120, 150, 180, 300, 500] },
-        { k: 'xma_hold_ms', t: 'Запас XMA-декодера (мс)', d: 'Предбуферизация голосовых и мировых потоков', type: 'select', vals: [120, 180, 250, 320, 350, 500, 600] },
+        { k: 'audio_buffer_ms', t: 'Буфер звука (мс)', d: 'Запас декодированных данных. Автоматический профиль использует 150 мс.', type: 'select', vals: [100, 120, 150, 180, 250, 320, 350, 500] },
         { k: 'title_priority_max', t: 'Потолок приоритета игры', d: 'Ограничивает потоки игры, чтобы звук не голодал', type: 'select', vals: [0, 1, 2] },
       ],
     },
     {
       title: 'Картинка SandyPascal и ввод',
       items: [
-        { k: 'rain_fix', t: 'Фикс капель дождя (Rain Fix)', d: 'Исправляет корректный рендер дождя', type: 'bool' },
+        { k: 'rain_fix', t: 'Фикс капель дождя (Rain Fix)', d: 'Включает коррекцию отрисовки дождя', type: 'bool' },
         { k: 'ambient_chroma_scrub', t: 'Подавление цветного шума (Chroma Scrub)', d: 'Чистит вспышки в отражениях на Pascal', type: 'bool' },
         { k: 'ambient', t: 'Базовая яркость Ambient', d: 'Мягкая подсветка тёмных теней без RTGI', type: 'select', vals: ['0.40', '0.50', '0.60', '0.70', '0.80'] },
-        { k: 'mouse_smooth_ms', t: 'Сглаживание мыши (мс)', d: 'Убирает рывки камеры при низком FPS', type: 'select', vals: [0, 6, 8, 12, 16, 20] },
       ],
     },
   ];
@@ -693,7 +688,8 @@
         textDiv.innerHTML = `<span class="row-title">${esc(item.t)}</span><span class="row-desc">${esc(item.d)}</span>`;
 
         const fixed = Object.hasOwn(automatic, item.k);
-        const effective = fixed ? automatic[item.k] : state.engine[item.k];
+        const raw = fixed ? automatic[item.k] : state.engine[item.k];
+        const effective = item.k==='skip_shadow_mesh' && raw==='pascal' ? 'far' : raw;
         let ctrl;
         if (item.type === 'bool') {
           ctrl = document.createElement('input');
@@ -709,6 +705,7 @@
           ctrl.className = 'sp-select';
           const values = [...item.vals];
           const current = effective;
+          if (fixed && !values.includes(current)) values.push(current);
           if (typeof current === 'number' && !values.includes(current)) values.push(current);
           for (const v of values) {
             const o = document.createElement('option');
@@ -822,7 +819,7 @@
       state.engine = data.engine || {};
       if (data.version) {
         const vb = el('ver-badge');
-        if (vb) vb.textContent = 'SP v' + data.version + ' · Studio';
+        if (vb) vb.textContent = 'SP v' + data.version + ' · Beta 2';
         const ud = el('update-desc');
         if (ud) ud.textContent = 'v' + data.version + ' · Проверить на GitHub';
       }
@@ -937,7 +934,37 @@
   fields.game.oninput=()=>{modified=true};
   el('pick-game').onclick=async()=>{try{const path=await invoke('pick_game');if(path){fields.game.value=path;modified=true;el('game-result').textContent='Нажмите «Подтвердить», чтобы проверить выбранную папку.'}}catch(e){el('game-result').textContent=e.message}};
   el('system-card').onclick=openProfile;
-  el('btn-tools').onclick=()=>el('tools').showModal();
+  let cacheTimer;
+  const cacheEn=()=>document.documentElement.lang==='en';
+  async function cacheStatus(drives=true) {
+    clearTimeout(cacheTimer);
+    const st=await invoke('cache_status',{drives});
+    if(drives) {
+      el('cache-title').textContent=cacheEn()?'Cache drive':'Диск кэша';
+      el('cache-path').textContent=st.path;
+      const list=el('cache-drive');
+      list.replaceChildren(new Option(cacheEn()?'Auto (original cache)':'Авто (исходный кэш)','auto'));
+      for(const d of st.drives){
+        const gb=(d.free/1073741824).toFixed(1);
+        list.add(new Option(d.id+':  ·  '+(d.kind||'?')+'  ·  '+gb+' / '+(d.total/1073741824).toFixed(0)+' GiB'+(d.free<12884901888||d.kind==='HDD'?'  ⚠':''),d.id));
+      }
+      list.value=st.current==='auto'?'auto':st.current[0];
+      if(list.selectedIndex<0)list.value='auto';
+    }
+    el('cache-status').textContent=st.message;
+    el('cache-apply').textContent=cacheEn()?'Copy and switch':'Копировать и выбрать';
+    for(const id of ['cache-drive','cache-apply','btn-prepare-shaders','btn-clear-dstorage'])el(id).disabled=st.busy;
+    if(st.busy)cacheTimer=setTimeout(()=>cacheStatus(false).catch(cacheError),1000);
+    else if(!drives)await cacheStatus(true);
+  }
+  function cacheError(e){el('cache-status').textContent=String(e);el('cache-apply').disabled=false;}
+  el('cache-apply').onclick=async()=>{
+    const drive=el('cache-drive').value;
+    if(!confirm(drive==='auto'?(cacheEn()?'Return to the original cache?':'Вернуться к исходному кэшу?'):(cacheEn()?'Copy and verify the cache? The original will be kept. Do not close the launcher.':'Скопировать и проверить кэш? Исходная копия сохранится. Не закрывайте лаунчер.')))return;
+    el('cache-apply').disabled=true;
+    try {await invoke('cache_select',{drive});await cacheStatus(true);}catch(e){cacheError(e);}
+  };
+  el('btn-tools').onclick=()=>{el('tools').showModal();cacheStatus().catch(cacheError);};
   el('close-tools').onclick=()=>el('tools').close();
   el('tools-game').onclick=()=>{el('tools').close();openProfile()};
   const clearDsBtn=el('btn-clear-dstorage');
@@ -990,12 +1017,14 @@
     el('cpu-name').title=h.cpu || cpu;
     const engine=document.querySelector('#panel-engine .panel-sub');
     state.autoAudio = a && c.mode !== 'custom'
-      ? {audio_lock:true, audio_buffer_ms:600, xma_hold_ms:750, dsp_mode:a.dsp_mode, heap_scatter:false}
-      : null;
+      ? {audio_buffer_ms:150, heap_scatter:false, async_compute:!!a.async_compute, submit_ahead:true,
+         defer_lists:true, skip_shadow_mesh:'off', driver_cache_trim:!!a.driver_cache_trim,
+         title_priority_max:a.title_priority_max, disable_ecoqos:true, ambient_chroma_scrub:true, ambient:'auto'}
+      : a && (a.legacy || a.arc_safe) ? {async_compute:false} : null;
     if (state.engine) renderEngine();
     if (engine) engine.textContent = c.mode === 'custom'
       ? 'Ручные настройки применяются при следующем запуске.'
-      : 'Буфер, декодирование и DSP выбирает лаунчер. Для ручной настройки выберите пользовательский профиль.';
+      : 'Параметры автоматического профиля заблокированы. Для их изменения выберите пользовательский профиль.';
     el('hardware').textContent=h.cpu+' · '+h.cores+' ядер / '+h.threads+' потоков · RAM '+h.ram+' МиБ · Windows '+h.os+'\n'+(g?g.name+' · '+g.arch+' · '+g.vram+' МиБ'+(g.bandwidth?' · '+Math.round(g.bandwidth/1000)+' ГБ/с':'')+(g.driver?' · '+g.driver:''):'—')+'\nИгра '+(h.storage[0]?.type||'—')+' · Кэш '+(h.storage[1]?.type||'—')+' · Экран '+h.width+'×'+h.height;
     const tune = a && a.scale !== "F10" ? (' · Subrender ' + (a.subrender || '—') + ' / Thin ' + (a.thin || '—') + ' · Async ' + (a.async_compute === false ? 'off' : 'on') + ' · HS=0') : '';
     el('resolved').textContent=error||('Профиль · CPU '+a.cpu+' · Mesh '+a.mesh+' · '+(a.scale==='F10'?'F10':a.resolution+' · '+a.scale+' ('+(a.scale_num||a.scale)+') · '+a.workers+' PSO')+tune+'\nВозможное ограничение · '+a.limit);

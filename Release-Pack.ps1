@@ -71,10 +71,9 @@ foreach ($line in $shaderLines) {
     if ($actual -ne $hash.ToLowerInvariant()) { throw "Shader hash mismatch for $name" }
 }
 
-$stage = Join-Path $root 'package\release-stage'
-$defTmp = Join-Path $root 'package\release-defaults'
-if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
-if (Test-Path -LiteralPath $defTmp) { Remove-Item -LiteralPath $defTmp -Recurse -Force }
+$buildKey = [guid]::NewGuid().ToString('N')
+$stage = Join-Path $root "package\release-stage-$buildKey"
+$defTmp = Join-Path $root "package\release-defaults-$buildKey"
 New-Item -ItemType Directory -Force -Path `
     (Join-Path $stage 'runtime\mods'), `
     (Join-Path $stage 'runtime\meshemu'), `
@@ -89,6 +88,7 @@ Copy-Item -LiteralPath $FixNvScript -Destination (Join-Path $stage 'Fix-Nvidia-S
 Copy-Item -LiteralPath (Join-Path $root 'runtime\LICENSE') -Destination (Join-Path $stage 'LICENSE') -Force
 Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination (Join-Path $stage 'README.md') -Force
 Copy-Item -LiteralPath (Join-Path $root 'README.ru.md') -Destination (Join-Path $stage 'README.ru.md') -Force
+Copy-Item -LiteralPath (Join-Path $root 'ATTRIBUTION.md') -Destination (Join-Path $stage 'ATTRIBUTION.md') -Force
 Copy-Item -LiteralPath (Join-Path $root 'CHANGELOG.md') -Destination (Join-Path $stage 'CHANGELOG.md') -Force
 
 # Core runtime dependencies
@@ -136,6 +136,7 @@ $mustExist = @(
     'Fix-Nvidia-Shader-Heap-Admin.cmd',
     'README.md',
     'README.ru.md',
+    'ATTRIBUTION.md',
     'CHANGELOG.md',
     'runtime\vodka.exe',
     'runtime\d3d12.dll',
@@ -198,7 +199,11 @@ Write-Host "ZIP SHA256:      $zipSha"
 Write-Host "vodka.exe SHA256:$vodkaSha"
 Write-Host "Launcher SHA256: $launcherSha"
 
-Remove-Item -LiteralPath $stage, $defTmp -Recurse -Force -ErrorAction Ignore
+$packageRoot = [IO.Path]::GetFullPath((Join-Path $root 'package'))
+foreach ($tmp in @($stage,$defTmp)) {
+    if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($tmp)) -ne $packageRoot -or !$tmp.EndsWith($buildKey)) { throw "Unexpected staging directory $tmp" }
+    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction Stop
+}
 
 if ($Upload) {
     if ($ReleaseTitle -and $NotesFile) {

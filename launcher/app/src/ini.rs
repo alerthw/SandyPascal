@@ -26,6 +26,8 @@ pub struct ControlEntry {
 #[allow(dead_code)]
 #[path="../../../runtime/crates/larp-game/src/settings.rs"]
 mod settings;
+#[path="../../../runtime/crates/larp-hle/src/settings/menu/values.rs"]
+mod presets;
 pub const DEFAULTS:&str=include_str!(concat!(env!("OUT_DIR"),"/f10.ini"));
 pub fn parse_settings_ini(path:&Path)->Vec<F10Option>{
     let raw=fs::read_to_string(path).unwrap_or_default();
@@ -51,10 +53,39 @@ pub fn save_settings(path:&Path,mut map:HashMap<String,String>)->Result<(),Strin
     for (k,v) in &map {
         if !rows.iter().any(|r| &r.key==k && r.values.contains(v)){return Err(format!("Недопустимое значение {k}"))}
     }
+    let mut profile = None;
+    if let Some(id) = map.get("graphics_preset").cloned() {
+        let snapshot = path.with_file_name("settings-custom.ini");
+        let custom = parse_settings_ini(&snapshot);
+        let preset = presets::GraphicsPreset::from_id(&id).unwrap_or_default();
+        for r in &rows {
+            if !presets::is_preset_key(&r.key) { continue; }
+            let value = if preset == presets::GraphicsPreset::Custom {
+                custom.iter().find(|v|v.key==r.key).map(|v|v.value.as_str()).unwrap_or("default")
+            } else { presets::preset_value(preset,&r.key) };
+            if r.values.iter().any(|v|v==value) {
+                map.entry(r.key.clone()).or_insert_with(||value.into());
+            }
+        }
+        profile = Some(id);
+    } else if map.keys().any(|k|presets::is_preset_key(k)) {
+        map.insert("graphics_preset".into(),"custom".into());
+        profile=Some("custom".to_owned());
+    }
     if let Some(size)=map.remove("resolution"){
         fs::write(path.with_file_name("resolution.txt"),size).map_err(|e|e.to_string())?;
     }
     if !map.is_empty(){update_ini_keys(path,&map)?;}
+    if let Some(id) = profile {
+        if id=="custom" {
+            let mut snapshot = String::new();
+            for r in parse_settings_ini(path).into_iter().filter(|r|presets::is_preset_key(&r.key)) {
+                snapshot.push_str(&format!("{} = {}\n",r.key,r.value));
+            }
+            fs::write(path.with_file_name("settings-custom.ini"),snapshot).map_err(|e|e.to_string())?;
+        }
+        fs::write(path.with_file_name("settings-preset.txt"),id).map_err(|e|e.to_string())?;
+    }
     Ok(())
 }
 /// Losslessly updates one or more `key = value` entries inside `settings.ini`,
@@ -86,7 +117,12 @@ pub fn update_ini_keys(path: &Path, updates: &HashMap<String, String>) -> Result
     }
     let mut out = lines.join(line_ending);
     out.push_str(line_ending);
-    fs::write(path, out).map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))
+    let tmp=path.with_extension(format!("ini.{}.new",std::process::id()));
+    fs::write(&tmp,out).map_err(|e|e.to_string())?;
+    if fs::read_to_string(path).map_err(|e|e.to_string())? != raw {
+        return Err("Settings changed during save".into());
+    }
+    fs::rename(tmp,path).map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))
 }
 
 pub fn parse_bindings_ini(path: &Path) -> Vec<ControlEntry> {
@@ -165,4 +201,41 @@ fn roundtrip(){
  assert!(opts.iter().any(|r|r.key=="upscaler" && r.value=="fsr"));
  assert!(save_settings(&p,HashMap::from([("resolution".into(),"bad".into())])).is_err());
  fs::remove_file(p).unwrap();fs::remove_file(d.join("resolution.txt")).unwrap();fs::remove_dir(d).unwrap();
+}
+
+#[test]
+fn profile_roundtrip_with_live_preset_table() {
+    let tmp=std::env::temp_dir().join(format!("sp-preset-test-{}",std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+    let ini=tmp.join("settings.ini");
+    fs::write(&ini,"; original\n").unwrap();
+    let set=|key:&str,value:&str|save_settings(&ini,HashMap::from([(key.to_string(),value.to_string())])).unwrap();
+    let get=|key:&str|parse_settings_ini(&ini).into_iter().find(|r|r.key==key).unwrap().value;
+    set("draw_scale","30%");
+    set("graphics_preset","sandypascal_boost");
+    assert_eq!(get("draw_scale"),"20%");
+    assert_eq!(get("shadow_rendering"),"close");
+    set("graphics_preset","custom");
+    assert_eq!(get("draw_scale"),"30%");
+    for file in ["settings.ini","settings-preset.txt","settings-custom.ini"] {fs::remove_file(tmp.join(file)).unwrap();}
+    fs::remove_dir(tmp).unwrap();
+}
+
+#[test]
+fn every_studio_preset_matches_the_live_f10_choices() {
+    let rows = parse_settings_ini(Path::new("missing-default-settings.ini"));
+    let mut checked = 0;
+    let mut invalid = Vec::new();
+    for id in &rows.iter().find(|r|r.key=="graphics_preset").unwrap().values {
+        let Some(profile) = presets::GraphicsPreset::from_id(id) else {continue};
+        checked += 1;
+        for &key in presets::PRESET_KEYS {
+            let text=presets::preset_value(profile,key);
+            if !rows.iter().any(|r|r.key==key && r.values.iter().any(|v| v==text)) {
+                invalid.push((id,key,text));
+            }
+        }
+    }
+    assert_eq!(checked,10);
+    assert!(invalid.is_empty(),"{invalid:?}");
 }

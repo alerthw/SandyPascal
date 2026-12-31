@@ -2486,6 +2486,12 @@ const HOOKS: &[Hooks] = &[Hooks {
             days_since_year: 0x535_1DF0,
         },
         globals: WeatherGlobals {
+            weather_mutex: 0xAB4_5E60,
+            type_count: 0xAB4_5E80,
+            types_ptr: 0xAB4_5EB8,
+            prev_type_idx: 0xAB4_6190,
+            next_type_idx: 0xAB4_6194,
+            type_interp: 0xAB4_6198,
             story_cond_slots: 0x9DF_7A28,
             story_cond_table_ptr: 0x9DF_7A30,
             script_mutex: 0xAAD_44E0,
@@ -2635,6 +2641,12 @@ pub struct WeatherCalls {
 /// Title globals read or updated by `apps/larp/src/weather.rs`, by offset in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct WeatherGlobals {
+    pub weather_mutex: usize,
+    pub type_count: usize,
+    pub types_ptr: usize,
+    pub prev_type_idx: usize,
+    pub next_type_idx: usize,
+    pub type_interp: usize,
     pub story_cond_slots: usize,
     pub story_cond_table_ptr: usize,
     pub script_mutex: usize,

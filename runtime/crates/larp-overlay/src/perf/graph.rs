@@ -149,7 +149,9 @@ pub(super) fn draw(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
         fill.push(Point::new(plot.right() - inset, plot.bottom()));
         fill.push(Point::new(plot.x + inset, plot.bottom()));
         c.polygon(&fill, t.panel.mix(t.accent, 0.2));
-        c.line(&points, 1.8, t.accent);
+        for (line, &ms) in points.windows(2).zip(samples.iter().skip(1)) {
+            c.line(line, 1.8, if ms > 50.0 { t.danger } else if ms > 33.33 { t.warn } else { t.ok });
+        }
 
         let color = spike_color(t);
         let base = y(threshold);

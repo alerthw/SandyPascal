@@ -3508,3 +3508,5 @@ mod shed_tests {
         rebalance(r.translated().unwrap());
     }
 }
+
+pub use make::prepare_drawn_history;

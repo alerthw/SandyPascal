@@ -4149,15 +4149,15 @@ mod device_startup_tests {
         let slot = OnceLock::<Result<(), String>>::new();
         assert!(initialize_once(&slot, || Err(failure(0x8000_4005))).ok().is_none());
         let required = initialize_once(&slot, || panic!("retried failed device creation"));
-        assert_eq!(required, Err("PascalVODKA could not initialize Direct3D 12 (0x80004005)."));
+        assert_eq!(required, Err("SandyPascal Studio could not initialize Direct3D 12 (0x80004005)."));
     }
 
     #[test]
     fn only_the_feature_check_diagnoses_missing_barriers() {
         let mut unsupported = failure(0x887a_0004);
-        assert_eq!(unsupported.startup_message(), "PascalVODKA could not initialize Direct3D 12 (0x887A0004).");
+        assert_eq!(unsupported.startup_message(), "SandyPascal Studio could not initialize Direct3D 12 (0x887A0004).");
         unsupported.missing_barriers = true;
-        assert_eq!(unsupported.startup_message(), "PascalVODKA requires Direct3D 12 enhanced barriers (0x887A0004).");
+        assert_eq!(unsupported.startup_message(), "SandyPascal Studio requires Direct3D 12 enhanced barriers (0x887A0004).");
         assert_eq!(
             failure(0x887e_0003).startup_message(),
             "The D3D12 SDK version configuration of the host exe is invalid. (0x887E0003)"
@@ -23658,7 +23658,7 @@ impl Meter {
 }
 
 /// The game window's title; the frame counters follow it.
-const CAPTION: &str = "PascalVODKA by chea.to / Ausbloke";
+const CAPTION: &str = "SandyPascal Studio • 2.0.0 Beta 2";
 
 fn caption_text(fps: f64, ms: f64, draws: f64) -> String {
     format!("{CAPTION} | {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame")
@@ -23716,7 +23716,7 @@ mod caption_tests {
     fn the_title_names_us_and_keeps_the_counters() {
         assert_eq!(
             super::caption_text(22.4, 45.87, 7878.0),
-            "PascalVODKA by chea.to / Ausbloke | 22 fps 45.9 ms/frame 7878 draws/frame"
+            "SandyPascal Studio • 2.0.0 Beta 2 | 22 fps 45.9 ms/frame 7878 draws/frame"
         );
     }
 }
@@ -26433,7 +26433,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("PascalVODKA by chea.to / Ausbloke"),
+            w!("SandyPascal Studio • 2.0.0 Beta 2"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

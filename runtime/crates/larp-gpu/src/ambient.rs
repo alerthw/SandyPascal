@@ -808,7 +808,7 @@ pub(crate) fn set_knee_live(spec: &str) {
 /// night away from lamps, where the estimate is near nothing.
 fn night_cell() -> &'static AtomicU32 {
     static SET: OnceLock<AtomicU32> = OnceLock::new();
-    SET.get_or_init(|| AtomicU32::new(parse_factor(&std::env::var("LARP_AMBIENT_NIGHT").unwrap_or_default(), 0.0, 1.0e6).to_bits()))
+    SET.get_or_init(|| AtomicU32::new(parse_factor(&std::env::var("LARP_AMBIENT_NIGHT").or_else(|_| std::env::var("LARP_AMBIENT_FLOOR")).unwrap_or_default(), 0.0, 1.0e6).to_bits()))
 }
 
 fn night() -> f32 {
@@ -964,7 +964,13 @@ fn set_shape_live(spec: &str) {
 /// outdoors by day the sky is what is reflected.
 fn gloss_cell() -> &'static AtomicU32 {
     static SET: OnceLock<AtomicU32> = OnceLock::new();
-    SET.get_or_init(|| AtomicU32::new(parse_factor(&std::env::var("LARP_AMBIENT_GLOSS").unwrap_or_default(), 0.0, 1.0e3).to_bits()))
+    SET.get_or_init(|| AtomicU32::new(parse_factor(&std::env::var("LARP_AMBIENT_GLOSS").unwrap_or_else(|_| {
+        // Older profiles used a switch. Route explicit opt-in to the scene-aware limit.
+        match std::env::var("LARP_AMBIENT_REFL").unwrap_or_default().trim() {
+            "1" | "on" | "true" => "32".into(),
+            _ => "0".into(),
+        }
+    }), 0.0, 1.0e3).to_bits()))
 }
 
 pub(crate) fn gloss() -> f32 {

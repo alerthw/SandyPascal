@@ -1,4 +1,16 @@
-# SandyPascal 2.0.0 Beta — PascalVice 0.9.22 Base (VODKA 0.9.1 + meshemu v1.5.1) + Full SandyPascal Stack + Offline Shader Precompilation
+# SandyPascal 2.0.0 Beta 2
+
+Local validation build on PascalVice 0.9.22.
+
+- Added a verified cache copy to a selected drive and explicit recovery through Auto.
+- Added recorded draw replay to offline pipeline preparation and checked the meshemu output against dumped pairs.
+- Shared the preset table between Studio and F10. Added a settings sidebar, Russian descriptions, real and displayed FPS, and a frame-time trace.
+- Restored camera, radio, mouse stick controls, weather handling and optional shadow and mirror limits. Added backoff after repeated long tick holds.
+- Existing settings and game saves stay in place. Hardware-specific issues still need retesting.
+
+## Historical release notes
+
+# SandyPascal 2.0.0 Beta — PascalVice 0.9.22 Base (VODKA 0.9.1 + meshemu v1.5.1) + Offline Shader Precompilation
 
 Windows x64 portable update (`SandyPascal-v2.0.0-win64.zip`). Free and open-source (**GPL-3.0-or-later**, see [LICENSE](LICENSE) & [ATTRIBUTION.md](ATTRIBUTION.md)). No game files or copyrighted assets included. Built with full whole-program **Fat LTO** (`lto = "fat"`, `codegen-units = 1`, `CARGO_INCREMENTAL=0`) and Sandy Bridge AVX1 compatibility (`-C target-cpu=sandybridge -C target-feature=-pclmulqdq`).
 

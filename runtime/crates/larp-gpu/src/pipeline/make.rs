@@ -2120,6 +2120,39 @@ fn select_lazy(
 /// creations do. Lazy replay uses exact mask history. Optional predictions
 /// add only bounded base keys before loading any shader containers.
 fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressCounts) {
+    launch_list(lazy, replay_drawn, plan, baseline, None);
+}
+
+// In a standalone preparation process, use the same record reconstruction,
+// target sets, quad masks and device as gameplay. Never enumerate undrawn PSOs.
+pub fn prepare_drawn_history() -> Result<(), String> {
+    if crate::shader_cache::offline_warp() { return Ok(()); }
+    let count = prior_draws().len();
+    if count == 0 && prior_quads().is_empty() {
+        println!("PSO history: no recorded draws. New scenes still require gameplay.");
+        return Ok(());
+    }
+    println!("PSO history: {count} previously drawn keys, {} quad masks", prior_quads().len());
+    let (tx, rx) = std::sync::mpsc::channel();
+    launch_list(true, true, Predictions::default(), ProgressCounts::sample(), Some(tx));
+    let (queued, missing) = rx.recv().map_err(|_| "PSO history reader did not complete".to_string())?;
+    wait_until_all_made();
+    super::blobs::startup_drained();
+    super::blobs::end();
+    let c = super::blobs::cache_summary();
+    println!("PSO history: queued={queued} missing_records={missing} loaded={} built={} written={} not_cached={} pending={} failed={}",
+        c.loaded_with_blob,c.made_without,c.written,c.no_blob_from_host+c.not_kept_no_room,c.pending_writes,c.write_failed);
+    if c.write_failed != 0 || c.pending_writes != 0 || c.shader_store_failures != 0 {
+        return Err("Offline pipeline cache writes did not complete".into());
+    }
+    if missing != 0 || queued == 0 {
+        return Err(format!("Incomplete PSO history: {missing} missing shader records, {queued} queued"));
+    }
+    Ok(())
+}
+
+fn launch_list(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressCounts,
+    report: Option<std::sync::mpsc::Sender<(u64,u64)>>) {
     let listing = Listing::begin(&LISTING);
     set_worker_phase(&HOLD, true);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
@@ -2235,6 +2268,9 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
                     && p.graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
                 enqueue(p, variant);
             }
+        }
+        if let Some(tx) = report {
+            let _ = tx.send((queued + variants, without_shader));
         }
         tracing::info!(
             listed = count,

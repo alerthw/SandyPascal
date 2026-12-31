@@ -1888,7 +1888,8 @@ mod tests {
         let ring = [at(&others[0]), at(&first), at(&others[1]), at(&dup), at(&others[2])];
 
         let list = FakeList::new(&ring);
-        assert_eq!(inject_lighting_split(list.addr(), base), (true, false, false));
+        assert_eq!(inject_lighting_split_enabled(list.addr(), base, false), (false, false, false));
+        assert_eq!(inject_lighting_split_enabled(list.addr(), base, true), (true, false, false));
         assert_eq!(list.ring(), [ring[0], ring[1], PART_B_PHASE.addr(), ring[2], ring[3], ring[4]]);
         assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), at(&first));
         assert_eq!(LIGHT_IN_FLIGHT.load(Ordering::Acquire), LIGHT_PART_A | LIGHT_PART_B);
@@ -1912,13 +1913,13 @@ mod tests {
         // and its ring is left alone.
         release_split_part(&LIGHT_IN_FLIGHT, LIGHT_PART_A);
         let next = FakeList::new(&ring);
-        assert_eq!(inject_lighting_split(next.addr(), base), (false, false, false));
+        assert_eq!(inject_lighting_split_enabled(next.addr(), base, true), (false, false, false));
         assert_eq!(next.ring(), ring);
         assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), 0);
 
         // Drained: the next frame splits again.
         release_split_part(&LIGHT_IN_FLIGHT, LIGHT_PART_B);
-        assert_eq!(inject_lighting_split(next.addr(), base), (true, false, false));
+        assert_eq!(inject_lighting_split_enabled(next.addr(), base, true), (true, false, false));
         assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), at(&first));
         assert!(take_split_source(&LIGHT_SRC_PHASE, at(&first)));
         LIGHT_IN_FLIGHT.store(0, Ordering::Release);
@@ -4971,7 +4972,11 @@ extern "system" fn safe_free_phase(mgr: usize, phase: usize) -> u64 {
 /// `phase=1` (`0x15b4aa0`, `dep_sem == 0`, parallel flag set).
 /// Returns `(split_active, three_way_active, four_way_active)`.
 fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
-    if list == 0 || !lighting_split_enabled() {
+    inject_lighting_split_enabled(list, base, lighting_split_enabled())
+}
+
+fn inject_lighting_split_enabled(list: usize, base: usize, enabled: bool) -> (bool, bool, bool) {
+    if list == 0 || !enabled {
         return (false, false, false);
     }
     let want_3way = SPLIT_3WAY_INSTALLED.load(Ordering::Acquire) && lighting_split_3way_enabled();
