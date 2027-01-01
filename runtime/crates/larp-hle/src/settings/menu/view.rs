@@ -65,8 +65,8 @@ fn installed_plugins_note() -> String {
     } else {
         let prefix = larp_overlay::tr("Loaded from runtime/mods/: ", "Найдены в runtime/mods/: ");
         let tail = larp_overlay::tr(
-            ". No XMAS falling-snow assets exist in base 1.0.2.1; hail and winter cycle are built in.",
-            ". В базовой 1.0.2.1 нет ассетов падающего снега; доступен зимний цикл и град.",
+            ". Built-in Snow (Leonida) uses VI-Snow (MIT) — pair with Rain or Drizzle for falling snow.",
+            ". Встроенный «Снег (Леонида)» основан на VI-Snow (MIT) — для снегопада выберите Дождь или Морось.",
         );
         format!("{prefix}{}{tail}", names.join(", "))
     }

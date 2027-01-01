@@ -143,6 +143,9 @@ pub enum Target {
     /// Live free-roam weather override (`larp_hle::settings::weather_override`):
     /// 0 auto (game schedule), 1..=7 real 1.0.2.1 weather kinds.
     WeatherOverride,
+    /// Native `VI-Snow` (MIT) toggle for build 1.0.2.1 (`snow_mode`):
+    /// turns on ground snow (incl. Vice City) and converts rain to falling snow.
+    SnowMode,
     /// When the performance advisor shows alerts or its limiter bar
     /// (`larp_gpu::overlay::advisor::Mode`): 0 off, 1 auto (problems only,
     /// default), 2 always.
@@ -211,6 +214,7 @@ impl Target {
             Target::RainFix => Some("launcher"),
             Target::AmbientPreset => Some("file"),
             Target::WeatherOverride => Some("auto"),
+            Target::SnowMode => Some("off"),
             Target::PanelKey(default) => Some(default),
             Target::PerfAlerts => Some("auto"),
             Target::PerfOverlay => Some("off"),
@@ -272,6 +276,7 @@ impl Target {
             | Target::RainFix
             | Target::AmbientPreset
             | Target::WeatherOverride
+            | Target::SnowMode
             | Target::PanelKey(_)
             | Target::PerfAlerts
             | Target::PerfOverlay
@@ -1391,7 +1396,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "weather_override",
         page: Page::Picture,
         label: "Weather override",
-        about: "Overrides free-roam weather live using game 1.0.2.1 types. Build 1.0.2.1 has winter schedule and hail, not falling snow.",
+        about: "Overrides free-roam weather live using game 1.0.2.1 types. Pair Rain or Drizzle with Snow (Leonida) for snowfall.",
         target: Target::WeatherOverride,
         choices: &[
             c("auto", 0.0),
@@ -1403,6 +1408,16 @@ pub const SETTINGS: &[Setting] = &[
             c("hail", 6.0),
             c("sandstorm", 7.0),
         ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "snow_mode",
+        page: Page::Picture,
+        label: "Snow (Leonida)",
+        about: "Enables the engine's unused snow renderer across Vice City and turns rain into falling snow (VI-Snow, MIT, 1.0.2.1).",
+        target: Target::SnowMode,
+        choices: SWITCH,
         when: When::Now,
         env: None,
     },

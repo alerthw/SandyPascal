@@ -261,6 +261,18 @@ pub fn full_reflections() -> bool {
 static RAIN_FIX: AtomicU8 = AtomicU8::new(0);
 static RAIN_HOOK: AtomicBool = AtomicBool::new(false);
 static WEATHER_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+static SNOW_MODE: AtomicBool = AtomicBool::new(false);
+static SNOW_HOOK: AtomicBool = AtomicBool::new(false);
+
+/// Live native `VI-Snow` toggle selected in F10 -> Mods.
+pub fn snow_mode() -> bool {
+    SNOW_MODE.load(Ordering::Relaxed)
+}
+
+/// Called once at startup if the mapped title image matches `1.0.2.1`.
+pub fn set_snow_hook_available() {
+    SNOW_HOOK.store(true, Ordering::Relaxed);
+}
 
 /// Live free-roam weather override selected in F10 -> Mods (0 = game schedule).
 pub fn weather_override() -> u8 {
@@ -447,6 +459,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::RainFix
         | Target::AmbientPreset
         | Target::WeatherOverride
+        | Target::SnowMode
         | Target::StickSensitivity(_)
         | Target::StickCurve(_)
         | Target::PerfAlerts
@@ -570,6 +583,7 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::AmbientPreset => larp_gpu::ambient::set_lighting_preset(value.map(|v| v as u8)),
         Target::WeatherOverride => WEATHER_OVERRIDE.store(value.map_or(0, |v| (v.round().clamp(0.0, 7.0)) as u8), Ordering::Relaxed),
+        Target::SnowMode => SNOW_MODE.store(value.is_some_and(|v| v >= 0.5), Ordering::Relaxed),
         Target::PanelKey(_) | Target::PanelScale => panels::apply(def, value),
         Target::StickSensitivity(stick) => sticks::set_sensitivity(stick, value.unwrap_or(1.0)),
         Target::StickCurve(stick) => sticks::set_quadratic(stick, value == Some(1.0)),
@@ -609,6 +623,10 @@ fn ours_status(def: &Setting) -> String {
             "Weather override unavailable. Requires the weather hook for build 1.0.2.1.".into()
         }
         Target::WeatherOverride => String::new(),
+        Target::SnowMode if !SNOW_HOOK.load(Ordering::Relaxed) => {
+            "Snow (Leonida) unavailable. Requires game build 1.0.2.1.".into()
+        }
+        Target::SnowMode => String::new(),
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameWarp | Target::FrameWarpReach => larp_gpu::framewarp::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
@@ -1156,6 +1174,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RainFix
             | Target::AmbientPreset
             | Target::WeatherOverride
+            | Target::SnowMode
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
             | Target::PerfAlerts
@@ -1223,6 +1242,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RainFix
             | Target::AmbientPreset
             | Target::WeatherOverride
+            | Target::SnowMode
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
             | Target::PerfAlerts

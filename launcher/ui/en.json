@@ -395,7 +395,7 @@
   "Полная (Найденные шейдеры + история)": "Full (discovered shaders and history)",
   "Auto подбирает режим для видеокарты. Full загружает всю историю, иногда более 100 000 вариантов. Lazy ускоряет старт.": "Auto selects a mode for this GPU. Full loads the entire history, sometimes over 100,000 variants. Lazy starts faster.",
   "Параметры автоматического профиля заблокированы. Для их изменения выберите пользовательский профиль.": "Automatic settings are locked. Choose a custom profile to edit them.",
-  "Запас декодированных данных. Автоматический профиль использует 150 мс.": "Decoded audio buffer. Automatic mode uses 150 ms.",
+  "Запас декодированных данных. Автоматический профиль использует 250 мс.": "Decoded audio buffer. Automatic mode uses 250 ms.",
   "Диск кэша": "Cache drive",
   "Копировать и выбрать": "Copy and switch",
   "Обновите кэш шейдеров для v2.0.0": "Rebuild shader cache for v2.0.0",

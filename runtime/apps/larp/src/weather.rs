@@ -1892,6 +1892,7 @@ fn update_dynamic(t: &At, now: Instant) {
     }
     // SAFETY: still on the title thread, immediately after its dynamic update.
     unsafe { crate::rain::tick() };
+    crate::snow::tick(larp_hle::settings::snow_mode());
 
     unsafe {
         if !weather_tables_ready(t) {
@@ -2072,14 +2073,13 @@ fn update_dynamic(t: &At, now: Instant) {
         let applied_mod = APPLIED_WEATHER_OVERRIDE.load(Ordering::Relaxed);
         if mod_weather == 0 {
             if applied_mod != 0 {
-                APPLIED_WEATHER_OVERRIDE.store(0, Ordering::Release);
                 if on_mission == 0 && active_presets == 0 {
+                    APPLIED_WEATHER_OVERRIDE.store(0, Ordering::Release);
                     t.clear_forced_weather();
                     expect_schedule();
                     tracing::info!("weather: F10 Mods override cleared -> returning to schedule");
                 }
-            }
-            if let Some(why) = release_reason
+            } else if let Some(why) = release_reason
                 && release_weather_lock_on_game_thread(t, why)
                 && let Ok(mut wd) = watchdog().lock()
             {
@@ -2249,6 +2249,90 @@ unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
     }
 }
 
+/// Guards title `0x3eaf1d0(out, hash)` against missing weather hashes (e.g. `0xa8`).
+///
+/// The original calls `0x1cd5210(hash)` and indexes `types_ptr[idx * 0x38 + 0x30]`
+/// without checking `idx < type_count`, causing `0xc0000005` on `-1` (`0x37ffffffc8`).
+/// Leaving `*out = 0` on a miss matches the original function's own zero-init contract.
+const WEATHER_PRESET_LOOKUP_RVA: usize = 0x3EA_F1D0;
+const WEATHER_FIND_INDEX_RVA: usize = 0x1CD_5210;
+const WEATHER_PRESET_PROLOGUE: [u8; 16] = [
+    0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x89, 0xD1, 0xE8, 0x31, 0x60, 0xE2, 0xFD, 0x89,
+];
+static GUARD_FIND_FN: AtomicUsize = AtomicUsize::new(0);
+static GUARD_COUNT_ADDR: AtomicUsize = AtomicUsize::new(0);
+static GUARD_TYPES_ADDR: AtomicUsize = AtomicUsize::new(0);
+
+fn safe_read_bytes<const N: usize>(addr: usize) -> Option<[u8; N]> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if addr == 0 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    let mut got = 0usize;
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            addr as *const core::ffi::c_void,
+            out.as_mut_ptr().cast(),
+            N,
+            &mut got,
+        )
+    };
+    (ok != 0 && got == N).then_some(out)
+}
+
+extern "system" fn hook_weather_preset_from_hash(out: *mut usize, hash: u32) -> usize {
+    if out.is_null() {
+        return 0;
+    }
+    unsafe { *out = 0 };
+    let find_addr = GUARD_FIND_FN.load(Ordering::Acquire);
+    if find_addr == 0 {
+        return 0;
+    }
+    let find: extern "system" fn(u32) -> i32 = unsafe { std::mem::transmute(find_addr) };
+    let idx = find(hash);
+    let count = safe_read_bytes::<4>(GUARD_COUNT_ADDR.load(Ordering::Acquire))
+        .map(u32::from_le_bytes)
+        .unwrap_or(0);
+    let table = safe_read_bytes::<8>(GUARD_TYPES_ADDR.load(Ordering::Acquire))
+        .map(usize::from_le_bytes)
+        .unwrap_or(0);
+    if table == 0 || count > 512 || !u32::try_from(idx).is_ok_and(|i| i < count) {
+        return 0;
+    }
+    let rec = table.wrapping_add(idx as usize * 0x38);
+    let Some(entry_ptr) = safe_read_bytes::<8>(rec + 0x30).map(usize::from_le_bytes) else {
+        return 0;
+    };
+    if entry_ptr == 0 {
+        return 0;
+    }
+    let val = safe_read_bytes::<8>(entry_ptr + 0x08).map(usize::from_le_bytes).unwrap_or(0);
+    unsafe { *out = val };
+    val
+}
+
+fn install_weather_preset_guard(base: usize, type_count_rva: usize, types_ptr_rva: usize) {
+    let target = base + WEATHER_PRESET_LOOKUP_RVA;
+    let Some(bytes) = safe_read_bytes::<16>(target) else {
+        return;
+    };
+    if bytes != WEATHER_PRESET_PROLOGUE {
+        tracing::warn!("weather: title+{WEATHER_PRESET_LOOKUP_RVA:#x} prologue differs; preset bounds guard skipped");
+        return;
+    }
+    GUARD_FIND_FN.store(base + WEATHER_FIND_INDEX_RVA, Ordering::Release);
+    GUARD_COUNT_ADDR.store(base + type_count_rva, Ordering::Release);
+    GUARD_TYPES_ADDR.store(base + types_ptr_rva, Ordering::Release);
+    match unsafe { larp_loader::replace(target, &WEATHER_PRESET_PROLOGUE, hook_weather_preset_from_hash as *const () as usize) } {
+        Ok(()) => tracing::info!("weather: installed bounds guard on title+{WEATHER_PRESET_LOOKUP_RVA:#x} (fixes 0xc0000005 on unknown hash)"),
+        Err(e) => tracing::warn!("weather: failed to install preset bounds guard: {e}"),
+    }
+}
+
 /// Installs the dynamic weather and season fixes in the mapped image at `base`
 /// if this build has a weather hook table (`larp_game::hooks::Hooks::weather`).
 /// Call before the title runs. `LARP_WEATHER=varied` goes before the fixes.
@@ -2382,6 +2466,7 @@ pub fn install(blake3_hex: &str, base: usize) {
             // Publish `AT` ONLY after all 11 hooks succeed atomically.
             let _ = AT.set(At { w, base });
             tracing::info!("weather: dynamic weather & season fixes installed ({placed}/11 hooks)");
+            install_weather_preset_guard(base, w.globals.type_count, w.globals.types_ptr);
         }
         Err(why) => {
             tracing::warn!("weather: {why}; weather fix left disabled");

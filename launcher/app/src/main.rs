@@ -87,7 +87,7 @@ impl Default for EngineConfig {
             audio_lock: false,
             tick_hold: true,
             wasapi_device_ms: 100,
-            audio_buffer_ms: 150,
+            audio_buffer_ms: 250,
             xma_hold_ms: 900,
             dsp_mode: "async".to_owned(),
             title_priority_max: 0,
@@ -235,6 +235,7 @@ fn configure_profile(cmd:&mut Command, paths:&Paths, plan:&portable::Plan, eng:&
         .env("LARP_DEFER_LISTS", b(eng.defer_lists))
         .env("LARP_HEAP_SCATTER", b(eng.heap_scatter))
         .env("LARP_AUDIO_PRIORITY", "1")
+        .env("LARP_AUDIO_REALTIME", "1")
         .env("SP_AUDIO_LOCK", b(eng.audio_lock))
         .env("LARP_TICK_HOLD", b(eng.tick_hold))
         .env("LARP_AUDIO_BUFFER_MS", eng.audio_buffer_ms.min(500).to_string())
@@ -717,7 +718,7 @@ fn handle_api(
             let status = read_snapshot(paths);
             let cache_ver = fs::read_to_string(paths.local_root.join("cache-version.txt"))
                 .unwrap_or_default();
-            let cache_needs_v2_rebuild = cache_ver.trim() != updater::CURRENT_VERSION;
+            let cache_needs_v2_rebuild = !cache_ver.trim().starts_with("2.");
             Ok(json!({
                 "version": updater::CURRENT_VERSION,
                 "cache_needs_v2_rebuild": cache_needs_v2_rebuild,

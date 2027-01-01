@@ -1,3 +1,16 @@
+# SandyPascal Studio v2.0.1
+
+Hotfix for `v2.0.0` — **no shader cache rebuild required** when upgrading from `v2.0.0`.
+
+- **Fixed `0xc0000005` crash at `title+0x3eaf1f3`:** installed bounds guard `hook_weather_preset_from_hash` on `title+0x3eaf1d0` checking `idx < type_count` (with safe `ReadProcessMemory` reads) so unknown weather hashes (e.g. `0xa8`) leave `*out = 0` instead of dereferencing `types_ptr + 0x37ffffffc8 + 0x30`.
+- **Fixed `weather_override -> auto` reset:** `APPLIED_WEATHER_OVERRIDE` is cleared only after `on_mission == 0 && active_presets == 0` and calling `clear_forced_weather()`.
+- **Full Native Snow (`F10 -> Mods -> Snow (Leonida)`):** ported `IkBrian/VI-Snow` (MIT) into `runtime/apps/larp/src/snow.rs` — enables the game's unused snow renderer across Vice City and converts rain/drizzle into falling snow, with complete restore on toggle off.
+- **Zero-Stutter Audio (`tequila-sound`):** raised default decoder priority to `THREAD_PRIORITY_HIGHEST`, lowered wake threshold `MANY` from `12` to `4`, raised Auto `LARP_AUDIO_BUFFER_MS` from `150` to `250`, and enabled `LARP_AUDIO_REALTIME=1` (places 1 decoder in Windows `Pro Audio` strictly below the mixer on `<= 16T` CPUs).
+- **Stutter & 16 GB RAM Fixes (`Vodka Continued 1.1.5` `PR #935` + log audit):** raised `LARP_PRELOAD_DRAWN_FLOOR_MB` from `1152` to `1536` (`1.5 GiB`) and reduced 8C/16T `tune_threads` `thin` workers from `7` to `5` (`(6, 5)` instead of `(6, 7)`) to cut `thin_wait_ms >= 20 ms` contention (`533/599` hitches in `v2.0.0` logs).
+- **Launcher:** bumped version to `2.0.1`; `cache_needs_v2_rebuild` now checks `!starts_with("2.")` so `v2.0.0` users are not prompted to rebuild shaders again.
+
+---
+
 # SandyPascal Studio v2.0.0
 
 Main release built on **PascalVice v0.9.22** (`VODKA 0.9.1` + `BudgetVice 1.0.0` + `meshemu v1.5.1`) with the full SandyPascal stack (`cpu_compat` AVX1 AOT, `larp-recomp`, `tequila-sound` AVX1/SSE2 reverb, localized F9/F10 overlays, and Studio launcher).

@@ -26,6 +26,7 @@ mod title_fixes;
 mod shader_manifest;
 mod hair;
 mod sim_step_patch;
+mod snow;
 mod translate;
 mod weather;
 

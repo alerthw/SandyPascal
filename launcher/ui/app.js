@@ -653,7 +653,7 @@
       items: [
         { k: 'audio_lock', t: 'Блокировка аудио-памяти (Audio Lock)', d: 'Удерживает буферы XMA в ОЗУ без сброса в файл подкачки', type: 'bool' },
         { k: 'disable_ecoqos', t: 'Отключить Windows EcoQoS', d: 'Запрещает Windows сбрасывать частоты аудио и рендера', type: 'bool' },
-        { k: 'audio_buffer_ms', t: 'Буфер звука (мс)', d: 'Запас декодированных данных. Автоматический профиль использует 150 мс.', type: 'select', vals: [100, 120, 150, 180, 250, 320, 350, 500] },
+        { k: 'audio_buffer_ms', t: 'Буфер звука (мс)', d: 'Запас декодированных данных. Автоматический профиль использует 250 мс.', type: 'select', vals: [100, 120, 150, 180, 250, 320, 350, 500] },
         { k: 'title_priority_max', t: 'Потолок приоритета игры', d: 'Ограничивает потоки игры, чтобы звук не голодал', type: 'select', vals: [0, 1, 2] },
       ],
     },
@@ -1041,7 +1041,7 @@
     el('cpu-name').title=h.cpu || cpu;
     const engine=document.querySelector('#panel-engine .panel-sub');
     state.autoAudio = a && c.mode !== 'custom'
-      ? {audio_buffer_ms:150, heap_scatter:false, async_compute:!!a.async_compute, submit_ahead:true,
+      ? {audio_buffer_ms:250, heap_scatter:false, async_compute:!!a.async_compute, submit_ahead:true,
          defer_lists:true, skip_shadow_mesh:'off', driver_cache_trim:!!a.driver_cache_trim,
          title_priority_max:a.title_priority_max, disable_ecoqos:true, ambient_chroma_scrub:true, ambient:'auto'}
       : a && (a.legacy || a.arc_safe) ? {async_compute:false} : null;

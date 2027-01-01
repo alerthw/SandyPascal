@@ -1,4 +1,4 @@
-# SandyPascal Studio 2.0.0
+# SandyPascal Studio 2.0.1
 
 [English](README.md) · [Авторы и лицензии](ATTRIBUTION.md) · [Изменения](CHANGELOG.md)
 

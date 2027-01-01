@@ -307,10 +307,12 @@ options! {
         "heat_haze" => row("Heat haze", "Shimmer above hot roads and engines."),
     }
     MODS_WEATHER("Weather and atmosphere") {
+        "snow_mode" => row("Snow (Leonida)",
+            "Turns on the game's unused snow renderer across Vice City and converts rain to falling snow (VI-Snow, MIT, 1.0.2.1)."),
         "rain_fix" => row("Rain fix",
             "Restores missing rain in free roam with smooth onset gating (waits until 30% transition so clear skies stay dry)."),
         "weather_override" => row("Weather override",
-            "Live free-roam weather using real 1.0.2.1 types (missions keep their own weather). Note: build 1.0.2.1 has winter schedule and hail, no falling snow assets."),
+            "Live free-roam weather using real 1.0.2.1 types (missions keep their own weather). Pair Rain or Drizzle with Snow for snowfall."),
     }
     EXPERIMENTAL("Experimental") {
         "neural_rendering" => row("Neural Rendering",
@@ -595,8 +597,9 @@ pub(super) fn words(key: &str) -> Words {
         "aim_vignette" => ("Виньетка прицела", "Затемнение при прицеливании"),
         "dark_edges" => ("Тёмные края экрана", "Краевой градиент постпроцесса"),
         "heat_haze" => ("Марево жары", "Искажение воздуха от зноя"),
+        "snow_mode" => ("Снег (Леонида)", "Включает встроенный снег на земле, крышах, авто и в Vice City + падающие хлопья (VI-Snow, MIT, 1.0.2.1)."),
         "rain_fix" => ("Исправление дождя", "Возвращает дождь в свободной игре и плавно сдвигает начало (не льёт при ясном небе)."),
-        "weather_override" => ("Погода (свободная игра)", "Живое переключение типов погоды 1.0.2.1 (в миссиях работает сюжет). В самой сборке есть зима и град, но нет падающего снега."),
+        "weather_override" => ("Погода (свободная игра)", "Живое переключение типов погоды 1.0.2.1 (в миссиях работает сюжет). Включите Rain/Drizzle со снегом для снегопада."),
         "neural_rendering" => ("Нейрорендеринг", "Включает дополнительную обработку изображения."),
         "neural_rendering_scale" => ("Масштаб обработки", "Выбирает разрешение для обработки."),
         "neural_rendering_passes" => ("Число проходов", "Дополнительные проходы увеличивают нагрузку на видеокарту."),

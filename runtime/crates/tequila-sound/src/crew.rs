@@ -52,7 +52,7 @@ struct Orders {
 }
 
 /// As many voices as may wait for each thread that is awake before another is woken.
-const MANY: usize = 12;
+const MANY: usize = 4;
 
 impl Orders {
     fn next(&mut self) -> Option<Job> {
@@ -132,7 +132,7 @@ fn priority(raised: Option<&str>, which: Option<&str>) -> (THREAD_PRIORITY, bool
         Some("highest") => (THREAD_PRIORITY_HIGHEST, true),
         Some("above_normal") => (THREAD_PRIORITY_ABOVE_NORMAL, true),
         Some("normal") => (THREAD_PRIORITY_NORMAL, true),
-        _ => (THREAD_PRIORITY_ABOVE_NORMAL, false),
+        _ => (THREAD_PRIORITY_HIGHEST, false),
     }
 }
 
@@ -206,9 +206,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decoders_default_to_above_normal_unless_another_priority_is_asked_for() {
-        assert_eq!(priority(None, None), (THREAD_PRIORITY_ABOVE_NORMAL, false));
-        assert_eq!(priority(Some("1"), Some("nonsense")), (THREAD_PRIORITY_ABOVE_NORMAL, false));
+    fn decoders_default_to_highest_unless_another_priority_is_asked_for() {
+        assert_eq!(priority(None, None), (THREAD_PRIORITY_HIGHEST, false));
+        assert_eq!(priority(Some("1"), Some("nonsense")), (THREAD_PRIORITY_HIGHEST, false));
         assert_eq!(priority(None, Some("time_critical")), (THREAD_PRIORITY_TIME_CRITICAL, true));
         assert_eq!(priority(None, Some(" highest ")), (THREAD_PRIORITY_HIGHEST, true));
         assert_eq!(priority(None, Some("above_normal")), (THREAD_PRIORITY_ABOVE_NORMAL, true));

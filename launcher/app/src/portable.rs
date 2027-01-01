@@ -178,8 +178,8 @@ fn tune_threads(cores: u64, threads: u64, _emulated_cpu: bool) -> (u64, u64) {
     } else if cores <= 7 || threads <= 12 {
         (5, 5)
     } else if cores <= 9 || threads <= 16 {
-        // This tier uses seven translation workers.
-        (6, 7)
+        // Leave headroom for title threads, DStorage, and tequila-sound (avoids thin_wait spikes).
+        (6, 5)
     } else {
         (7, 8)
     }
@@ -302,7 +302,7 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     // <=6 GB VRAM, and legacy GPUs, while `warm-manifest-v2` records & skips blobs across launches.
     let lazy = legacy_gpu || pascal || low || intel || !nvidia;
     let preload_no_depth = if legacy_gpu || intel || low || (ram > 0 && ram <= 20_000) { "drawn" } else { "auto" };
-    let preload_drawn_floor_mb: u64 = if ram > 0 && ram <= 20_000 { 1152 } else { 2048 };
+    let preload_drawn_floor_mb: u64 = if ram > 0 && ram <= 20_000 { 1536 } else { 2048 };
     // tequila-sound runs the engine mixer under Windows Pro Audio MMCSS with 2-3
     // shared decoder threads, so reserving an exclusive physical core is unnecessary
     // and freeing it returns 2 logical threads to the game on 6C+/8C+ CPUs.
@@ -954,7 +954,8 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan, playing: bool) -> Re
             .env("LARP_OPT_RELEASE_HELD", "1")
             .env("LARP_TITLE_PRIORITY_MAX", a["title_priority_max"].to_string())
             .env("LARP_AUDIO_PRIORITY", "1")
-            .env("LARP_AUDIO_BUFFER_MS", "150")
+            .env("LARP_AUDIO_REALTIME", "1")
+            .env("LARP_AUDIO_BUFFER_MS", "250")
             .env("LARP_PC_AUDIO_OPT", "1")
             .env("LARP_TRANSIENT_KEEP_ON_STREAM", "1")
             .env("LARP_DRIVER_CACHE_TRIM", if a["driver_cache_trim"] == true { "1" } else { "0" })
@@ -1257,7 +1258,7 @@ fn profiles_by_vendor_and_capabilities() {
     assert_eq!(tune_threads(4, 4, true), (5, 2));
     assert_eq!(tune_threads(4, 8, true), (5, 4));
     assert_eq!(tune_threads(6, 12, false), (5, 5));
-    assert_eq!(tune_threads(8, 16, true), (6, 7));
+    assert_eq!(tune_threads(8, 16, true), (6, 5));
     assert_eq!(tune_threads(12, 24, false), (7, 8));
 
     // 21:9 ultrawide monitors auto-select matching 21:9 resolution.
