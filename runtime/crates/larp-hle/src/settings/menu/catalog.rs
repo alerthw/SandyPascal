@@ -14,11 +14,19 @@ pub(super) enum Tab {
     Display,
     Controls,
     KeyBindings,
+    Mods,
     Advanced,
 }
 
 impl Tab {
-    pub(super) const ALL: [Tab; 5] = [Self::Graphics, Self::Display, Self::Controls, Self::KeyBindings, Self::Advanced];
+    pub(super) const ALL: [Tab; 6] = [
+        Self::Graphics,
+        Self::Display,
+        Self::Controls,
+        Self::KeyBindings,
+        Self::Mods,
+        Self::Advanced,
+    ];
 
     pub(super) fn name(self) -> &'static str {
         match self {
@@ -26,6 +34,7 @@ impl Tab {
             Self::Display => larp_overlay::tr("Display", "Экран"),
             Self::Controls => larp_overlay::tr("Controls", "Управление"),
             Self::KeyBindings => larp_overlay::tr("Key bindings", "Клавиши"),
+            Self::Mods => larp_overlay::tr("Mods", "Моды"),
             Self::Advanced => larp_overlay::tr("Advanced", "Дополнительно"),
         }
     }
@@ -54,6 +63,7 @@ pub(super) fn groups(tab: Tab) -> &'static [Group] {
         Tab::Display => &[SCREEN, BRIGHTNESS, CAMERA, OVERLAYS],
         Tab::Controls => CONTROLS,
         Tab::KeyBindings => BINDINGS,
+        Tab::Mods => &[MODS_PLUGINS, MODS_WEATHER],
         Tab::Advanced => &[RENDERING, OVERRIDES, SHADOWS, LIGHTING, WATER, TEXTURES, WORLD],
     }
 }
@@ -91,6 +101,8 @@ pub(super) fn group_title(title: &'static str) -> &'static str {
         "Water" => "Вода",
         "Textures" => "Текстуры",
         "World" => "Мир",
+        "Weather and atmosphere" => "Погода и атмосфера",
+        "Installed plugins" => "Установленные плагины (runtime/mods)",
         _ => title,
     }
 }
@@ -98,6 +110,13 @@ pub(super) fn group_title(title: &'static str) -> &'static str {
 const OVERRIDES: Group = Group {
     title: "Engine overrides",
     note: Some("Console settings that were never tested on PC. Some do nothing, and some can break the picture."),
+    major: true,
+    items: &[],
+};
+
+const MODS_PLUGINS: Group = Group {
+    title: "Installed plugins",
+    note: Some("Drop .dll or .asi plugins into runtime/mods/. ViceHook.dll and SandyTelemetry.asi are bundled."),
     major: true,
     items: &[],
 };
@@ -286,8 +305,12 @@ options! {
         "dark_edges" => row("Dark screen edges",
             "Darkens the borders of the picture. If the edges look blocky with this off, turn it back on."),
         "heat_haze" => row("Heat haze", "Shimmer above hot roads and engines."),
+    }
+    MODS_WEATHER("Weather and atmosphere") {
         "rain_fix" => row("Rain fix",
-            "Brings back missing rain in free roam. Missions and cutscenes keep their own rain."),
+            "Restores missing rain in free roam with smooth onset gating (waits until 30% transition so clear skies stay dry)."),
+        "weather_override" => row("Weather override",
+            "Live free-roam weather using real 1.0.2.1 types (missions keep their own weather). Note: build 1.0.2.1 has winter schedule and hail, no falling snow assets."),
     }
     EXPERIMENTAL("Experimental") {
         "neural_rendering" => row("Neural Rendering",
@@ -572,7 +595,8 @@ pub(super) fn words(key: &str) -> Words {
         "aim_vignette" => ("Виньетка прицела", "Затемнение при прицеливании"),
         "dark_edges" => ("Тёмные края экрана", "Краевой градиент постпроцесса"),
         "heat_haze" => ("Марево жары", "Искажение воздуха от зноя"),
-        "rain_fix" => ("Исправление дождя", "Управляет коррекцией отрисовки дождя."),
+        "rain_fix" => ("Исправление дождя", "Возвращает дождь в свободной игре и плавно сдвигает начало (не льёт при ясном небе)."),
+        "weather_override" => ("Погода (свободная игра)", "Живое переключение типов погоды 1.0.2.1 (в миссиях работает сюжет). В самой сборке есть зима и град, но нет падающего снега."),
         "neural_rendering" => ("Нейрорендеринг", "Включает дополнительную обработку изображения."),
         "neural_rendering_scale" => ("Масштаб обработки", "Выбирает разрешение для обработки."),
         "neural_rendering_passes" => ("Число проходов", "Дополнительные проходы увеличивают нагрузку на видеокарту."),
@@ -747,6 +771,14 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         ("shadow_rendering", "near") => larp_overlay::tr("Near (2)", "Ближние (2)"),
         ("shadow_rendering", "close") => larp_overlay::tr("Close (1)", "Ближняя (1)"),
         ("shadow_rendering", "off") => larp_overlay::tr("Off", "Выкл"),
+        ("weather_override", "auto") => larp_overlay::tr("Auto (schedule)", "Авто (сезон)"),
+        ("weather_override", "clear") => larp_overlay::tr("Clear", "Ясно"),
+        ("weather_override", "drizzle") => larp_overlay::tr("Drizzle", "Морось"),
+        ("weather_override", "rain") => larp_overlay::tr("Rain", "Дождь"),
+        ("weather_override", "thunderstorm") => larp_overlay::tr("Thunderstorm", "Гроза"),
+        ("weather_override", "hurricane") => larp_overlay::tr("Hurricane", "Ураган"),
+        ("weather_override", "hail") => larp_overlay::tr("Hail (Winter)", "Град (зима)"),
+        ("weather_override", "sandstorm") => larp_overlay::tr("Sandstorm", "Песчаная буря"),
         (_, "nis") => "NIS",
         (_, "off") => larp_overlay::tr("Off", "Выкл"),
         (_, "on") => larp_overlay::tr("On", "Вкл"),
@@ -789,7 +821,7 @@ pub(super) fn kind(def: &Setting) -> Kind {
 pub(super) fn order(def: &Setting) -> Vec<usize> {
     let mut indices: Vec<_> = (0..def.choices.len()).collect();
     // Identifiers follow launcher order, not numeric magnitude.
-    if matches!(def.key, "graphics_preset" | "shadow_rendering" | "neural_rendering_style" | "panel_key" | "menu_key" | "first_person_key") {
+    if matches!(def.key, "graphics_preset" | "shadow_rendering" | "weather_override" | "neural_rendering_style" | "panel_key" | "menu_key" | "first_person_key") {
         return indices;
     }
     indices.sort_unstable_by(|&a, &b| def.choices[a].value.total_cmp(&def.choices[b].value));

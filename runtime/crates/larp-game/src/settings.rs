@@ -140,6 +140,9 @@ pub enum Target {
     /// Live indirect-light preset (`larp_gpu::ambient::set_lighting_preset`):
     /// 0 follows `ambient-live.txt` (default), 1 Day / indoor, 2 Night / contrast.
     AmbientPreset,
+    /// Live free-roam weather override (`larp_hle::settings::weather_override`):
+    /// 0 auto (game schedule), 1..=7 real 1.0.2.1 weather kinds.
+    WeatherOverride,
     /// When the performance advisor shows alerts or its limiter bar
     /// (`larp_gpu::overlay::advisor::Mode`): 0 off, 1 auto (problems only,
     /// default), 2 always.
@@ -207,6 +210,7 @@ impl Target {
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
             Target::AmbientPreset => Some("file"),
+            Target::WeatherOverride => Some("auto"),
             Target::PanelKey(default) => Some(default),
             Target::PerfAlerts => Some("auto"),
             Target::PerfOverlay => Some("off"),
@@ -267,6 +271,7 @@ impl Target {
             | Target::PanelScale
             | Target::RainFix
             | Target::AmbientPreset
+            | Target::WeatherOverride
             | Target::PanelKey(_)
             | Target::PerfAlerts
             | Target::PerfOverlay
@@ -1379,6 +1384,25 @@ pub const SETTINGS: &[Setting] = &[
         about: "Live preset: file = ambient-live.txt; day / indoor = 6, 0.9; night / contrast = 1, 0.01 (ambient, night; edit preset_day= / preset_night=).",
         target: Target::AmbientPreset,
         choices: &[c("file", 0.0), c("day / indoor", 1.0), c("night / contrast", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "weather_override",
+        page: Page::Picture,
+        label: "Weather override",
+        about: "Overrides free-roam weather live using game 1.0.2.1 types. Build 1.0.2.1 has winter schedule and hail, not falling snow.",
+        target: Target::WeatherOverride,
+        choices: &[
+            c("auto", 0.0),
+            c("clear", 1.0),
+            c("drizzle", 2.0),
+            c("rain", 3.0),
+            c("thunderstorm", 4.0),
+            c("hurricane", 5.0),
+            c("hail", 6.0),
+            c("sandstorm", 7.0),
+        ],
         when: When::Now,
         env: None,
     },

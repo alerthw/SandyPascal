@@ -1,3 +1,22 @@
+# SandyPascal Studio v2.0.0
+
+Main release built on **PascalVice v0.9.22** (`VODKA 0.9.1` + `BudgetVice 1.0.0` + `meshemu v1.5.1`) with the full SandyPascal stack (`cpu_compat` AVX1 AOT, `larp-recomp`, `tequila-sound` AVX1/SSE2 reverb, localized F9/F10 overlays, and Studio launcher).
+
+> **Shader cache rebuild required once:** upgrading from `v1.1.x` requires running **Tools -> Offline Shader Precompilation (`Balanced`)** once (launcher displays a one-time notice banner until completed).
+
+### Highlights in v2.0.0
+- **Full `v1.1.4` Control System Restored (Beta 4):** `mnk.rs`, `menumouse.rs`, `mouselook.rs`, `native_actions.rs`, `vehicle.rs`, `launcher/stock-controls.txt`, smooth analog LMB/RMB workout release, phone/radio/minigame bindings, and `V`/`Q`/Mouse5 parity.
+- **Prompts Bug Fixed (`#25`):** `EngineConfig::default().prompts` changed from `"keys"` to `"auto"`. `LARP_PROMPTS` is only set when explicitly overridden (`keys`/`xbox`/`playstation`); `"auto"` respects `bindings-gtav.ini`. Saving `Prompts` from the launcher now syncs `bindings-gtav.ini`.
+- **AMD RDNA1/RDNA2 Fix (`#21`/`#22`/`#19`):** restored `LARP_PRESENT_QUEUE=0` automatically for AMD adapters (`0x1002`) in `portable.rs` alongside `wave_size = 32` pinning (`lower.rs`) and `meshemu v1.5.1`.
+- **Opt-in GPU Hang Workaround:** added `hang_workaround` (`off` / `light` -> `LARP_MESH_INDEXED=0`) in Engine settings (per `PascalVice v0.9.24` 0x887A0006 testing).
+- **Black Blotches, Barriers & Stability:** zeroed D3D12MA VRAM heaps (`shim.cpp`), `cap_gloss` NaN fallback -> `safe_room` (`ambient.rs`), `LAYOUT_COMMON | 18 | 24` barrier typo fix (`barriers.rs`), and `rt::drop_unbuilt()` on non-DXR 1.1 (`rt.rs`).
+- **Rain Flow Fix (tequila v1.1.0):** `blend_rain` gates dry->wet onset at `interp >= 0.30` and clears wet->dry by `0.70` so rain never falls under clear sky.
+- **RAM & Swap Reduction (16 GB PCs):** `drivercache.rs` retrims mapped DXCache below `3 GiB` free RAM (20 s cooldown instead of `2 GiB` / 60 s); `portable.rs` sets `LARP_HOST_RAM_FLOOR_MB=2048`, `LARP_INFLATE_CACHE_MB=64`, and `LARP_PIPELINE_BLOBS_MEMORY_MB=96` on `<= 20 GB` RAM systems.
+- **Upgraded F9 & F10 UI (Sunset 2.0) + New `Mods` Tab:** refined 3-stop Sunset headers, `v2.0` badge, active-tab glow, selected-row accent bar, `50 ms` (20 FPS) F9 graph guide line, and a new F10 **`Mods`** tab with live free-roam `weather_override` (`Auto`, `Clear`, `Drizzle`, `Rain`, `Thunderstorm`, `Hurricane`, `Hail (Winter)`, `Sandstorm`), `rain_fix`, and loaded `runtime/mods/*.{dll,asi}` readout. *(Note: base game `1.0.2.1` includes winter cycle & hail assets, not falling XMAS snow particles.)*
+- **Launcher `v2.0.0` Cache Rebuild Warning Banner:** RU/EN one-time Home banner with direct jump to Offline Precompilation and persistent `cache-version.txt` tracking.
+
+---
+
 # SandyPascal 2.0.0 Beta 3.1
 
 Local validation build on PascalVice 0.9.22.

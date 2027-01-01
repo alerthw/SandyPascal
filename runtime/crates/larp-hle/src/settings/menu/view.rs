@@ -35,6 +35,43 @@ fn visible(s: &State, item: Item) -> bool {
     })
 }
 
+fn installed_plugins_note() -> String {
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("mods")));
+    let mut names = Vec::new();
+    if let Some(dir) = dir
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("asi"))
+                && let Some(n) = p.file_name().and_then(|n| n.to_str())
+            {
+                names.push(n.to_owned());
+            }
+        }
+    }
+    names.sort_unstable();
+    if names.is_empty() {
+        larp_overlay::tr(
+            "No .dll/.asi plugins found in runtime/mods/. Drop ViceHook or compatible plugins there and restart.",
+            "Плагины .dll/.asi в папке runtime/mods/ не найдены. Скопируйте совместимые плагины туда и перезапустите игру.",
+        )
+        .to_owned()
+    } else {
+        let prefix = larp_overlay::tr("Loaded from runtime/mods/: ", "Найдены в runtime/mods/: ");
+        let tail = larp_overlay::tr(
+            ". No XMAS falling-snow assets exist in base 1.0.2.1; hail and winter cycle are built in.",
+            ". В базовой 1.0.2.1 нет ассетов падающего снега; доступен зимний цикл и град.",
+        );
+        format!("{prefix}{}{tail}", names.join(", "))
+    }
+}
+
 pub(super) fn build(s: &mut State) -> SettingsView {
     let page = s.menu.page;
     let mut rows = Vec::new();
@@ -45,9 +82,14 @@ pub(super) fn build(s: &mut State) -> SettingsView {
             continue;
         }
         if !group.title.is_empty() {
+            let note = if group.title == "Installed plugins" {
+                Some(installed_plugins_note())
+            } else {
+                group.note.map(str::to_owned)
+            };
             rows.push(Row::Heading {
                 title: catalog::group_title(group.title).into(),
-                note: group.note.map(str::to_owned),
+                note,
                 major: group.major,
             });
             items.push(None);

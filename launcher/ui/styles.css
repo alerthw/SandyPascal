@@ -1354,3 +1354,13 @@ body{background:#0d091a}
 :focus-visible{outline:3px solid #edb8ff;outline-offset:2px}
 
 #tools {max-height:88vh;overflow-y:auto} #cache-path,#cache-status{overflow-wrap:anywhere;font-size:12px;line-height:1.4} #cache-status{color:#ffc995} #cache-drive {min-width:0;max-width:55%}
+.cache-v2-banner{position:absolute;top:16px;left:28px;right:28px;z-index:8;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 16px;border-radius:16px;background:linear-gradient(120deg,rgba(46,24,58,.92),rgba(24,18,42,.92));border:1px solid rgba(252,80,105,.55);box-shadow:0 12px 32px rgba(0,0,0,.45);backdrop-filter:blur(16px)}
+.cache-v2-banner[hidden]{display:none}
+.cache-v2-text{display:flex;flex-direction:column;gap:2px;min-width:0}
+.cache-v2-text strong{color:#fff;font-size:15px;font-weight:700}
+.cache-v2-text span{color:#e2d8f0;font-size:13px;line-height:1.35}
+.cache-v2-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
+#cache-v2-run{background:linear-gradient(135deg,#ff776c,#c63c98);color:#fff;border:1px solid #ffffff36;border-radius:10px;padding:8px 14px;font:600 13px 'Segoe UI',sans-serif;cursor:pointer;white-space:nowrap}
+#cache-v2-run:hover{filter:brightness(1.08)}
+#cache-v2-dismiss{background:#ffffff12;color:#fff;border:1px solid #ffffff28;border-radius:10px;width:32px;height:32px;font-size:18px;line-height:1;cursor:pointer}
+#cache-v2-dismiss:hover{background:#ffffff24}

@@ -121,7 +121,10 @@ pub(super) fn draw(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
     if view.full.is_some() {
         let mut previous = plot.bottom() - 11.0;
         right(c, plot.x - 6.0, previous, "ms", STYLE, t.muted);
-        for (time, label) in [(16.7, "17"), (33.3, "33")] {
+        for (time, label) in [(16.7, "17"), (33.3, "33"), (50.0, "50")] {
+            if time > 45.0 && top < 56.0 {
+                continue;
+            }
             let y = y(time);
             if previous - y >= 14.0 {
                 right(c, plot.x - 6.0, y, label, STYLE, t.muted);

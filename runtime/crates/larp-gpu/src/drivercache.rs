@@ -30,8 +30,8 @@ static LAST_MAPPED_MB: AtomicU64 = AtomicU64::new(0);
 // RAM ran out during a bulk build ([`pressure_now`]), and a pass is running.
 static CRITICAL: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
-const LOW_RAM_RETRIM_BYTES: u64 = 2 << 30;
-const PRESSURE_RETRIM_COOLDOWN_MS: u64 = 60_000;
+const LOW_RAM_RETRIM_BYTES: u64 = 3 << 30;
+const PRESSURE_RETRIM_COOLDOWN_MS: u64 = 20_000;
 static LAST_PRESSURE_RETRIM_MS: AtomicU64 = AtomicU64::new(0);
 /// When the worker's cooldown ends ([`BurstTimer::cool_down`]).
 static RESTED_MS: AtomicU64 = AtomicU64::new(0);
@@ -2246,11 +2246,21 @@ mod tests {
         assert_eq!(last.load(Ordering::Relaxed), 0);
 
         // Low physical RAM outside preloading triggers once, then respects cooldown.
-        assert!(try_request_pressure_retrim(false, Some((8 * gib, 3 * gib / 2)), 10_000, &last));
+        assert!(try_request_pressure_retrim(false, Some((8 * gib, 5 * gib / 2)), 10_000, &last));
         assert_eq!(last.load(Ordering::Relaxed), 10_000);
-        assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 69_999, &last));
-        assert!(try_request_pressure_retrim(false, Some((8 * gib, gib)), 70_000, &last));
-        assert_eq!(last.load(Ordering::Relaxed), 70_000);
+        assert!(!try_request_pressure_retrim(
+            false,
+            Some((8 * gib, gib)),
+            10_000 + PRESSURE_RETRIM_COOLDOWN_MS - 1,
+            &last,
+        ));
+        assert!(try_request_pressure_retrim(
+            false,
+            Some((8 * gib, gib)),
+            10_000 + PRESSURE_RETRIM_COOLDOWN_MS,
+            &last,
+        ));
+        assert_eq!(last.load(Ordering::Relaxed), 10_000 + PRESSURE_RETRIM_COOLDOWN_MS);
 
         // An early t = 0 stamp still activates the cooldown window.
         let zero_last = AtomicU64::new(0);
@@ -2258,7 +2268,12 @@ mod tests {
         assert_eq!(zero_last.load(Ordering::Relaxed), 1);
         assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 0, &zero_last));
         assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 500, &zero_last));
-        assert!(try_request_pressure_retrim(false, Some((8 * gib, gib)), 60_001, &zero_last));
+        assert!(try_request_pressure_retrim(
+            false,
+            Some((8 * gib, gib)),
+            1 + PRESSURE_RETRIM_COOLDOWN_MS,
+            &zero_last,
+        ));
 
         // A pass asked for right after another waits, so it gets no head
         // start, whether the other trimmed anything or not.

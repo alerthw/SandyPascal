@@ -70,6 +70,7 @@ struct EngineConfig {
     ambient: String,
     ambient_chroma_scrub: bool,
     driver_cache_trim: bool,
+    hang_workaround: String,
 }
 
 impl Default for EngineConfig {
@@ -94,11 +95,12 @@ impl Default for EngineConfig {
             skip_shadow_mesh: "off".to_owned(),
             pipeline_precompile: "auto".to_owned(),
             mouse_smooth_ms: 12,
-            prompts: "keys".to_owned(),
+            prompts: "auto".to_owned(),
             rain_fix: true,
             ambient: "0.60".to_owned(),
             ambient_chroma_scrub: true,
             driver_cache_trim: true,
+            hang_workaround: "off".to_owned(),
         }
     }
 }
@@ -243,10 +245,15 @@ fn configure_profile(cmd:&mut Command, paths:&Paths, plan:&portable::Plan, eng:&
         .env("LARP_SKIP_SHADOW_MESH", if eng.skip_shadow_mesh=="pascal" {"far"} else {&eng.skip_shadow_mesh})
         .env("LARP_MNK", "1")
         .env("LARP_MNK_BINDINGS", &paths.bindings_ini)
-        .env("LARP_PROMPTS", &eng.prompts)
         .env("LARP_AMBIENT", &eng.ambient)
         .env("LARP_AMBIENT_CHROMA_SCRUB", b(eng.ambient_chroma_scrub))
         .env("LARP_RAIN_FIX", b(eng.rain_fix));
+    let prompts = eng.prompts.trim().to_ascii_lowercase();
+    if matches!(prompts.as_str(), "keys" | "xbox" | "playstation") {
+        cmd.env("LARP_PROMPTS", prompts);
+    } else {
+        cmd.env_remove("LARP_PROMPTS");
+    }
     if !portable::custom(paths) {
         for key in ["LARP_ASYNC_COMPUTE","LARP_SUBMIT_AHEAD","LARP_DEFER_LISTS","LARP_HEAP_SCATTER","LARP_TITLE_PRIORITY_MAX","LARP_DISABLE_ECOQOS","LARP_SKIP_SHADOW_MESH","LARP_AMBIENT","LARP_DRIVER_CACHE_TRIM"]{
             cmd.env_remove(key);
@@ -450,6 +457,7 @@ fn start_prepare_shaders(paths: &Paths, raw_mode: &str) -> Result<Value, String>
         .map(|n| n.get().clamp(2, 16))
         .unwrap_or(4);
     let vodka_dir_bg = paths.vodka_dir.clone();
+    let cache_version_file = paths.local_root.join("cache-version.txt");
 
     std::thread::spawn(move || {
         if let Some(out_stream) = stdout {
@@ -522,7 +530,11 @@ fn start_prepare_shaders(paths: &Paths, raw_mode: &str) -> Result<Value, String>
                     st.pid = None;
                     match s2 {
                         Ok(s) if s.success() => {
-                            st.ok = Some(report.is_ok());
+                            let ok = report.is_ok();
+                            if ok {
+                                let _ = fs::write(&cache_version_file, updater::CURRENT_VERSION);
+                            }
+                            st.ok = Some(ok);
                             let msg = report.unwrap_or_else(|e|e);
                             st.summary = msg.clone();
                             st.lines.push(msg);
@@ -556,6 +568,7 @@ fn start_prepare_shaders(paths: &Paths, raw_mode: &str) -> Result<Value, String>
         }
 
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = fs::write(&cache_version_file, updater::CURRENT_VERSION);
         st.running = false;
         st.pid = None;
         let msg = "Подготовка шейдеров завершена. Этап meshemu пропущен (не требуется или нет дампов).".to_owned();
@@ -702,8 +715,12 @@ fn handle_api(
             let engine = load_engine(paths);
 
             let status = read_snapshot(paths);
+            let cache_ver = fs::read_to_string(paths.local_root.join("cache-version.txt"))
+                .unwrap_or_default();
+            let cache_needs_v2_rebuild = cache_ver.trim() != updater::CURRENT_VERSION;
             Ok(json!({
                 "version": updater::CURRENT_VERSION,
+                "cache_needs_v2_rebuild": cache_needs_v2_rebuild,
                 "update_error": fs::read_to_string(paths.local_root.join("update/last-error.txt")).unwrap_or_default(),
                 "f10": f10,
                 "bindings": bindings,
@@ -751,6 +768,7 @@ fn handle_api(
             Ok(json!({ "ok": true }))
         }
         "save_engine" => {
+            let prev = load_engine(paths);
             let cfg: EngineConfig =
                 serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
             let _ = fs::create_dir_all(&paths.local_root);
@@ -759,6 +777,15 @@ fn handle_api(
             fs::write(&pending, json_str)
                 .and_then(|_| fs::rename(&pending, &paths.engine_cfg))
                 .map_err(|e| e.to_string())?;
+            let next_prompts = cfg.prompts.trim().to_ascii_lowercase();
+            if next_prompts != prev.prompts.trim().to_ascii_lowercase()
+                && matches!(next_prompts.as_str(), "auto" | "keys" | "xbox" | "playstation")
+            {
+                let active = paths.active(false);
+                let mut map = HashMap::new();
+                map.insert("Prompts".to_owned(), next_prompts);
+                let _ = ini::update_ini_keys(&active.bindings_ini, &map);
+            }
             Ok(json!({ "ok": true }))
         }
         "launch_game" => launch_game(paths),

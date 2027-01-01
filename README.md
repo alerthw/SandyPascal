@@ -1,8 +1,10 @@
-# SandyPascal Studio 2.0.0 Beta 2
+# SandyPascal Studio 2.0.0
 
 [Русский](README.ru.md) · [Credits](ATTRIBUTION.md) · [Change log](CHANGELOG.md)
 
-Local Windows x64 compatibility runtime and launcher for D3D12. Supply your own compatible installation. The package contains no game files.
+Windows x64 compatibility runtime and launcher for D3D12 (built on PascalVice 0.9.22 / VODKA 0.9.1 / meshemu 1.5.1). Supply your own compatible installation. The package contains no game files.
+
+> **Upgrading from v1.1.x?** Run **Tools -> Offline Shader Precompilation (`Balanced`)** once after updating. The launcher shows a one-time notice until preparation finishes.
 
 ## Get started
 

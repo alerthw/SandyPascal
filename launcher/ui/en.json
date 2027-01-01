@@ -397,5 +397,10 @@
   "Параметры автоматического профиля заблокированы. Для их изменения выберите пользовательский профиль.": "Automatic settings are locked. Choose a custom profile to edit them.",
   "Запас декодированных данных. Автоматический профиль использует 150 мс.": "Decoded audio buffer. Automatic mode uses 150 ms.",
   "Диск кэша": "Cache drive",
-  "Копировать и выбрать": "Copy and switch"
+  "Копировать и выбрать": "Copy and switch",
+  "Обновите кэш шейдеров для v2.0.0": "Rebuild shader cache for v2.0.0",
+  "v2.0.0 перешёл на базу PascalVice + meshemu v1.5.1. Один раз запустите оффлайн-прекомпиляцию для плавной работы без фризов.": "v2.0.0 upgraded to PascalVice + meshemu v1.5.1. Run offline precompilation once to rebuild the shader cache smoothly.",
+  "Подготовить шейдеры": "Prepare shaders",
+  "Обход зависаний GPU (0x887A0006)": "GPU Hang Workaround (0x887A0006)",
+  "Light отключает LARP_MESH_INDEXED (помогает на части GTX 10xx при зависании устройства).": "Light disables LARP_MESH_INDEXED (workaround for 0x887A0006 device hangs on some GTX 10xx GPUs)."
 }

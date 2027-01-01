@@ -18,10 +18,13 @@ pub(super) fn panel(view: &SettingsView, theme: &Theme, scale: f32, opacity: u32
     footer(&mut canvas, theme, view);
     for i in 0..120 {
         let k = i as f32 / 119.0;
-        let col = Rgb([255,153,110]).mix(theme.accent, (2.0*k).min(1.0)).mix(Rgb([237,20,127]), (2.0*k-1.0).max(0.0));
-        canvas.fill(Rect::new(10.0+i as f32*10.0, 0.0, 10.0, 3.0), col);
+        let col = Rgb([255, 166, 112])
+            .mix(theme.accent, (2.0 * k).min(1.0))
+            .mix(Rgb([198, 60, 152]), (2.0 * k - 1.0).max(0.0));
+        canvas.fill(Rect::new(10.0 + i as f32 * 10.0, 0.0, 10.0, 3.0), col);
+        canvas.fill(Rect::new(10.0 + i as f32 * 10.0, 3.0, 10.0, 1.0), col.mix(theme.bg, 0.65));
     }
-    canvas.outline(PANEL, 10.0, 1.0, theme.line);
+    canvas.outline(PANEL, 10.0, 1.0, theme.line_strong.mix(theme.line, 0.45));
     canvas.finish(10.0)
 }
 
@@ -37,7 +40,11 @@ fn centred(c: &mut Canvas, rect: Rect, s: &str, style: TextStyle, colour: Rgb) {
 fn header(c: &mut Canvas, t: &Theme, view: &SettingsView) {
     c.rounded(Rect::new(5.0, 5.0, 176.0, FOOT.y - 10.0), 8.0, t.panel);
     text(c, LOGO.right() + 8.0, LOGO.center().y, "STUDIO", TITLE, t.fg);
-    text(c, EDGE, 74.0, "SandyPascal  /  02", NOTE, t.muted);
+    text(c, EDGE, 74.0, "SandyPascal", NOTE, t.muted);
+    let badge = Rect::new(EDGE + 88.0, 64.0, 48.0, 19.0);
+    c.rounded(badge, 6.0, t.accent.mix(t.panel, 0.78));
+    c.outline(badge, 6.0, 1.0, t.accent.mix(t.line, 0.45));
+    centred(c, badge, "v2.0", TextStyle::new(Face::Bold, 11.5), t.fg);
     c.fill(Rect::new(EDGE, 94.0, 126.0, 1.0), t.line_strong);
     if let Some(tab) = view.tabs.get(view.tab) {
         text(c, LEAD.x, CLOSE.center().y, &fit(tab, TITLE, CLOSE.x - LEAD.x - 20.0), TITLE, t.fg);
@@ -45,8 +52,10 @@ fn header(c: &mut Canvas, t: &Theme, view: &SettingsView) {
     widgets::logo(c, t, Point::new(LOGO.x, LOGO.y), LOGO.width);
     for (i, rect) in tabs(view) {
         let colour = if i == view.tab {
-            c.rounded(slab(rect), 9.0, t.surface.mix(t.accent, 0.18));
-            c.rounded(Rect::new(rect.x+4.0, rect.y+10.0, 4.0, rect.height-20.0), 2.0, t.accent);
+            let box_rect = slab(rect);
+            c.rounded(box_rect, 9.0, t.surface.mix(t.accent, 0.22));
+            c.outline(box_rect, 9.0, 1.0, t.line_strong.mix(t.accent, 0.42));
+            c.rounded(Rect::new(rect.x + 4.0, rect.y + 10.0, 4.0, rect.height - 20.0), 2.0, t.accent);
             t.fg
         } else if view.hover == Some(Target::Tab(i)) {
             c.rounded(slab(rect), 9.0, t.hover);
@@ -139,7 +148,8 @@ fn list(c: &mut Canvas, t: &Theme, view: &SettingsView) {
 fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, rect: Rect, setting: &Setting) {
     let selected = view.selected == i;
     if selected {
-        c.surface(rect, 8.0, t.surface);
+        c.surface(rect, 8.0, t.surface.mix(t.accent, 0.08));
+        c.rounded(Rect::new(rect.x + 3.0, rect.y + 10.0, 3.0, (rect.height - 20.0).max(0.0)), 1.5, t.accent);
     }
     let y = rect.center().y;
     let control = control_rect(&setting.control, y);

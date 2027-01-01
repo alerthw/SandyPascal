@@ -128,6 +128,29 @@ static PENDING_SEASON_SYNC: AtomicBool = AtomicBool::new(true);
 /// Tracks a weather type whose overtime persistence was explicitly cancelled via
 /// `CLEAR_WEATHER_TYPE_PERSIST` mid-transition, or `-1` when none was cleared.
 static EXPLICIT_OVER_CLEAR: AtomicI32 = AtomicI32::new(-1);
+static APPLIED_WEATHER_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Maps F10 -> Mods `weather_override` setting (1..=7) to real 1.0.2.1 weather hashes.
+fn weather_override_kind(mode: u8) -> Option<(u32, &'static str)> {
+    match mode {
+        1 => Some((0x36A8_3D84, "clear")),
+        2 => Some((0x995C_7F44, "drizzle")),
+        3 => Some((0x54A6_9840, "rain")),
+        4 => Some((0x7C1C_4A13, "thunderstorm")),
+        5 => Some((0x320D_0951, "hurricane")),
+        6 => Some((0x75A9_E268, "hail")),
+        7 => Some((0xB17F_6111, "sandstorm")),
+        _ => None,
+    }
+}
+
+unsafe fn find_type_by_kind(t: &At, target_kind: u32) -> Option<i32> {
+    let count = unsafe { get::<u32>(t.g(t.w.globals.type_count)) };
+    if count == 0 || count > 512 {
+        return None;
+    }
+    (0..count as i32).find(|&i| unsafe { type_kind(t, i) } == Some(target_kind))
+}
 /// Updates left in which a step to the schedule's weather is one of ours, to be faded.
 static RELEASED: AtomicU32 = AtomicU32::new(0);
 /// The fade under way (`fade_id`), or `NO_FADE`.
@@ -2045,11 +2068,36 @@ fn update_dynamic(t: &At, now: Instant) {
                 expect_schedule();
             }
         }
-        if let Some(why) = release_reason
-            && release_weather_lock_on_game_thread(t, why)
-            && let Ok(mut wd) = watchdog().lock()
-        {
-            wd.hold.let_go(now);
+        let mod_weather = larp_hle::settings::weather_override();
+        let applied_mod = APPLIED_WEATHER_OVERRIDE.load(Ordering::Relaxed);
+        if mod_weather == 0 {
+            if applied_mod != 0 {
+                APPLIED_WEATHER_OVERRIDE.store(0, Ordering::Release);
+                if on_mission == 0 && active_presets == 0 {
+                    t.clear_forced_weather();
+                    expect_schedule();
+                    tracing::info!("weather: F10 Mods override cleared -> returning to schedule");
+                }
+            }
+            if let Some(why) = release_reason
+                && release_weather_lock_on_game_thread(t, why)
+                && let Ok(mut wd) = watchdog().lock()
+            {
+                wd.hold.let_go(now);
+            }
+        } else if on_mission == 0 && active_presets == 0 {
+            if let Some((kind_hash, label)) = weather_override_kind(mod_weather) {
+                if let Some(idx) = find_type_by_kind(t, kind_hash) {
+                    if mod_weather != applied_mod || (force_type != idx && over_type != idx && on_screen != idx) {
+                        t.start_overtime_weather(idx as u32, 6.0, 1);
+                        APPLIED_WEATHER_OVERRIDE.store(mod_weather, Ordering::Release);
+                        tracing::info!("weather: F10 Mods override applied {label} (#{idx})");
+                    }
+                } else if mod_weather != applied_mod {
+                    APPLIED_WEATHER_OVERRIDE.store(mod_weather, Ordering::Release);
+                    tracing::warn!("weather: F10 Mods override {label} ({kind_hash:#010x}) not found in table");
+                }
+            }
         }
     }
 }

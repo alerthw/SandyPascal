@@ -51,8 +51,17 @@ impl Layout<'_> {
                 Block::Divider => canvas.fill(r, t.line),
             }
         }
-        canvas.fill(Rect::new(10.0, 0.0, (self.size.width - 20.0).max(0.0), 2.0), t.accent);
-        canvas.outline(Rect::new(0.0, 0.0, self.size.width, self.size.height), 10.0, 1.0, t.line);
+        let bar_w = (self.size.width - 20.0).max(0.0);
+        let slices = 40usize;
+        let sw = bar_w / slices as f32;
+        for i in 0..slices {
+            let k = i as f32 / (slices - 1) as f32;
+            let col = Rgb([255, 166, 112])
+                .mix(t.accent, (2.0 * k).min(1.0))
+                .mix(Rgb([198, 60, 152]), (2.0 * k - 1.0).max(0.0));
+            canvas.fill(Rect::new(10.0 + i as f32 * sw, 0.0, sw + 0.5, 2.5), col);
+        }
+        canvas.outline(Rect::new(0.0, 0.0, self.size.width, self.size.height), 10.0, 1.0, t.line_strong.mix(t.line, 0.45));
         canvas.finish(10.0)
     }
 }
@@ -74,7 +83,9 @@ fn rate(c: &mut Canvas, t: &Theme, r: Rect, displayed: f32, real: Option<f32>) {
         let Some(v) = fps else { continue };
         let x = r.x + i as f32 * (width + 10.0);
         let colour = if i == 0 { t.accent } else { t.ok };
-        c.rounded(Rect::new(x, r.y, width, r.height), 7.0, t.panel.mix(colour,0.09));
+        let card_rect = Rect::new(x, r.y, width, r.height);
+        c.rounded(card_rect, 7.0, t.panel.mix(colour, 0.12));
+        c.outline(card_rect, 7.0, 1.0, colour.mix(t.line, 0.58));
         let caption = if i == 1 { crate::tr("REAL FPS", "ИГРА FPS") }
             else if real.is_some() { crate::tr("DISPLAY FPS", "ЭКРАН FPS") } else { "FPS" };
         left(c,x+9.0,r.y+10.0,caption,label,colour);

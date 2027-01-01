@@ -120,9 +120,18 @@ fn sanitize_interp(interp: f32) -> f32 {
     }
 }
 
+/// Blends precipitation between weather types.
+///
+/// Waits until 30% of a dry-to-wet transition (`interp >= 0.30`) before starting
+/// rainfall and clears a wet-to-dry transition by 70% so rain does not fall under
+/// a clear sky (matching the onset/cutoff gating in tequila v1.1.0).
 fn blend_rain(prev: f32, next_idx: i32, next: f32, interp: f32) -> f32 {
     if next_idx < 0 {
         prev
+    } else if prev <= 0.0 && next > 0.0 {
+        next * ((interp - 0.30) / 0.70).clamp(0.0, 1.0)
+    } else if prev > 0.0 && next <= 0.0 {
+        prev * (1.0 - (interp / 0.70).clamp(0.0, 1.0))
     } else {
         prev * (1.0 - interp) + next * interp
     }
@@ -1007,6 +1016,16 @@ mod tests {
         assert_eq!(sanitize_interp(-0.2), 0.0);
         assert_eq!(blend_rain(0.75, -1, 0.0, 1.0), 0.75);
         assert_eq!(blend_rain(0.75, 8, 0.25, 0.5), 0.5);
+        // Dry -> wet waits until 30% transition before rainfall begins.
+        assert_eq!(blend_rain(0.0, 8, 1.0, 0.1), 0.0);
+        assert_eq!(blend_rain(0.0, 8, 1.0, 0.30), 0.0);
+        assert!((blend_rain(0.0, 8, 1.0, 0.65) - 0.5).abs() < 1e-5);
+        assert_eq!(blend_rain(0.0, 8, 1.0, 1.0), 1.0);
+        // Wet -> dry clears by 70% transition so rain stops before clear sky settles.
+        assert_eq!(blend_rain(1.0, 1, 0.0, 0.0), 1.0);
+        assert!((blend_rain(1.0, 1, 0.0, 0.35) - 0.5).abs() < 1e-5);
+        assert_eq!(blend_rain(1.0, 1, 0.0, 0.70), 0.0);
+        assert_eq!(blend_rain(1.0, 1, 0.0, 1.0), 0.0);
     }
 
     #[test]
@@ -1343,7 +1362,7 @@ mod tests {
                 }),
                 &world.fx,
             );
-            assert_eq!(world.intensity(), 0.375);
+            assert_eq!(world.intensity(), 0.75 * (1.0 - (0.5_f32 / 0.70).clamp(0.0, 1.0)));
             assert_eq!(types.preset(17), types.preset(8));
             assert_eq!(types.preset(18), Some(world.dry.as_ptr() as usize));
             state.update(Some(types), Some(Blend { next: 18, ..WET }), &world.fx);
@@ -1736,9 +1755,9 @@ mod tests {
         assert!(run(table, mgr, 17, 18, 0.5, 0.75) > 0);
         for _ in 0..32 {
             assert_eq!(run(table, mgr, 17, 18, 0.25, 0.75), 0);
-            assert_eq!(run(table, mgr, 18, 0, 0.5, 0.375), 0);
+            assert_eq!(run(table, mgr, 18, 0, 0.5, 0.75 * (1.0 - (0.5_f32 / 0.70).clamp(0.0, 1.0))), 0);
             assert_eq!(run(table, mgr, 0, u32::MAX, 0.0, -1.0), 0);
-            assert_eq!(run(table, mgr, 0, 17, 0.75, 0.5625), 0);
+            assert_eq!(run(table, mgr, 0, 17, 0.75, 0.75 * ((0.75_f32 - 0.30) / 0.70).clamp(0.0, 1.0)), 0);
         }
         // Changing either root independently must invalidate even when the
         // new address lies inside an already cached region.

@@ -166,6 +166,8 @@
     xess: 'Intel XeSS',
     rcas: 'AMD RCAS',
     cas: 'AMD CAS',
+    off: 'Выкл',
+    light: 'Light (LARP_MESH_INDEXED=0)',
     'day / indoor': 'День / Интерьер',
     'night / contrast': 'Ночь / Контраст',
   };
@@ -308,7 +310,11 @@
         stopPreparePoll();
         const btn = el('btn-prepare-shaders');
         if (btn) btn.disabled = false;
-        if (st.ok === true) showToast('Прекомпиляция шейдеров завершена');
+        if (st.ok === true) {
+          showToast('Прекомпиляция шейдеров завершена');
+          const banner = el('cache-v2-banner');
+          if (banner) banner.hidden = true;
+        }
         await refreshStatus();
       }
     } catch {
@@ -638,6 +644,7 @@
         { k: 'defer_lists', t: 'Многопоточная трансляция (Defer Lists)', d: 'Распараллеливание списков на 8 потоков', type: 'bool' },
         { k: 'skip_shadow_mesh', t: 'Фильтр теней меш-шейдеров', d: 'Пропуск дальних каскадов теней для GTX Pascal', type: 'select', vals: ['close', 'far', 'off', 'all'] },
         { k: 'pipeline_precompile', t: 'Предкомпиляция шейдеров при старте', d: 'Auto подбирает режим для видеокарты. Full загружает всю историю, иногда более 100 000 вариантов. Lazy ускоряет старт.', type: 'select', vals: ['auto', 'full', 'lazy'] },
+        { k: 'hang_workaround', t: 'Обход зависаний GPU (0x887A0006)', d: 'Light отключает LARP_MESH_INDEXED (помогает на части GTX 10xx при зависании устройства).', type: 'select', vals: ['off', 'light'] },
         { k: 'driver_cache_trim', t: 'Обрезка NVIDIA DXCache', d: 'Прогрев и очистка холодных страниц кэша драйвера', type: 'bool' },
       ],
     },
@@ -819,9 +826,26 @@
       state.engine = data.engine || {};
       if (data.version) {
         const vb = el('ver-badge');
-        if (vb) vb.textContent = 'SP v' + data.version + ' · Beta 2';
+        if (vb) vb.textContent = 'SP v' + data.version;
         const ud = el('update-desc');
         if (ud) ud.textContent = 'v' + data.version + ' · Проверить на GitHub';
+      }
+      const banner = el('cache-v2-banner');
+      const dismissKey = 'sp_cache_banner_dismissed_' + (data.version || '2.0.0');
+      let dismissed = false;
+      try { dismissed = localStorage.getItem(dismissKey) === '1'; } catch {}
+      if (banner) {
+        banner.hidden = !(data.cache_needs_v2_rebuild && !dismissed);
+        const runBtn = el('cache-v2-run');
+        if (runBtn) runBtn.onclick = () => {
+          el('tools').showModal();
+          cacheStatus().catch(cacheError);
+        };
+        const disBtn = el('cache-v2-dismiss');
+        if (disBtn) disBtn.onclick = () => {
+          banner.hidden = true;
+          try { localStorage.setItem(dismissKey, '1'); } catch {}
+        };
       }
       document.getElementById('quick-close-launch').checked = Boolean(state.engine.close_on_launch);
       renderF10();

@@ -383,6 +383,8 @@ fn derive(h: &Value, c: &Value) -> Res<Value> {
     let scale_num = if scale == "F10" { "F10" } else { scale_env(scale) };
     Ok(json!({
         "gpu": g,
+        "ram": ram,
+        "amd": number(&g["vendor"]) == 0x1002,
         "cpu": cpu,
         "mesh": mesh,
         "legacy": legacy_gpu,
@@ -854,6 +856,7 @@ fn apply_shader_env(cmd: &mut Command, p: &Paths, a: &Value, use_meshemu: bool, 
     if ambient_live.is_file() {
         cmd.env("LARP_AMBIENT_LIVE", &ambient_live);
     }
+    let hang_light = eng.hang_workaround.trim().eq_ignore_ascii_case("light");
     cmd.env("LARP_SHADER_REPLACE", shader_pack(p.vodka_dir.join("shader-replace"), &p.local_root)?)
         .env("SP_CPU", text(&a["cpu"]))
         .env("SP_MESH", text(&a["mesh"]))
@@ -864,7 +867,7 @@ fn apply_shader_env(cmd: &mut Command, p: &Paths, a: &Value, use_meshemu: bool, 
         .env("LARP_AMBIENT_WHOLE", "1")
         .env("LARP_ADAPTIVE_MIP_LIMITS", "1")
         .env("LARP_ALIAS_TILED_KINDS", "1")
-        .env("LARP_MESH_INDEXED", "1")
+        .env("LARP_MESH_INDEXED", if hang_light { "0" } else { "1" })
         .env("LARP_COMPUTE_CONST_TABLES", "1")
         .env("LARP_ASYNC_COMPUTE", if custom && eng.async_compute && !legacy_gpu && a["arc_safe"] != true { "1" } else { "0" });
     if use_meshemu {
@@ -888,11 +891,19 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan, playing: bool) -> Re
     let legacy_gpu = a["legacy"] == true;
     apply_shader_env(cmd, p, a, use_meshemu, legacy_gpu)?;
     let drawn_floor_mb = number(&a["preload_drawn_floor_mb"]).max(512);
+    let is_amd = number(&a["gpu"]["vendor"]) == 0x1002 || a["amd"] == true;
+    let ram_mb = number(&a["ram"]);
+    let low_ram = (1..=20_000).contains(&ram_mb) || a["driver_cache_trim"] == true;
     if playing {cmd.env("SP_TELEMETRY", p.local_root.join("status.json"));}
+    if low_ram {
+        cmd.env("LARP_HOST_RAM_FLOOR_MB", "2048")
+            .env("LARP_INFLATE_CACHE_MB", "64")
+            .env("LARP_PIPELINE_BLOBS_MEMORY_MB", "96");
+    }
     cmd
         // Universal v2.0.0 (PascalVice 0.9.22 + SandyPascal) active runtime flags
         .env("LARP_SWAP_BUFFERS", "3")
-        .env("LARP_PRESENT_QUEUE", "1")
+        .env("LARP_PRESENT_QUEUE", if is_amd { "0" } else { "1" })
         .env("LARP_FG_NO_TEARING", "auto")
         .env("LARP_PIPELINE_WAIT_MS", "8")
         .env("LARP_PIPELINE_BANNER", "startup")
@@ -952,8 +963,8 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan, playing: bool) -> Re
             .env("LARP_HEAP_GAP", "4096")
             .env("LARP_ENTRY_BUSY_DIRECT", "1");
         if a["driver_cache_trim"] == true {
-            cmd.env("LARP_INFLATE_CACHE_MB", "96")
-                .env("LARP_PIPELINE_BLOBS_MEMORY_MB", "128");
+            cmd.env("LARP_INFLATE_CACHE_MB", "64")
+                .env("LARP_PIPELINE_BLOBS_MEMORY_MB", "96");
         }
         let cache_gb = a["disk"].as_u64().unwrap_or(16).max(24);
         cmd.env("LARP_DSTORAGE_CACHE_GB", cache_gb.to_string());

@@ -260,6 +260,12 @@ pub fn full_reflections() -> bool {
 // The menu writes only the choice. The weather thread owns all game memory changes.
 static RAIN_FIX: AtomicU8 = AtomicU8::new(0);
 static RAIN_HOOK: AtomicBool = AtomicBool::new(false);
+static WEATHER_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// Live free-roam weather override selected in F10 -> Mods (0 = game schedule).
+pub fn weather_override() -> u8 {
+    WEATHER_OVERRIDE.load(Ordering::Relaxed)
+}
 
 /// Interpret LARP_RAIN_FIX the same way at hook installation and in F10.
 pub fn rain_fix_default(value: Option<&str>) -> bool {
@@ -440,6 +446,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::NeuralRenderingPreset
         | Target::RainFix
         | Target::AmbientPreset
+        | Target::WeatherOverride
         | Target::StickSensitivity(_)
         | Target::StickCurve(_)
         | Target::PerfAlerts
@@ -562,6 +569,7 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::ColorFilter => larp_gpu::color_filter::ask(value),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::AmbientPreset => larp_gpu::ambient::set_lighting_preset(value.map(|v| v as u8)),
+        Target::WeatherOverride => WEATHER_OVERRIDE.store(value.map_or(0, |v| (v.round().clamp(0.0, 7.0)) as u8), Ordering::Relaxed),
         Target::PanelKey(_) | Target::PanelScale => panels::apply(def, value),
         Target::StickSensitivity(stick) => sticks::set_sensitivity(stick, value.unwrap_or(1.0)),
         Target::StickCurve(stick) => sticks::set_quadratic(stick, value == Some(1.0)),
@@ -597,6 +605,10 @@ fn ours_status(def: &Setting) -> String {
             "Rain Fix unavailable. Requires the weather hook for build 1.0.2.1.".into()
         }
         Target::RainFix => String::new(),
+        Target::WeatherOverride if !RAIN_HOOK.load(Ordering::Relaxed) => {
+            "Weather override unavailable. Requires the weather hook for build 1.0.2.1.".into()
+        }
+        Target::WeatherOverride => String::new(),
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameWarp | Target::FrameWarpReach => larp_gpu::framewarp::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
@@ -1143,6 +1155,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::PanelKey(_)
             | Target::RainFix
             | Target::AmbientPreset
+            | Target::WeatherOverride
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
             | Target::PerfAlerts
@@ -1209,6 +1222,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::PanelKey(_)
             | Target::RainFix
             | Target::AmbientPreset
+            | Target::WeatherOverride
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
             | Target::PerfAlerts
