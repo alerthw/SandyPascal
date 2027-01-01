@@ -1,3 +1,20 @@
+# SandyPascal Studio v2.0.2
+
+Hotfix for `v2.0.1` — **no shader cache rebuild required** when upgrading from `v2.0.0` / `v2.0.1`.
+
+- **Full `v1.0.7` / `v1.1.4` CPU Sync & Submission Stack Restored:**
+  - Ported `waits.rs` lock-free user-space `UserSem` + auto-promoting `ShadowEvent` (`WaitOnAddress` / `WakeByAddressSingle`) and all 11 Win32 sync exports (`CreateEventA/W`, `SetEvent`, `ResetEvent`, `CreateSemaphoreW/ExW`, `ReleaseSemaphore`, `CloseHandle`, `WaitForSingleObject/Ex`, `WaitForMultipleObjects`, `LARP_WAIT_PROFILE`), while keeping `v2.0.x` `skip_task_yield_at` / `RecordingTask` / `framewaits::title_sleep`. Conservative default spins (`LARP_USEM_SPIN=48`, `LARP_TC_SPIN_US=15`, `LARP_TC_TARGET_SPIN_US=10`, `LARP_HOT_EVT_SPIN_US=0`) cut kernel storm overhead without burning idle CPU.
+  - Restored `LARP_SUBMIT_RELEASE_ASYNC=1` (`larp-submit-release` worker), `LARP_SUBMIT_AHEAD_COALESCE_RELEASE=1`, and `LARP_SUBMIT_COALESCE_SIGNALS=1` (`Work::Signal` FIFO coalescing across same-queue `Work::Lists` in `submitahead.rs` + `queue.rs`).
+  - Restored `LARP_THIN_CHUNK=2048` (16 KiB, `128..=8192` override in `thin.rs`) to cut chunk handoffs and mutex contention vs `v2.0.x`'s `384`.
+  - Restored `tune_threads(8, 16, _)` to `(6, 7)` (fixing `v2.0.1`'s `thin=5` regression: `-1.83 FPS`, `thin_wait 29.5 -> 48.3 ms`) and switched `LARP_THIN_PRIORITY` to `demand` (steady `NORMAL`, `+1` priority inheritance only when a submission is blocked on a list).
+  - Restored `LARP_SKIP_SHADOW_MESH=pascal` on Pascal / legacy GPUs (live F10 `shadow_rendering` override preserved).
+  - Removed dead `LARP_AUDIO_REALTIME=1` (while keeping `v2.0.1`'s `tequila-sound` `MANY=4` / `HIGHEST` / `250 ms` buffer improvements).
+- **Fixed MVFG Frame Generation on `Game Default (TAAU)`:** restored native `CS_TAA2_Resolve` depth + motion vector capture (`pipeline.rs`, `draw.rs`, `dlssfg.rs`) so `MVFG` works again even with `upscaler = off` (`TAAU`), matching `v1.1.4`. Also fixed the F10 status string (`dlssfg.rs:408`) that hardcoded `"FSR generates..."` when `MVFG` was active.
+- **Softer Preset LODs (Background Car Wheels):** raised `lod_scale` floor from `0.25` to `0.5` on `PrettyLow`/`SandyPascalBoost`/`Low` and lowered `small_cull_threshold` (`4 -> 2` on `PrettyLow`/`Boost`/`Low`, `2 -> 1` on `SandyPascalPc`) so distant vehicles keep rounder wheels.
+- **Launcher:** bumped version to `2.0.2`.
+
+---
+
 # SandyPascal Studio v2.0.1
 
 Hotfix for `v2.0.0` — **no shader cache rebuild required** when upgrading from `v2.0.0`.

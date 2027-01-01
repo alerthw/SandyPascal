@@ -611,6 +611,43 @@ impl Ahead {
         self.lists
     }
 
+    pub(crate) fn queue_addr(&self) -> usize {
+        self.queue
+    }
+
+    pub(crate) fn can_coalesce(&self, other: &Ahead) -> bool {
+        if self.queue != other.queue || self.lists + other.lists > 128 {
+            return false;
+        }
+        matches!(
+            (&self.work, &other.work),
+            (
+                AheadWork::Detached { to: toa, tail: ta, .. },
+                AheadWork::Detached { to: tob, tail: tb, .. },
+            ) if toa == tob && ta.is_empty() && tb.is_empty()
+        )
+    }
+
+    pub(crate) fn coalesce(&mut self, other: Ahead) {
+        debug_assert!(self.can_coalesce(&other));
+        self.lists += other.lists;
+        if let (
+            AheadWork::Detached { head: head_a, .. },
+            AheadWork::Detached { head: head_b, .. },
+        ) = (&mut self.work, other.work)
+        {
+            for (taken_b, order_b) in head_b {
+                if let Some((taken_a, order_a)) = head_a.last_mut() {
+                    let base = taken_a.len();
+                    taken_a.extend(taken_b);
+                    order_a.extend(order_b.into_iter().map(|i| i + base));
+                } else {
+                    head_a.push((taken_b, order_b));
+                }
+            }
+        }
+    }
+
     pub(crate) fn run(self) {
         let this = self.queue as This;
         let Some(host) = crate::host::host() else {
@@ -658,7 +695,101 @@ impl Ahead {
         if pushed {
             mark_waiting(this);
         }
+        let release_async = submit_release_async_on();
+        if release_async {
+            if has_waiting_queues() {
+                kick_submit_release();
+            }
+        } else {
+            let coalesce_release = {
+                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *ON.get_or_init(|| {
+                    !matches!(
+                        std::env::var("LARP_SUBMIT_AHEAD_COALESCE_RELEASE").ok().as_deref().map(str::trim),
+                        Some("0" | "off" | "false" | "no")
+                    )
+                })
+            };
+            if pushed || !coalesce_release || !crate::submitahead::has_more_queued() {
+                release_held(false, Releaser::Queue);
+            }
+        }
+    }
+}
+
+pub(crate) fn has_waiting_queues() -> bool {
+    WAITING_LEN.load(Ordering::Acquire) != 0
+}
+
+/// `LARP_SUBMIT_RELEASE_ASYNC` (default ON when `LARP_SUBMIT_AHEAD=1`, `=0` disables):
+/// runs speculative `release_held(false, Releaser::Queue)` passes from `Ahead::run`
+/// on a dedicated `larp-submit-release` worker so `larp-submit-ahead` keeps moving.
+fn submit_release_async_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_SUBMIT_RELEASE_ASYNC").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        );
+        if on {
+            tracing::info!(
+                "submit ahead (LARP_SUBMIT_RELEASE_ASYNC=1): held queue releases run asynchronously on larp-submit-release"
+            );
+        }
+        on
+    })
+}
+
+static RELEASE_KICK: (std::sync::Mutex<bool>, std::sync::Condvar) =
+    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+fn kick_submit_release() {
+    static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let started = *STARTED.get_or_init(|| {
+        match std::thread::Builder::new()
+            .name("larp-submit-release".into())
+            .spawn(submit_release_worker)
+        {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(%error, "submit release: failed to spawn worker; running inline");
+                false
+            }
+        }
+    });
+    if !started {
         release_held(false, Releaser::Queue);
+        return;
+    }
+    let mut pending = lock(&RELEASE_KICK.0);
+    if !*pending {
+        *pending = true;
+        drop(pending);
+        RELEASE_KICK.1.notify_one();
+    }
+}
+
+fn submit_release_worker() {
+    crate::host::frame_thread();
+    crate::host::disable_thread_power_throttling();
+    // SAFETY: valid current-thread pseudo-handle; stays strictly below audio/pacer (HIGHEST=2).
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+    loop {
+        {
+            let mut pending = lock(&RELEASE_KICK.0);
+            while !*pending {
+                pending = RELEASE_KICK.1.wait(pending).unwrap_or_else(|e| e.into_inner());
+            }
+            *pending = false;
+        }
+        if has_waiting_queues() {
+            release_held(false, Releaser::Queue);
+        }
     }
 }
 
@@ -1274,15 +1405,13 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     crate::framewaits::signalled(fence as usize, value);
     if !this.is_null() && crate::submitahead::busy() {
         let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
-        crate::submitahead::push_call(move || {
-            let _ = signal_now(queue as This, fence.as_this(), value);
-        });
+        crate::submitahead::push_signal(queue, fence, value);
         return S_OK;
     }
     signal_now(this, fence, value)
 }
 
-fn signal_now(this: This, fence: This, value: u64) -> HRESULT {
+pub(crate) fn signal_now(this: This, fence: This, value: u64) -> HRESULT {
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;

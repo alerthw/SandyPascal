@@ -55,12 +55,20 @@ use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
-/// Words after which a stream is handed to the translating threads (384:
-/// the best of 128, 384, 1024 and 4096 at a heavy spot).
+/// Default words after which a stream is handed to the translating threads.
+/// Overridable via `LARP_THIN_CHUNK` (128..=8192); `2048` (16 KiB) collapses
+/// multi-chunk flushes and cuts handoff/lock overhead on busy CPUs.
 const CHUNK: usize = 384;
 
 fn chunk() -> usize {
-    CHUNK
+    static VAL: OnceLock<usize> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("LARP_THIN_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(128, 8192))
+            .unwrap_or(CHUNK)
+    })
 }
 
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
@@ -757,7 +765,8 @@ impl Pool {
     /// Move a stream into the pool only if it fits.
     fn keep(&mut self, s: &mut Vec<u64>) {
         let bytes = s.capacity() * 8;
-        if self.streams.len() < 1024 && s.capacity() <= 16 * CHUNK && self.bytes + bytes <= POOL_BYTES {
+        let max_cap = (16 * CHUNK).max(chunk().saturating_mul(4));
+        if self.streams.len() < 1024 && s.capacity() <= max_cap && self.bytes + bytes <= POOL_BYTES {
             s.clear();
             self.bytes += bytes;
             self.streams.push(std::mem::take(s));
@@ -822,7 +831,7 @@ fn give_back_to(mut streams: impl AsMut<[Vec<u64>]>, pool: &Mutex<Pool>) {
         let mut local = c.borrow_mut();
         while local.len() < TLS_WORDS_MAX {
             let Some(s) = streams.next() else { break };
-            if s.capacity() <= 16 * CHUNK {
+            if s.capacity() <= (16 * CHUNK).max(chunk().saturating_mul(4)) {
                 s.clear();
                 local.push(std::mem::take(s));
             }
@@ -3772,6 +3781,7 @@ fn start() {
     }
     tracing::info!(
         threads = n,
+        chunk = chunk(),
         cap_16t = cap_16t(),
         early_priority = early_priority(),
         largest_first = by_size,
@@ -5609,7 +5619,7 @@ fn translate(list: This, stream: &[u64], recording: &Recording) -> (u64, bool) {
     // SAFETY: `list` is always a non-thin back `List` owned exclusively by
     // this translator. The borrow ends with each run of calls, before a call
     // that takes the list itself and so makes its own.
-    while let Some((op, w)) = translate_run(unsafe { super::recording(list) }, &mut commands, recording, &mut progress) {
+    while let Some((op, w)) = translate_run(list, unsafe { super::recording(list) }, &mut commands, recording, &mut progress) {
         closed |= translate_call(list, op, w, recording);
     }
     if let Some(outer) = outer {
@@ -5630,6 +5640,7 @@ struct Progress {
 /// itself, which is returned (none: the stream is at its end).
 #[inline]
 fn translate_run<'a>(
+    title_list: This,
     back: &mut Recorded,
     commands: &mut impl Iterator<Item = (u64, &'a [u64])>,
     recording: &Recording,
@@ -5747,7 +5758,7 @@ fn translate_run<'a>(
                 let _zone = larp_tracy::zone_fine!("list: dispatch");
                 counts.dispatches += 1;
                 let (x, y, z) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
-                super::with_back_state(back, |host, s| s.dispatch(host, x, y, z, false, word(w, 3)));
+                super::with_back_state(back, |host, s| s.dispatch(host, title_list, x, y, z, false, word(w, 3)));
             }
             plain_op::DISPATCH_X => {
                 let _zone = larp_tracy::zone_fine!("list: dispatch");
@@ -5761,7 +5772,7 @@ fn translate_run<'a>(
                 #[cfg(feature = "diagnostics")]
                 super::note_dispatch_x_flags(flags);
                 let threads = flags & super::USE_THREAD_DIMENSIONS != 0;
-                super::with_back_state(back, |host, s| s.dispatch(host, x, y, z, threads, word(w, 4)));
+                super::with_back_state(back, |host, s| s.dispatch(host, title_list, x, y, z, threads, word(w, 4)));
             }
             plain_op::DISPATCH_MESH => {
                 let _zone = larp_tracy::zone_fine!("list: mesh dispatch");

@@ -395,9 +395,9 @@ pub fn status() -> String {
         Ok(found) => found,
         Err(why) => return unavailable_status(&why),
     };
-    // The layer's upscaler, whose dispatch gives the inputs: as the title
-    // was last told, without fixing what it is told first.
-    if !crate::dlss::on() {
+    // MVFG can capture motion vectors and depth natively from CS_TAA2_Resolve
+    // even when the title's own TAAU (`upscaler = off`) is active.
+    if generator != Generator::Mvfg && !crate::dlss::on() {
         return "Needs the layer's upscaler (DLSS or FSR) on.".to_owned();
     }
     let count = asked.min(most);
@@ -405,14 +405,11 @@ pub fn status() -> String {
     if generator == Generator::Dlss {
         return dlss_status(asked, most, active.then(|| SL_PRESENTS.load(Relaxed)));
     }
-    let mut said = if active {
-        format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version())
-    } else {
-        match generator {
-            Generator::Dlss => format!("DLSS generates {count} to each frame ({}x); Streamline shows and paces them.", count + 1),
-            Generator::Fsr => format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version()),
-            Generator::Mvfg => format!("MVFG generates {count} to each frame ({}x).", count + 1),
-        }
+    let mut said = match generator {
+        Generator::Dlss => format!("DLSS generates {count} to each frame ({}x); Streamline shows and paces them.", count + 1),
+        Generator::Fsr => format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version()),
+        Generator::Mvfg if active => format!("MVFG generates {count} to each frame ({}x).", count + 1),
+        Generator::Mvfg => format!("MVFG generates {count} to each frame ({}x).", count + 1),
     };
     if asked > most {
         said.push_str(&format!(" Its most is {}x.", most + 1));
@@ -546,7 +543,7 @@ pub fn running() -> Option<Generator> {
 /// restart-pending requests, or requests while the layer upscaler is off,
 /// return `false` so native pacing stays eligible.
 pub(crate) fn generator_effective() -> bool {
-    running().is_some() || (wanted().1 != 0 && crate::dlss::on())
+    running().is_some() || (wanted().1 != 0 && (wanted().0 == Generator::Mvfg || crate::dlss::on()))
 }
 
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -977,6 +974,98 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
 
 fn wants_inputs() -> bool {
     generated_each() != 0 || shared_inputs()
+}
+
+pub(crate) fn wants_native_inputs() -> bool {
+    generated_each() != 0 && running() == Some(Generator::Mvfg)
+}
+
+fn native_mv_scale(render: [u32; 2]) -> [f32; 2] {
+    if let Some(scale) = mvfg_scale_override() {
+        return scale;
+    }
+    let _ = render;
+    // RAGE velocity buffer (`SRV(1,80)`, R16G16_FLOAT) already stores motion vectors
+    // directly in render pixels pointing from B (current) to A (previous): `A(p + m) = B(p)`.
+    [1.0, 1.0]
+}
+
+/// Detects camera scene cuts between consecutive native `CS_TAA2_Resolve` dispatches.
+fn native_scene_cut(cam: &Camera, render: [u32; 2]) -> bool {
+    static LAST: Mutex<Option<(Camera, [u32; 2])>> = Mutex::new(None);
+    let mut guard = held(&LAST);
+    let prev = guard.replace((*cam, render));
+    let Some((p, prev_render)) = prev else {
+        return true;
+    };
+    if prev_render != render || (cam.fov_degrees - p.fov_degrees).abs() > 2.5 {
+        return true;
+    }
+    let dot3 = |a: [f32; 4], b: [f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let right_dot = dot3(cam.matrix[0], p.matrix[0]);
+    let up_dot = dot3(cam.matrix[1], p.matrix[1]);
+    let back_dot = dot3(cam.matrix[2], p.matrix[2]);
+    if right_dot < 0.75 || up_dot < 0.75 || back_dot < 0.75 {
+        return true;
+    }
+    let dx = cam.matrix[3][0] - p.matrix[3][0];
+    let dy = cam.matrix[3][1] - p.matrix[3][1];
+    let dz = cam.matrix[3][2] - p.matrix[3][2];
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    dist_sq > 225.0 || (dist_sq > 9.0 && back_dot < 0.94)
+}
+
+/// Captures real scene depth, motion vectors, and camera directly from RAGE's
+/// `CS_TAA2_Resolve` compute dispatch so MVFG works natively without DLSS/FSR.
+pub(crate) fn dispatched_native(
+    list: &HostList,
+    title_list: This,
+    depth: This,
+    vectors: This,
+    render: [u32; 2],
+    upscale: [u32; 2],
+) {
+    if !wants_native_inputs() {
+        return;
+    }
+    let Some(cam) = CAMERA_SOURCE.get().and_then(|read| read()) else {
+        return;
+    };
+    let reset = native_scene_cut(&cam, render);
+    let vectors_scale = native_mv_scale(render);
+    {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                render = format_args!("{}x{}", render[0], render[1]),
+                upscale = format_args!("{}x{}", upscale[0], upscale[1]),
+                vectors_scale = format_args!("{:.1},{:.1}", vectors_scale[0], vectors_scale[1]),
+                near = cam.near,
+                far = cam.far,
+                fov_deg = cam.fov_degrees,
+                "native MVFG: first CS_TAA2_Resolve capture"
+            );
+        }
+    }
+    dispatched(
+        list,
+        title_list,
+        &Dispatched {
+            depth,
+            vectors,
+            calm: None,
+            render,
+            upscale,
+            vectors_scale,
+            jitter: [0.0, 0.0],
+            reset,
+            planes: [cam.far, cam.near],
+            fov: cam.fov_degrees.to_radians(),
+            depth_inverted: true,
+            vectors_jittered: false,
+            vectors_at_output: false,
+        },
+    );
 }
 
 fn shared_inputs() -> bool {

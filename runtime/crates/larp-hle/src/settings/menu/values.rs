@@ -232,17 +232,17 @@ pub(crate) fn preset_value(preset: GraphicsPreset, key: &str) -> &'static str {
             Custom => "default",
         },
         "lod_scale" => match preset {
-            // Keep >= 0.25 so tree trunks and close sub-meshes never vanish.
-            UltraLow | VeryLow | PrettyLow | SandyPascalBoost | Low => "0.25",
-            SandyPascalPc | Medium => "0.5",
+            // Keep >= 0.5 on standard/boost presets so background vehicles keep round wheels.
+            UltraLow | VeryLow => "0.25",
+            PrettyLow | SandyPascalBoost | Low | SandyPascalPc | Medium => "0.5",
             High => "0.75",
             Ultra => "1",
             Custom => "default",
         },
         "small_cull_threshold" => match preset {
-            UltraLow | VeryLow | PrettyLow | SandyPascalBoost => "4",
-            Low | SandyPascalPc => "2",
-            Medium => "1",
+            UltraLow | VeryLow => "4",
+            PrettyLow | SandyPascalBoost | Low => "2",
+            SandyPascalPc | Medium => "1",
             High | Ultra => "0.5",
             Custom => "default",
         },

@@ -147,8 +147,8 @@ fn scale_mode_name(scale: &str) -> &'static str {
 /// Seeds the launcher's recommended `upscaler_mode` into `settings.ini` only
 /// when absent/default, instead of exporting `LARP_UPSCALER` / `LARP_UPSCALER_SCALE`
 /// env vars that permanently lock F10's Upscaler rows (Issue #20).
-/// Leaving `upscaler` unset lets the runtime auto-pick DLSS on RTX or FSR elsewhere
-/// while keeping both F10 rows 100% editable live.
+/// Leaving `upscaler` as `default` auto-picks DLSS on RTX or FSR elsewhere;
+/// explicit `off` keeps the game's TAAU (and MVFG still captures `CS_TAA2_Resolve`).
 fn seed_upscaler_defaults(settings_ini: &Path, scale: &str) {
     let mode = scale_mode_name(scale);
     if !settings_ini.is_file() {
@@ -178,8 +178,8 @@ fn tune_threads(cores: u64, threads: u64, _emulated_cpu: bool) -> (u64, u64) {
     } else if cores <= 7 || threads <= 12 {
         (5, 5)
     } else if cores <= 9 || threads <= 16 {
-        // Leave headroom for title threads, DStorage, and tequila-sound (avoids thin_wait spikes).
-        (6, 5)
+        // Restore seven translation workers (v2.0.1's 5 choked thin_wait 29.5->48.3 ms and lost ~1.8 FPS).
+        (6, 7)
     } else {
         (7, 8)
     }
@@ -892,6 +892,7 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan, playing: bool) -> Re
     apply_shader_env(cmd, p, a, use_meshemu, legacy_gpu)?;
     let drawn_floor_mb = number(&a["preload_drawn_floor_mb"]).max(512);
     let is_amd = number(&a["gpu"]["vendor"]) == 0x1002 || a["amd"] == true;
+    let is_pascal = !legacy_gpu && number(&a["gpu"]["vendor"]) == 0x10de && a["mesh"] == "emulated" && a["gpu"]["mesh"] == false;
     let ram_mb = number(&a["ram"]);
     let low_ram = (1..=20_000).contains(&ram_mb) || a["driver_cache_trim"] == true;
     if playing {cmd.env("SP_TELEMETRY", p.local_root.join("status.json"));}
@@ -915,7 +916,17 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan, playing: bool) -> Re
         .env("LARP_SHED_DXIL", "1")
         .env("LARP_DSTORAGE_ZLIB_RECLAIM", "1")
         .env("LARP_DSTORAGE_STORE_ZLIB", "0")
-        .env("LARP_SMOOTH_PRESENTS", "1");
+        .env("LARP_SMOOTH_PRESENTS", "1")
+        // Full v1.0.7 / v1.1.4 CPU sync stack (conservative spin budgets keep CPU calm on 8T-16T).
+        .env("LARP_USER_SEMAPHORE", "1")
+        .env("LARP_USER_EVENT", "1")
+        .env("LARP_USEM_SPIN", "48")
+        .env("LARP_TC_SPIN_US", "15")
+        .env("LARP_TC_TARGET_SPIN_US", "10")
+        .env("LARP_HOT_EVT_SPIN_US", "0")
+        .env("LARP_SUBMIT_RELEASE_ASYNC", "1")
+        .env("LARP_SUBMIT_COALESCE_SIGNALS", "1")
+        .env("LARP_SUBMIT_AHEAD_COALESCE_RELEASE", "1");
     if a["scale"] == "F10" {
         if legacy_gpu {
             cmd.env("LARP_ONE_QUEUE", "1")
@@ -936,13 +947,14 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan, playing: bool) -> Re
         }
         cmd.env("LARP_KEPT_MIPS_MB", a["kept_mips_mb"].to_string());
         cmd.env("LARP_PRELOAD_NO_DEPTH", text(&a["preload_no_depth"]));
-        cmd.env("LARP_SKIP_SHADOW_MESH", "off");
+        cmd.env("LARP_SKIP_SHADOW_MESH", if is_pascal || legacy_gpu { "pascal" } else { "off" });
         cmd.env("LARP_PIPELINE_WORKERS", a["workers"].to_string())
             .env("LARP_IN_WORLD_PIPELINE_WORKERS", a["world"].to_string())
             .env("LARP_SUBRENDER_WORKERS", a["subrender"].to_string())
             .env("LARP_SUBRENDER_BOOST_PRIORITY", "normal")
             .env("LARP_THIN_THREADS", a["thin"].to_string())
-            .env("LARP_THIN_PRIORITY", "normal")
+            .env("LARP_THIN_CHUNK", "2048")
+            .env("LARP_THIN_PRIORITY", "demand")
             .env("LARP_SUBMIT_AHEAD", "1")
             .env("LARP_DEFER_LISTS", "1")
             .env("LARP_QUEUE_COALESCE", "1")
@@ -954,7 +966,6 @@ pub fn configure(cmd: &mut Command, p: &Paths, plan: &Plan, playing: bool) -> Re
             .env("LARP_OPT_RELEASE_HELD", "1")
             .env("LARP_TITLE_PRIORITY_MAX", a["title_priority_max"].to_string())
             .env("LARP_AUDIO_PRIORITY", "1")
-            .env("LARP_AUDIO_REALTIME", "1")
             .env("LARP_AUDIO_BUFFER_MS", "250")
             .env("LARP_PC_AUDIO_OPT", "1")
             .env("LARP_TRANSIENT_KEEP_ON_STREAM", "1")
@@ -1258,7 +1269,7 @@ fn profiles_by_vendor_and_capabilities() {
     assert_eq!(tune_threads(4, 4, true), (5, 2));
     assert_eq!(tune_threads(4, 8, true), (5, 4));
     assert_eq!(tune_threads(6, 12, false), (5, 5));
-    assert_eq!(tune_threads(8, 16, true), (6, 5));
+    assert_eq!(tune_threads(8, 16, true), (6, 7));
     assert_eq!(tune_threads(12, 24, false), (7, 8));
 
     // 21:9 ultrawide monitors auto-select matching 21:9 resolution.

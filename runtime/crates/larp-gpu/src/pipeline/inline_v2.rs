@@ -639,6 +639,7 @@ fn owned(shader: &Shader, t: &Translated, mut host: HostShader) -> Arc<Shader> {
         cull: shader.cull,
         ray_work: shader.ray_work,
         ambient: shader.ambient,
+        taa2_resolve: shader.taa2_resolve,
         container: shader.container.clone(),
         builder_spilled: OnceLock::new(),
         compile_started: Default::default(),

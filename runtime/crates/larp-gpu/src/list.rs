@@ -2920,12 +2920,12 @@ mod state {
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, false, crate::rr::next_upscale()));
+        with_state(this, |list, s| s.dispatch(list, this, x, y, z, false, crate::rr::next_upscale()));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, threads, crate::rr::next_upscale()));
+        with_state(this, |list, s| s.dispatch(list, this, x, y, z, threads, crate::rr::next_upscale()));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.

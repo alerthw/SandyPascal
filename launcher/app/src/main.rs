@@ -235,7 +235,6 @@ fn configure_profile(cmd:&mut Command, paths:&Paths, plan:&portable::Plan, eng:&
         .env("LARP_DEFER_LISTS", b(eng.defer_lists))
         .env("LARP_HEAP_SCATTER", b(eng.heap_scatter))
         .env("LARP_AUDIO_PRIORITY", "1")
-        .env("LARP_AUDIO_REALTIME", "1")
         .env("SP_AUDIO_LOCK", b(eng.audio_lock))
         .env("LARP_TICK_HOLD", b(eng.tick_hold))
         .env("LARP_AUDIO_BUFFER_MS", eng.audio_buffer_ms.min(500).to_string())

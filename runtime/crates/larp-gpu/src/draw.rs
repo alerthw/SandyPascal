@@ -10927,7 +10927,7 @@ impl State {
     /// Runs a dispatch on the host. `threads`: x, y and z count threads
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
-    pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool, rr_frame: u64) {
+    pub(crate) fn dispatch(&mut self, list: &HostList, title_list: This, x: u32, y: u32, z: u32, threads: bool, rr_frame: u64) {
         // A dispatch ends the mesh emulation's batch of corner draws (PascalVODKA).
         self.corner = None;
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -11047,6 +11047,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         inc_dispatched();
+        if p.stages.first().is_some_and(|s| s.shader.taa2_resolve)
+            && !crate::dlss::on()
+            && crate::dlssfg::wants_native_inputs()
+        {
+            self.capture_taa2_for_fg(list, title_list, p);
+        }
         if x != 0 && y != 0 && z != 0 {
             if crate::rrraw::armed() {
                 self.raw_dispatched(list, p);
@@ -11645,6 +11651,103 @@ impl State {
                 crate::rrraw::trace_drawn(list, viewport, &|slot, dwords| self.raw_title_view(false, slot, dwords));
             });
         }
+    }
+
+    /// Captures real scene depth and motion vectors from RAGE's native `CS_TAA2_Resolve`
+    /// dispatch so MVFG can run without an external DLSS/FSR/XeSS upscaler.
+    fn capture_taa2_for_fg(&self, list: &HostList, title_list: This, p: &HostPipeline) {
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return;
+        };
+        let mut depths: Vec<(This, [u32; 2], bool)> = Vec::new();
+        let mut mvs: Vec<(This, [u32; 2], bool)> = Vec::new();
+        let mut upscale: Option<([u32; 2], bool)> = None;
+        for u in &t.used {
+            if u.root != RootType::Table {
+                continue;
+            }
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                continue;
+            };
+            let Some(v) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else {
+                continue;
+            };
+            match (u.kind, v) {
+                (ResourceType::Srv, View::Shader(r, desc)) => {
+                    let Some(tex) = crate::resource::host_copy(r as This) else {
+                        continue;
+                    };
+                    // SAFETY: live D3D12 texture.
+                    let d = unsafe { tex.texture.GetDesc() };
+                    let (w, h) = (d.Width as u32, d.Height);
+                    if w < 320 || h < 180 {
+                        continue;
+                    }
+                    let view_fmt = desc.map(|words| crate::resource::pc_format(words[0]));
+                    if matches!(d.Format.0, 19 | 39 | 20 | 40) && matches!(view_fmt, Some(21 | 41)) {
+                        let pref = (u.slot == 1 && u.table_offset_dwords == 32)
+                            || (u.slot == 0 && u.table_offset_dwords == 88);
+                        depths.push((r as This, [w, h], pref));
+                    } else if d.Format.0 == 34 {
+                        let pref = u.slot == 1 && u.table_offset_dwords == 80;
+                        mvs.push((r as This, [w, h], pref));
+                    }
+                }
+                (ResourceType::Uav, View::Unordered(r, ..)) => {
+                    let Some(tex) = crate::resource::host_copy(r as This) else {
+                        continue;
+                    };
+                    // SAFETY: live D3D12 texture.
+                    let d = unsafe { tex.texture.GetDesc() };
+                    let (w, h) = (d.Width as u32, d.Height);
+                    if w < 320 || h < 180 || !matches!(d.Format.0, 10 | 26 | 28 | 29) {
+                        continue;
+                    }
+                    let pref = u.slot == 1 && u.table_offset_dwords == 136;
+                    let better = match upscale {
+                        None => true,
+                        Some(([bw, bh], bpref)) => (pref && !bpref) || (pref == bpref && u64::from(w) * u64::from(h) > u64::from(bw) * u64::from(bh)),
+                    };
+                    if better {
+                        upscale = Some(([w, h], pref));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut best: Option<(This, This, [u32; 2], u8)> = None;
+        for &(dr, dsz, dpref) in &depths {
+            for &(mr, msz, mpref) in &mvs {
+                if dsz != msz {
+                    continue;
+                }
+                let score = u8::from(dpref) + u8::from(mpref);
+                let replace = match best {
+                    None => true,
+                    Some((_, _, bsz, bscore)) => {
+                        score > bscore
+                            || (score == bscore
+                                && u64::from(dsz[0]) * u64::from(dsz[1]) > u64::from(bsz[0]) * u64::from(bsz[1]))
+                    }
+                };
+                if replace {
+                    best = Some((dr, mr, dsz, score));
+                }
+            }
+        }
+        let Some((depth, vectors, render, _)) = best else {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    depths = depths.len(),
+                    mvs = mvs.len(),
+                    "native MVFG: CS_TAA2_Resolve did not expose matching depth + R16G16F motion vectors (said once)"
+                );
+            }
+            return;
+        };
+        let upscale = upscale.map_or(render, |(sz, _)| sz);
+        crate::dlssfg::dispatched_native(list, title_list, depth, vectors, render, upscale);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of

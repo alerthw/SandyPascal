@@ -3030,6 +3030,7 @@ pub(super) mod tests {
             ray_work: Default::default(),
             container: Vec::new(),
             ambient: None,
+            taa2_resolve: false,
             builder_spilled: OnceLock::new(),
             compile_started: Default::default(),
             translated: OnceLock::new(),

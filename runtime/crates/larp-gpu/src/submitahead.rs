@@ -78,7 +78,9 @@ pub(crate) fn on() -> bool {
 enum Work {
     /// A detached title submission.
     Lists(crate::queue::Ahead),
-    /// A queue `Signal` or `Wait`.
+    /// A queue `Signal` (coalesceable across adjacent same-queue `Lists`).
+    Signal { queue: usize, fence: crate::fence::FenceRef, value: u64 },
+    /// A queue `Wait` or other ordered call.
     Call(Box<dyn FnOnce() + Send>),
 }
 
@@ -115,6 +117,11 @@ fn lock() -> std::sync::MutexGuard<'static, Line> {
 /// Whether any queued calls have not yet finished running. False when off.
 pub(crate) fn busy() -> bool {
     on() && PUSHED.load(SeqCst) != DONE.load(SeqCst)
+}
+
+/// Whether at least one more call is waiting behind the current batch.
+pub(crate) fn has_more_queued() -> bool {
+    on() && PUSHED.load(SeqCst).saturating_sub(DONE.load(SeqCst)) > 1
 }
 
 /// Reason the title thread drained the worker ([`drain`]).
@@ -196,6 +203,12 @@ pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
     add(TAKE_US, began.elapsed().as_micros() as u64);
 }
 
+/// Enqueues a queue `Signal` behind pending calls ([`busy`]).
+pub(crate) fn push_signal(queue: usize, fence: crate::fence::FenceRef, value: u64) {
+    add(OTHER, 1);
+    push(Work::Signal { queue, fence, value });
+}
+
 /// Enqueues a queue `Signal` or `Wait` behind pending calls ([`busy`]).
 pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
     add(OTHER, 1);
@@ -229,7 +242,95 @@ fn wait_all(why: Drain) {
 fn run(work: Work) {
     match work {
         Work::Lists(ahead) => ahead.run(),
+        Work::Signal { queue, fence, value } => {
+            let _ = crate::queue::signal_now(queue as crate::object::This, fence.as_this(), value);
+        }
         Work::Call(call) => call(),
+    }
+}
+
+/// `LARP_SUBMIT_COALESCE_SIGNALS` (default ON unless `diagnostics` or `=0`).
+fn submit_coalesce_signals_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !cfg!(feature = "diagnostics")
+            && !std::env::var("LARP_SUBMIT_COALESCE_SIGNALS")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+enum BatchKind {
+    Lists { ahead: crate::queue::Ahead, signals: Vec<(usize, crate::fence::FenceRef, u64)> },
+    Single(Work),
+}
+
+struct Batch {
+    kind: BatchKind,
+    at: Instant,
+    items: u64,
+}
+
+fn pop_batch(queue: &mut VecDeque<(Work, Instant)>) -> Option<Batch> {
+    let (first, first_at) = queue.pop_front()?;
+    match first {
+        Work::Lists(mut ahead) => {
+            let mut items = 1u64;
+            let mut signals = Vec::new();
+            let coalesce_across_signals =
+                submit_coalesce_signals_on() && !crate::queue::has_waiting_queues();
+            loop {
+                while let Some((Work::Lists(next), _)) = queue.front() {
+                    if !ahead.can_coalesce(next) {
+                        break;
+                    }
+                    let Some((Work::Lists(next), _)) = queue.pop_front() else { unreachable!() };
+                    ahead.coalesce(next);
+                    items += 1;
+                }
+                if !coalesce_across_signals {
+                    break;
+                }
+                let q_addr = ahead.queue_addr();
+                let mut sig_count = 0usize;
+                while let Some((Work::Signal { queue: sq, .. }, _)) = queue.get(sig_count) {
+                    if *sq != q_addr {
+                        break;
+                    }
+                    sig_count += 1;
+                }
+                if sig_count > 0
+                    && let Some((Work::Lists(next), _)) = queue.get(sig_count)
+                    && ahead.can_coalesce(next)
+                {
+                    for _ in 0..sig_count {
+                        let Some((Work::Signal { queue: q, fence, value }, _)) = queue.pop_front() else {
+                            unreachable!()
+                        };
+                        signals.push((q, fence, value));
+                        items += 1;
+                    }
+                    let Some((Work::Lists(next), _)) = queue.pop_front() else { unreachable!() };
+                    ahead.coalesce(next);
+                    items += 1;
+                    continue;
+                }
+                break;
+            }
+            Some(Batch { kind: BatchKind::Lists { ahead, signals }, at: first_at, items })
+        }
+        other => Some(Batch { kind: BatchKind::Single(other), at: first_at, items: 1 }),
+    }
+}
+
+fn run_batch(kind: BatchKind) {
+    match kind {
+        BatchKind::Lists { ahead, signals } => {
+            ahead.run();
+            for (queue, fence, value) in signals {
+                let _ = crate::queue::signal_now(queue as crate::object::This, fence.as_this(), value);
+            }
+        }
+        BatchKind::Single(work) => run(work),
     }
 }
 
@@ -244,15 +345,15 @@ fn worker() {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     loop {
-        let (work, at) = {
+        let batch = {
             let mut line = lock();
             while line.queue.is_empty() {
                 line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
             }
-            let Some((work, at)) = line.queue.pop_front() else { continue };
-            (work, at)
+            let Some(batch) = pop_batch(&mut line.queue) else { continue };
+            batch
         };
-        let delay = at.elapsed().as_micros() as u64;
+        let delay = batch.at.elapsed().as_micros() as u64;
         add(RUNS, 1);
         add(DELAY_US, delay);
         STATS[DELAY_MOST_US].fetch_max(delay, Relaxed);
@@ -260,7 +361,7 @@ fn worker() {
             add(LATE, 1);
         }
         let began = Instant::now();
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_batch(batch.kind))).is_err() {
             // Mirror the title-thread FFI boundary where unwinding is impossible.
             tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): a queued title call panicked on larp-submit-ahead; aborting");
             std::process::abort();
@@ -268,7 +369,7 @@ fn worker() {
         add(RUN_US, began.elapsed().as_micros() as u64);
         {
             let mut line = lock();
-            line.done += 1;
+            line.done += batch.items;
             DONE.store(line.done, SeqCst);
         }
         RAN.notify_all();
